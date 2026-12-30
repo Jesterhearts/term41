@@ -391,10 +391,10 @@ values before pressing Enter. This can delete older saved commands from every di
 cancels. Approval lasts for this process.
 
 Without manual approval on Windows, you may need to close all windows and start term41 again after
-saving. On Linux and Windows, if another writer is still active at startup, term41 launches without
-waiting and retries in the background. On macOS, when `config.toml` exists at startup, term41 keeps
-all saved commands even after a restart, so you may need to run `Apply history limits` again after
-restarting. The same protection applies on Linux if term41 cannot acquire a read lease on the file.
+saving. On Windows, if another writer is still active at startup, term41 launches without waiting
+and retries in the background. On Linux and macOS, when `config.toml` exists at startup, term41
+keeps all saved commands even after a restart, so you may need to run `Apply history limits` again
+after restarting.
 
 To delete individual commands from persistent history, choose `Clear history entries...` in the
 command palette. The picker starts with the 4,000 newest distinct command and directory pairs. Type

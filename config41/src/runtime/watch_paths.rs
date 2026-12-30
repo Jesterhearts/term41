@@ -8,19 +8,12 @@ use notify::RecommendedWatcher;
 use notify::RecursiveMode;
 use notify::Watcher;
 
-#[cfg(target_os = "linux")]
-use super::inode_watches::InodeListener;
-#[cfg(target_os = "linux")]
-use super::inode_watches::InodeWatches;
-
 #[derive(Default)]
 pub(super) struct WatchPaths {
     pub(super) base_target: Option<PathBuf>,
     pub(super) base_links: BTreeSet<PathBuf>,
     pub(super) config_target: Option<PathBuf>,
     pub(super) config_links: BTreeSet<PathBuf>,
-    #[cfg(target_os = "linux")]
-    pub(super) inodes: InodeWatches,
     pub(super) completions: BTreeMap<PathBuf, CompletionWatchPaths>,
     pub(super) scripts: ScriptWatchPaths,
     pub(super) external_config_dirs: BTreeSet<PathBuf>,
@@ -28,8 +21,6 @@ pub(super) struct WatchPaths {
 
 #[derive(Debug, Default)]
 pub(super) struct ScriptWatchPaths {
-    #[cfg(target_os = "linux")]
-    entries: BTreeSet<PathBuf>,
     pub(super) files: BTreeSet<PathBuf>,
     pub(super) links: BTreeSet<PathBuf>,
     pub(super) directory: Option<PathBuf>,
@@ -46,14 +37,6 @@ pub(super) fn is_script_file_in(
 }
 
 impl ScriptWatchPaths {
-    #[cfg(target_os = "linux")]
-    pub(super) fn contains(
-        &self,
-        path: &Path,
-    ) -> bool {
-        self.entries.contains(path) || self.files.contains(path) || self.links.contains(path)
-    }
-
     pub(super) fn adds_external_paths(
         &self,
         previous: &Self,
@@ -79,8 +62,6 @@ impl ScriptWatchPaths {
                 for path in selected.files.into_values() {
                     collect_link_paths(&path, &mut paths.links);
                     paths.files.extend(watched_file_target(&path));
-                    #[cfg(target_os = "linux")]
-                    paths.entries.insert(path);
                 }
             }
             Err(error) => warn!(
@@ -265,13 +246,6 @@ impl WatchPaths {
                 });
         }
         self.refresh_config_dirs(watcher, config_path);
-        #[cfg(target_os = "linux")]
-        {
-            self.inodes.retain(|listener| match listener {
-                InodeListener::Catalog(path) => membership.contains(path.as_path()),
-                _ => true,
-            });
-        }
     }
 
     fn refresh_config_dirs(

@@ -6,141 +6,76 @@ use notify::EventKind;
 use super::ConfigReload;
 use super::RetryBackoff;
 use super::installation::ConfigLoadError;
-use super::installation::load_from;
 use super::installation::load_stable_config;
 use crate::schema::ParsedConfig;
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(super) use linux::ConfigGeneration;
-#[cfg(not(target_os = "linux"))]
-pub(super) type ConfigGeneration = ();
-
-enum PendingConfig {
-    #[cfg(target_os = "linux")]
-    Confirmed(Option<ConfigGeneration>, linux::PublicationSource),
-    Reload(ConfigReload),
-    CatchUp,
-    #[cfg(target_os = "linux")]
-    Create(linux::PendingConfigCreate),
-}
-
-pub(super) enum ReloadStatus {
-    Confidence(ConfigReload),
-    #[cfg(target_os = "linux")]
-    LeaseUnavailable(std::io::Error),
-    #[cfg(target_os = "linux")]
-    MetadataChanged,
-}
-
-impl ReloadStatus {
-    pub(super) fn confidence(&self) -> ConfigReload {
-        match self {
-            Self::Confidence(confidence) => *confidence,
-            #[cfg(target_os = "linux")]
-            Self::LeaseUnavailable(_) | Self::MetadataChanged => ConfigReload::Unconfirmed,
-        }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    pub(super) fn deferred_settings_warning(
-        &self,
-        path: &Path,
-        deferred: &[&str],
-    ) -> Option<DeferredWarning> {
-        if deferred.is_empty() {
-            return None;
-        }
-        let (reason, notification): (String, &str) = match self {
-            #[cfg(target_os = "macos")]
-            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => (
-                "the macOS file watcher cannot distinguish a completed save from an ongoing \
-                 write. Persistent history pruning stays deferred. Other settings can be applied \
-                 by restarting after the save finishes."
-                    .into(),
-                "Config settings deferred; macOS could not confirm the save.",
-            ),
-            #[cfg(target_os = "windows")]
-            Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => (
-                "the Windows file watcher cannot distinguish a completed save from an ongoing \
-                 write. Restart term41 after the save finishes to apply these settings."
-                    .into(),
-                "Config settings deferred; restart term41 after saving.",
-            ),
-            Self::Confidence(_) => return None,
-            #[cfg(target_os = "linux")]
-            Self::LeaseUnavailable(error) => (
-                format!(
-                    "Linux read lease unavailable ({error}). Persistent history pruning stays \
-                     deferred until a read lease is available. Other settings can be applied by \
-                     restarting after saving."
-                ),
-                "Config settings deferred; a read lease was unavailable.",
-            ),
-            #[cfg(target_os = "linux")]
-            Self::MetadataChanged => (
-                "file metadata changed after saving. Save again to apply these settings.".into(),
-                "Config settings deferred; save the config again.",
-            ),
-        };
-        let settings = deferred.join(", ");
-        let path = path.display();
-        Some(DeferredWarning {
-            log: format!(
-                "Deferred config settings: {settings}. Could not confirm the save of {path}: \
-                 {reason}"
-            ),
-            notification,
-        })
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) struct DeferredWarning {
     pub log: String,
     pub notification: &'static str,
 }
 
-#[cfg(target_os = "linux")]
+pub(super) fn deferred_settings_warning(
+    reload: ConfigReload,
+    path: &Path,
+    deferred: &[&str],
+) -> Option<DeferredWarning> {
+    if deferred.is_empty() || reload == ConfigReload::Confirmed {
+        return None;
+    }
+    let settings = deferred.join(", ");
+    let path = path.display();
+    if cfg!(target_os = "windows") {
+        return Some(DeferredWarning {
+            log: format!(
+                "Deferred config settings: {settings}. Could not confirm the save of {path}: the \
+                 Windows file watcher cannot distinguish a completed save from an ongoing write. \
+                 Restart term41 after the save finishes to apply these settings."
+            ),
+            notification: "Config settings deferred; restart term41 after saving.",
+        });
+    }
+    let (watcher, notification) = if cfg!(target_os = "linux") {
+        (
+            "the Linux file watcher",
+            "Config settings deferred; Linux could not confirm the save.",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "the macOS file watcher",
+            "Config settings deferred; macOS could not confirm the save.",
+        )
+    } else {
+        (
+            "the file watcher",
+            "Config settings deferred; could not confirm the save.",
+        )
+    };
+    Some(DeferredWarning {
+        log: format!(
+            "Deferred config settings: {settings}. Could not confirm the save of {path}: \
+             {watcher} cannot distinguish a completed save from an ongoing write. Persistent \
+             history pruning stays deferred. Other settings can be applied by restarting after \
+             the save finishes."
+        ),
+        notification,
+    })
+}
+
+pub(super) type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ConfigReload);
+
 #[derive(Default)]
-struct PendingCreate {
-    opens: usize,
+enum PendingPublication {
+    #[default]
+    Idle,
+    Scheduled {
+        reload: ConfigReload,
+        deadline: Instant,
+    },
 }
-
-#[cfg(target_os = "linux")]
-impl PendingCreate {
-    fn ready(&self) -> bool {
-        self.opens == 0
-    }
-
-    fn opened(
-        &mut self,
-        empty: bool,
-    ) {
-        if !self.ready() || empty {
-            self.opens = self.opens.saturating_add(1);
-        }
-    }
-
-    /// A read-only close can make a tentative create eligible for reload.
-    /// Inotify can coalesce opens, so this is never proof of a completed save.
-    fn closed_read(&mut self) -> bool {
-        if self.ready() {
-            return false;
-        }
-        self.opens -= 1;
-        self.ready()
-    }
-}
-
-pub(super) type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ReloadStatus);
 
 #[derive(Default)]
 pub(super) struct ConfigPublication {
-    pending: Option<PendingConfig>,
-    deadline: Option<Instant>,
-    from_rescan: bool,
+    state: PendingPublication,
     save_backoff: RetryBackoff,
 }
 
@@ -157,58 +92,59 @@ impl ConfigPublication {
         &mut self,
         deadline: Instant,
     ) {
-        self.pending = Some(PendingConfig::CatchUp);
-        self.deadline = Some(deadline);
-        self.save_backoff = RetryBackoff::default();
+        let reload = if cfg!(target_os = "windows") {
+            ConfigReload::Confirmed
+        } else {
+            ConfigReload::Debounced
+        };
+        self.schedule(reload, deadline);
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        match self.state {
+            PendingPublication::Idle => None,
+            PendingPublication::Scheduled { deadline, .. } => Some(deadline),
+        }
     }
 
     pub(super) fn cancel(&mut self) {
-        self.pending = None;
-        // An intervening write invalidates the save, but not the rescan.
-        if !self.from_rescan {
-            self.deadline = None;
-        }
+        self.state = PendingPublication::Idle;
     }
 
     pub(super) fn rescan(
         &mut self,
         deadline: Instant,
     ) {
-        self.pending = None;
-        self.deadline = Some(deadline);
-        self.from_rescan = true;
-        self.save_backoff = RetryBackoff::default();
+        self.schedule(ConfigReload::Unconfirmed, deadline);
     }
 
     pub(super) fn saved(
         &mut self,
         kind: EventKind,
-        generation: Option<ConfigGeneration>,
         deadline: Instant,
     ) {
-        let reload = save_confidence(kind);
-        #[cfg(target_os = "linux")]
-        if reload == ConfigReload::Confirmed {
-            self.save_confirmed(kind, generation, deadline);
-            return;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = generation;
-        self.deadline = Some(deadline);
-        self.pending = Some(PendingConfig::Reload(reload));
+        self.schedule(save_confidence(kind), deadline);
+    }
+
+    fn schedule(
+        &mut self,
+        reload: ConfigReload,
+        deadline: Instant,
+    ) {
+        self.state = PendingPublication::Scheduled { reload, deadline };
         self.save_backoff = RetryBackoff::default();
     }
 
     fn retry(
         &mut self,
-        pending: PendingConfig,
+        reload: ConfigReload,
     ) {
-        self.deadline = self.save_backoff.retry_at(Instant::now());
-        self.pending = self.deadline.map(|_| pending);
+        self.state = self
+            .save_backoff
+            .retry_at(Instant::now())
+            .map_or(PendingPublication::Idle, |deadline| {
+                PendingPublication::Scheduled { reload, deadline }
+            });
     }
 
     pub(super) fn flush(
@@ -216,71 +152,24 @@ impl ConfigPublication {
         path: &Path,
         queued_at: Instant,
     ) -> Option<ConfigReplacement> {
-        self.take_pending(queued_at)
-            .and_then(|pending| self.flush_save(path, pending))
-    }
-
-    fn take_pending(
-        &mut self,
-        queued_at: Instant,
-    ) -> Option<PendingConfig> {
+        let PendingPublication::Scheduled { reload, deadline } = self.state else {
+            return None;
+        };
         // Events ahead of the flush marker may have postponed publication.
-        self.deadline.take_if(|at| *at <= queued_at)?;
-        let from_rescan = std::mem::take(&mut self.from_rescan);
-        let pending = self.pending.take_if(|pending| match pending {
-            #[cfg(target_os = "linux")]
-            PendingConfig::Create(create) => create.access.ready(),
-            _ => true,
-        });
-        let pending =
-            pending.or(from_rescan.then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)))?;
-        Some(pending)
-    }
-
-    fn flush_save(
-        &mut self,
-        path: &Path,
-        pending: PendingConfig,
-    ) -> Option<ConfigReplacement> {
-        match pending {
-            #[cfg(target_os = "linux")]
-            PendingConfig::Confirmed(..) | PendingConfig::Create(_) => {
-                self.flush_linux(path, pending)
-            }
-            PendingConfig::CatchUp => self.flush_stable(path, pending),
-            #[cfg(target_os = "windows")]
-            PendingConfig::Reload(ConfigReload::Confirmed) => self.flush_stable(path, pending),
-            PendingConfig::Reload(reload) => {
-                let replacement = load_from(path);
-                #[cfg(target_os = "windows")]
-                if read_would_block(&replacement) {
-                    self.retry(pending);
-                    return None;
-                }
-                Some((replacement, ReloadStatus::Confidence(reload)))
-            }
+        if deadline > queued_at {
+            return None;
         }
-    }
-
-    fn flush_stable(
-        &mut self,
-        path: &Path,
-        pending: PendingConfig,
-    ) -> Option<ConfigReplacement> {
-        // A rename can publish a file whose writer is still open. Catch-up
-        // can also miss the start of a write before the watch was attached.
+        self.state = PendingPublication::Idle;
+        // A rename can publish a file whose writer is still open, and a file
+        // can also be replaced mid-read. Retry when the handle cannot be read
+        // stably.
         let replacement = load_stable_config(path);
         if read_would_block(&replacement) {
-            self.retry(pending);
+            self.retry(reload);
             return None;
         }
         self.save_backoff = RetryBackoff::default();
-        let confidence = if cfg!(any(target_os = "linux", target_os = "windows")) {
-            ConfigReload::Confirmed
-        } else {
-            ConfigReload::Debounced
-        };
-        Some((replacement, ReloadStatus::Confidence(confidence)))
+        Some((replacement, reload))
     }
 }
 
@@ -292,8 +181,6 @@ fn read_would_block(replacement: &Result<ParsedConfig, ConfigLoadError>) -> bool
 pub(super) fn save_confidence(kind: EventKind) -> ConfigReload {
     if confirmed_save(kind) {
         ConfigReload::Confirmed
-    } else if cfg!(target_os = "linux") {
-        ConfigReload::Unconfirmed
     } else {
         ConfigReload::Debounced
     }
@@ -303,17 +190,18 @@ pub(super) fn confirmed_save(kind: EventKind) -> bool {
     use notify::event::AccessKind;
     use notify::event::AccessMode;
 
-    // Even a rename or one writer closing cannot prove that every writer
-    // is done. Linux and Windows validate these events by excluding writers
-    // before reading; macOS has no equivalent available to term41.
-    cfg!(any(target_os = "linux", target_os = "windows"))
+    // Even a rename or one writer closing cannot prove that every writer is
+    // done. Windows validates these events by excluding writers with share
+    // modes; Linux and macOS use debounced reloads and require manual approval
+    // for destructive history reductions.
+    cfg!(target_os = "windows")
         && (matches!(
             kind,
             EventKind::Access(AccessKind::Close(AccessMode::Write))
         ) || renamed_into_place(kind))
 }
 
-pub(super) fn renamed_into_place(kind: EventKind) -> bool {
+fn renamed_into_place(kind: EventKind) -> bool {
     use notify::event::ModifyKind;
     use notify::event::RenameMode;
 
@@ -321,4 +209,30 @@ pub(super) fn renamed_into_place(kind: EventKind) -> bool {
         kind,
         EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn cancel_clears_pending_rescan_and_save_until_next_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "opacity = 0.7").unwrap();
+
+        let now = Instant::now();
+        let mut publication = ConfigPublication::default();
+        publication.rescan(now);
+        publication.saved(EventKind::Any, now + Duration::from_millis(50));
+        publication.cancel();
+        assert_eq!(publication.deadline(), None);
+        assert!(
+            publication
+                .flush(&path, now + Duration::from_secs(1))
+                .is_none()
+        );
+    }
 }

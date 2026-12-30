@@ -32,15 +32,12 @@ tempfile.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 tracing = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = { workspace = true, optional = true }
-
 [target."cfg(windows)".dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"], optional = true }
 
 [features]
 default     = ["file-config"]
-file-config = ["dep:arc-swap", "dep:dirs", "dep:indexmap", "dep:libc", "dep:notify", "dep:parking_lot", "dep:runtime41", "dep:serde_json", "dep:shellexpand", "dep:thiserror", "dep:tracing", "dep:windows-sys", "utils41/regular-file"]
+file-config = ["dep:arc-swap", "dep:dirs", "dep:indexmap", "dep:notify", "dep:parking_lot", "dep:runtime41", "dep:serde_json", "dep:shellexpand", "dep:thiserror", "dep:tracing", "dep:windows-sys", "utils41/regular-file"]
 winit       = ["dep:winit"]
 
 [lints]

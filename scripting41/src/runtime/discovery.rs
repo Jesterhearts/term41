@@ -552,6 +552,13 @@ fn list_script_files(directory: &Path) -> io::Result<ListedScripts> {
     })
 }
 
+/// Read a Lua script's source if the path is a regular file.
+///
+/// On Windows, open writers surface as `WouldBlock` so discovery skips them
+/// until they close. Linux intentionally matches macOS by reading without
+/// kernel `F_SETLEASE` read leases (see `utils41::regular_file`), so script
+/// discovery relies on debounced filesystem notifications and file-stamp
+/// revalidation rather than kernel writer exclusion.
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
     use utils41::regular_file::CompletedTextError;
 
@@ -614,7 +621,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(windows)]
     #[test]
     fn source_read_returns_busy_until_the_writer_closes() {
         let root = tempfile::tempdir().unwrap();
@@ -630,8 +637,8 @@ mod tests {
     }
 
     fn read_source_when_ready(path: &Path) -> io::Result<Option<String>> {
-        // A parallel test can fork while a writer is open. The child retains
-        // the descriptor until it execs, so a read lease can briefly be busy.
+        // On Windows, a parallel test or recent writer handle can briefly hold
+        // a sharing lock until closed.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let source = read_source(path);

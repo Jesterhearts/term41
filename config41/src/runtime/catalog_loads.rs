@@ -9,10 +9,6 @@ use std::time::Instant;
 
 use super::RetryBackoff;
 use super::WatchMessage;
-#[cfg(target_os = "linux")]
-use super::inode_watches::FileIdentity;
-#[cfg(target_os = "linux")]
-use super::inode_watches::InodeFile;
 use super::watch_paths::CompletionWatchPaths;
 use super::watch_paths::completion_watch_paths;
 use crate::command_editor::CommandCompletionConfig;
@@ -23,10 +19,6 @@ pub(super) type CatalogResult = (PathBuf, u64, CatalogLoad);
 pub(super) enum CatalogLoad {
     Resolved(CompletionWatchPaths),
     Loaded(std::io::Result<Option<Vec<CommandCompletionConfig>>>),
-    #[cfg(target_os = "linux")]
-    Busy(Option<InodeFile>),
-    #[cfg(target_os = "linux")]
-    InodeChanged,
 }
 
 enum CatalogWork {
@@ -39,8 +31,6 @@ struct PendingCatalog {
     work: CatalogWork,
     ready_at: Instant,
     backoff: RetryBackoff,
-    #[cfg(target_os = "linux")]
-    expected_inode: Option<FileIdentity>,
 }
 
 impl PendingCatalog {
@@ -54,8 +44,6 @@ impl PendingCatalog {
             work,
             ready_at,
             backoff: RetryBackoff::default(),
-            #[cfg(target_os = "linux")]
-            expected_inode: None,
         }
     }
 
@@ -101,10 +89,6 @@ pub(super) enum CatalogOutcome {
     Resolved(PathBuf, CompletionWatchPaths),
     Loaded(PathBuf, Option<Vec<CommandCompletionConfig>>),
     RetryScheduled,
-    #[cfg(target_os = "linux")]
-    Busy(PathBuf, Option<InodeFile>),
-    #[cfg(target_os = "linux")]
-    Failed(PathBuf),
 }
 
 pub(super) struct CatalogLoads {
@@ -160,6 +144,25 @@ impl CatalogLoads {
                 );
             }
         }
+    }
+
+    pub(super) fn invalidate(
+        &mut self,
+        path: &Path,
+    ) {
+        if let Some(revision) = self.configured.get_mut(path) {
+            self.next_revision += 1;
+            *revision = self.next_revision;
+            self.pending.remove(path);
+        }
+    }
+
+    pub(super) fn invalidate_all(&mut self) {
+        for revision in self.configured.values_mut() {
+            self.next_revision += 1;
+            *revision = self.next_revision;
+        }
+        self.pending.clear();
     }
 
     pub(super) fn next_check_at(&self) -> Option<Instant> {
@@ -228,8 +231,6 @@ impl CatalogLoads {
             };
             let mut pending = self.pending.remove(&path).unwrap();
             let revision = pending.revision;
-            #[cfg(target_os = "linux")]
-            let expected_inode = pending.expected_inode;
             let sink = self.sink.clone();
             let read = read.clone();
             let worker_path = path.clone();
@@ -239,13 +240,7 @@ impl CatalogLoads {
             };
             match runtime41::spawn_blocking(move || {
                 let result = if matches!(sink, CatalogSink::Watched(_)) {
-                    load_watched_catalog(
-                        &worker_path,
-                        watched.as_ref(),
-                        #[cfg(target_os = "linux")]
-                        expected_inode,
-                        read,
-                    )
+                    load_watched_catalog(&worker_path, watched.as_ref(), read)
                 } else {
                     CatalogLoad::Loaded(read(&worker_path))
                 };
@@ -264,75 +259,6 @@ impl CatalogLoads {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn revise(
-        &mut self,
-        path: &Path,
-    ) -> Option<u64> {
-        let revision = self.configured.get_mut(path)?;
-        self.next_revision += 1;
-        *revision = self.next_revision;
-        Some(*revision)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn invalidate(
-        &mut self,
-        path: &Path,
-    ) {
-        self.revise(path);
-        self.pending.remove(path);
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn recheck(
-        &mut self,
-        path: PathBuf,
-        ready_at: Instant,
-        expected_inode: Option<FileIdentity>,
-    ) {
-        let running_revision = if expected_inode.is_some() {
-            // A close on the retiring inode can arrive after a handoff has
-            // requested a reload of whatever file is now at this path.
-            if let Some(pending) = self.pending.get_mut(&path)
-                && pending.expected_inode.is_none()
-            {
-                pending.ready_at = pending.ready_at.min(ready_at);
-                return;
-            }
-            // Let the unconditional load finish, then check the inode that
-            // reported the close. The running load can still find a writer.
-            self.running
-                .get(&path)
-                .filter(|running| {
-                    running.expected_inode.is_none()
-                        && self.configured.get(&path) == Some(&running.revision)
-                })
-                .map(|running| running.revision)
-        } else {
-            None
-        };
-        let Some(revision) = running_revision.or_else(|| self.revise(&path)) else {
-            return;
-        };
-        let mut pending = PendingCatalog::new(revision, CatalogWork::Read, ready_at);
-        pending.expected_inode = expected_inode;
-        self.pending.insert(path, pending);
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn recheck_after_attach(
-        &mut self,
-        path: PathBuf,
-    ) {
-        let now = Instant::now();
-        if let Some(pending) = self.pending.get_mut(&path) {
-            pending.ready_at = now;
-        } else {
-            self.recheck(path, now, None);
-        }
-    }
-
     fn schedule_read_retry(
         &mut self,
         path: &Path,
@@ -342,11 +268,6 @@ impl CatalogLoads {
             return false;
         }
         retry.work = CatalogWork::Read;
-        if let Some(queued) = self.pending.get(path) {
-            // Use the earlier deadline and keep the retry's scope so it can
-            // still read a replacement inode.
-            retry.ready_at = retry.ready_at.min(queued.ready_at);
-        }
         self.pending.insert(path.to_owned(), retry);
         true
     }
@@ -370,13 +291,6 @@ impl CatalogLoads {
                 CatalogOutcome::Resolved(path, watched)
             }
             CatalogLoad::Loaded(Ok(entries)) => CatalogOutcome::Loaded(path, entries),
-            #[cfg(target_os = "linux")]
-            CatalogLoad::Busy(inode) => {
-                self.schedule_read_retry(&path, pending);
-                CatalogOutcome::Busy(path, inode)
-            }
-            #[cfg(target_os = "linux")]
-            CatalogLoad::InodeChanged => CatalogOutcome::Failed(path),
             CatalogLoad::Loaded(Err(error)) => {
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     && self.schedule_read_retry(&path, pending)
@@ -387,10 +301,6 @@ impl CatalogLoads {
                     "could not load completion catalog {}: {error}",
                     path.display()
                 );
-                #[cfg(target_os = "linux")]
-                if matches!(self.sink, CatalogSink::Watched(_)) {
-                    return CatalogOutcome::Failed(path);
-                }
                 CatalogOutcome::Ignored
             }
         }
@@ -417,13 +327,8 @@ pub(super) fn has_work(loads: &CatalogLoads) -> bool {
 fn load_watched_catalog(
     path: &Path,
     watched: Option<&CompletionWatchPaths>,
-    #[cfg(target_os = "linux")] expected_inode: Option<FileIdentity>,
     read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>,
 ) -> CatalogLoad {
-    #[cfg(target_os = "linux")]
-    if expected_inode.is_some_and(|identity| !identity.matches_path(path)) {
-        return CatalogLoad::InodeChanged;
-    }
     // A link can change before its directory watch is installed. Return the
     // new watch paths first so the next read covers edits at the new target.
     let resolved = completion_watch_paths(path);
@@ -442,20 +347,6 @@ fn load_watched_catalog(
         let refreshed = completion_watch_paths(path);
         if refreshed != resolved {
             return CatalogLoad::Resolved(refreshed);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if expected_inode.is_some_and(|identity| !identity.matches_path(path)) {
-            return CatalogLoad::InodeChanged;
-        }
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
-        {
-            let inode = InodeFile::open(read_path)
-                .filter(|inode| read_path == path || inode.matches_path(path));
-            return CatalogLoad::Busy(inode);
         }
     }
     CatalogLoad::Loaded(result)
@@ -499,8 +390,6 @@ mod tests {
                 (false, true)
             }
             CatalogOutcome::Ignored | CatalogOutcome::RetryScheduled => (false, false),
-            #[cfg(target_os = "linux")]
-            CatalogOutcome::Busy(..) | CatalogOutcome::Failed(_) => (false, false),
         }
     }
 
@@ -714,17 +603,11 @@ mod tests {
         symlink(&old, &catalog).unwrap();
         let watched = completion_watch_paths(&catalog);
 
-        let result = load_watched_catalog(
-            &catalog,
-            Some(&watched),
-            #[cfg(target_os = "linux")]
-            None,
-            |path| {
-                std::fs::remove_file(&catalog).unwrap();
-                symlink(&new, &catalog).unwrap();
-                read_catalog(path)
-            },
-        );
+        let result = load_watched_catalog(&catalog, Some(&watched), |path| {
+            std::fs::remove_file(&catalog).unwrap();
+            symlink(&new, &catalog).unwrap();
+            read_catalog(path)
+        });
 
         assert!(matches!(
             result,

@@ -94,15 +94,6 @@ impl FileStamp {
     pub fn byte_len(&self) -> u64 {
         self.len
     }
-
-    /// Compare the fields that stay stable across a metadata-only Unix change.
-    #[cfg(unix)]
-    pub fn same_content_stamp(
-        &self,
-        other: &Self,
-    ) -> bool {
-        self.identity == other.identity && self.modified == other.modified && self.len == other.len
-    }
 }
 
 #[cfg(windows)]

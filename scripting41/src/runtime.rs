@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 3"));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[test]
     fn startup_and_rescans_skip_open_writers_without_delaying_healthy_scripts() {
         use std::io::Write as _;

@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use std::fs::File;
 use std::fs::Metadata;
 use std::io::ErrorKind;
@@ -10,8 +11,9 @@ use std::sync::Arc;
 
 use utils41::FileStamp;
 use utils41::regular_file::open_regular_file_with_metadata;
+#[cfg(test)]
+use utils41::regular_file::read_completed_text;
 use utils41::regular_file::read_regular_file_with_len;
-use utils41::regular_file::read_regular_text;
 
 use super::ConfigRuntime;
 use super::ConfigSnapshot;
@@ -37,9 +39,10 @@ pub(super) enum ConfigLoadError {
     },
 }
 
+#[cfg(test)]
 pub(super) fn load_from(path: &Path) -> Result<ParsedConfig, ConfigLoadError> {
     let contents =
-        read_regular_text(path, MAX_CONFIG_BYTES).map_err(|source| ConfigLoadError::Read {
+        read_completed_text(path, MAX_CONFIG_BYTES).map_err(|source| ConfigLoadError::Read {
             path: path.to_owned(),
             source,
         })?;
@@ -99,10 +102,6 @@ impl ConfigChange {
 }
 
 pub(super) struct InstalledConfig {
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
     pub(super) deferred: Vec<&'static str>,
     pub(super) change: ConfigChange,
 }
@@ -113,11 +112,17 @@ pub(super) fn install_config(
     reload: ConfigReload,
 ) -> InstalledConfig {
     let mut current = runtime.lock();
+    let mut confirmed_scrollback = current
+        .as_ref()
+        .map_or(crate::DEFAULT_SCROLLBACK, |live| live.confirmed_scrollback);
     let mut confirmed_history_limit = current
         .as_ref()
         .map_or(KEEP_ALL_PERSISTENT_HISTORY, |live| {
             live.confirmed_history_limit
         });
+    let previous_approved_scrollback = current
+        .as_ref()
+        .and_then(|live| live.config.approved_limits.scrollback);
     let previous = current.as_ref().map(|live| live.config.as_ref());
     let configured_limits = replacement.configured_limits;
     let valid_history_limit = replacement.valid_persistent_history_limit();
@@ -140,7 +145,15 @@ pub(super) fn install_config(
         }
         defer!(<; scrollback_lines);
         defer!(<; command_editor.max_history);
-        defer!(<; command_editor.max_persistent_history_per_dir);
+        let previous_limit = previous.command_editor.max_persistent_history_per_dir;
+        if replacement.command_editor.max_persistent_history_per_dir < previous_limit {
+            replacement.command_editor.max_persistent_history_per_dir = previous_limit;
+            if configured_limits.per_directory.is_some()
+                || previous_limit != KEEP_ALL_PERSISTENT_HISTORY
+            {
+                deferred.push("command_editor.max_persistent_history_per_dir");
+            }
+        }
 
         // Resizing or reflowing the live grid can discard rows even when the
         // scrollback limit stays the same.
@@ -152,40 +165,52 @@ pub(super) fn install_config(
     } else if reload == ConfigReload::Debounced
         && let Some(previous) = previous
     {
+        if replacement.command_editor.max_history < previous.command_editor.max_history {
+            replacement.command_editor.max_history = previous.command_editor.max_history;
+            deferred.push("command_editor.max_history");
+        }
         let previous_limit = previous.command_editor.max_persistent_history_per_dir;
         if replacement.command_editor.max_persistent_history_per_dir < previous_limit {
             replacement.command_editor.max_persistent_history_per_dir = previous_limit;
-            deferred.push("command_editor.max_persistent_history_per_dir");
+            if configured_limits.per_directory.is_some()
+                || previous_limit != KEEP_ALL_PERSISTENT_HISTORY
+            {
+                deferred.push("command_editor.max_persistent_history_per_dir");
+            }
         }
     }
-    if reload == ConfigReload::Confirmed
-        && let Some(limit) = valid_history_limit
-    {
-        // Tentative increases can change the live limit. Only a confirmed
-        // reduction authorizes pruning every directory's existing history.
-        // Restoring the default after tentative startup does not authorize it.
-        if limit < confirmed_history_limit
-            && (confirmed_history_limit != KEEP_ALL_PERSISTENT_HISTORY
-                || configured_limits.per_directory.is_some())
-        {
-            change.persistent_history_trim = Some(limit);
+    if reload == ConfigReload::Confirmed {
+        confirmed_scrollback = replacement.scrollback_lines;
+        if let Some(limit) = valid_history_limit {
+            // Tentative increases can change the live limit. Only a confirmed
+            // reduction authorizes pruning every directory's existing history.
+            // Restoring the default after tentative startup does not authorize
+            // it.
+            if limit < confirmed_history_limit
+                && (confirmed_history_limit != KEEP_ALL_PERSISTENT_HISTORY
+                    || configured_limits.per_directory.is_some())
+            {
+                change.persistent_history_trim = Some(limit);
+            }
+            confirmed_history_limit = limit;
         }
-        confirmed_history_limit = limit;
+    } else {
+        // Track the highest live scrollback limit seen by any tab so a split
+        // save or post-increase reduction keeps the lower limit reviewable.
+        confirmed_scrollback = confirmed_scrollback.max(replacement.scrollback_lines);
     }
     let pending_limits = if reload == ConfigReload::Confirmed {
         crate::HistoryLimits::default()
     } else {
         let editor = &replacement.command_editor;
         crate::HistoryLimits {
-            // Existing tabs keep their rows after a debounced save. Keep the
-            // reduction reviewable through repeated watcher events.
-            scrollback: configured_limits.scrollback.filter(|&lines| {
-                previous.is_some_and(|old| {
-                    lines < old.scrollback_lines
-                        || (lines == old.scrollback_lines
-                            && old.pending_limits.scrollback == Some(lines))
-                })
-            }),
+            // Existing tabs keep their rows after a debounced save. Compare
+            // against the last confirmed/applied baseline so a split save
+            // (for example 10000 -> 5 -> 5000) keeps the final reduction
+            // reviewable.
+            scrollback: configured_limits
+                .scrollback
+                .filter(|&lines| previous.is_some() && lines < confirmed_scrollback),
             commands: configured_limits
                 .commands
                 .filter(|&count| count < editor.max_history),
@@ -194,15 +219,28 @@ pub(super) fn install_config(
                 .filter(|&count| count < editor.max_persistent_history_per_dir),
         }
     };
+    let approved_limits = if reload == ConfigReload::Confirmed {
+        crate::HistoryLimits::default()
+    } else {
+        crate::HistoryLimits {
+            // Preserve an approved scrollback limit across subsequent
+            // debounced reloads with the same limit so tabs that have not
+            // processed the approval snapshot yet still trim.
+            scrollback: previous_approved_scrollback
+                .filter(|&lines| lines == replacement.scrollback_lines),
+            ..crate::HistoryLimits::default()
+        }
+    };
     runtime.publish(
         &mut current,
         LiveConfig {
             config: Arc::new(ConfigSnapshot {
                 settings: Arc::new(replacement),
                 pending_limits,
-                approved_limits: crate::HistoryLimits::default(),
+                approved_limits,
                 reload,
             }),
+            confirmed_scrollback,
             confirmed_history_limit,
         },
     );
@@ -243,11 +281,9 @@ pub(super) fn load_stable_config(path: &Path) -> Result<ParsedConfig, ConfigLoad
 
 fn read_stable_config(path: &Path) -> io::Result<String> {
     let (file, metadata) = open_regular_file_with_metadata(path)?;
-    #[cfg(target_os = "linux")]
-    utils41::regular_file::read_lease::acquire(&file)?;
 
     // A replacement can leave the opened file readable. Compare both the
-    // handle and the current path while the writer exclusion is still held.
+    // handle and the current path while the handle is still open.
     let before = FileStamp::from_file(&file, &metadata)?;
     let text = read_regular_file_with_len(&file, metadata.len(), MAX_CONFIG_BYTES);
     if before != FileStamp::from_file(&file, &file.metadata()?)?
@@ -264,31 +300,11 @@ pub(super) struct ConfigObservation {
 }
 
 impl ConfigObservation {
-    #[cfg(target_os = "linux")]
-    pub(super) fn before_read(path: &Path) -> Self {
-        Self {
-            stamp: config_stamp(path),
-            retry: false,
-        }
-    }
-
     pub(super) fn file_changed(
         &self,
         path: &Path,
     ) -> bool {
         self.stamp != config_stamp(path)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn content_changed(
-        &self,
-        path: &Path,
-    ) -> bool {
-        // Losing or regaining access to the path can leave one stamp missing.
-        let (Some(before), Some(after)) = (&self.stamp, config_stamp(path)) else {
-            return false;
-        };
-        !before.same_content_stamp(&after)
     }
 }
 
@@ -298,9 +314,15 @@ pub(super) struct StartupConfig {
     pub(super) observed: ConfigObservation,
 }
 
+enum StartupConfirmation {
+    Confirmed,
+    Retry,
+    Unconfirmed(String),
+}
+
 struct StartupRead {
     parsed: Result<ParsedConfig, ConfigLoadError>,
-    confirmation: io::Result<()>,
+    confirmation: StartupConfirmation,
     stamp: Option<FileStamp>,
 }
 
@@ -314,23 +336,25 @@ fn read_startup_file(path: &Path) -> StartupRead {
         Err(error) => {
             // Keep a stamp even if an exclusive writer denied the open.
             // For other failures, treat a file that becomes readable as new.
-            let kind = error.kind();
-            let stamp = (kind == ErrorKind::WouldBlock)
-                .then(|| config_stamp(path))
-                .flatten();
+            let retry = error.kind() == ErrorKind::WouldBlock;
+            let stamp = retry.then(|| config_stamp(path)).flatten();
+            let confirmation = if retry {
+                StartupConfirmation::Retry
+            } else {
+                StartupConfirmation::Unconfirmed(error.to_string())
+            };
             return StartupRead {
                 parsed: Err(read_error(error)),
-                confirmation: Err(kind.into()),
+                confirmation,
                 stamp,
             };
         }
     };
     let (stamp, confirmation) = match FileStamp::from_file(&file, &metadata) {
-        Ok(stamp) => (Some(stamp), confirm_startup_file(&file)),
-        Err(error) => (None, Err(error)),
+        Ok(stamp) => (Some(stamp), confirm_startup_file()),
+        Err(error) => (None, StartupConfirmation::Unconfirmed(error.to_string())),
     };
     let text = read_regular_file_with_len(&file, metadata.len(), MAX_CONFIG_BYTES);
-    // On Linux the lease only needs to cover the read.
     drop(file);
     let parsed = text
         .map_err(read_error)
@@ -342,16 +366,14 @@ fn read_startup_file(path: &Path) -> StartupRead {
     }
 }
 
-fn confirm_startup_file(_file: &File) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    return utils41::regular_file::read_lease::acquire(_file);
-    #[cfg(target_os = "windows")]
-    return Ok(());
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "cannot exclude an active config writer on this platform",
-    ))
+fn confirm_startup_file() -> StartupConfirmation {
+    if cfg!(target_os = "windows") {
+        StartupConfirmation::Confirmed
+    } else {
+        StartupConfirmation::Unconfirmed(
+            "cannot exclude an active config writer on this platform".into(),
+        )
+    }
 }
 
 pub(super) fn load_startup_config(path: &Path) -> StartupConfig {
@@ -367,10 +389,8 @@ fn resolve_startup_config(
         confirmation,
         stamp,
     } = read;
-    let retry = confirmation
-        .as_ref()
-        .is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
-    let confirmed = confirmation.is_ok();
+    let retry = matches!(confirmation, StartupConfirmation::Retry);
+    let confirmed = matches!(confirmation, StartupConfirmation::Confirmed);
     let missing = matches!(&parsed, Err(ConfigLoadError::Read { source, .. })
         if source.kind() == ErrorKind::NotFound);
     let unreadable = parsed.is_err() && !missing;
@@ -400,12 +420,11 @@ fn resolve_startup_config(
         config.command_editor.max_persistent_history_per_dir = KEEP_ALL_PERSISTENT_HISTORY;
         pending_limits.per_directory =
             configured_limit.filter(|&limit| limit < KEEP_ALL_PERSISTENT_HISTORY);
-        if let Err(error) = confirmation
+        if let StartupConfirmation::Unconfirmed(reason) = confirmation
             && configured_limit.is_some()
-            && !retry
         {
             warn!(
-                "Persistent history pruning deferred: cannot confirm {}: {error}",
+                "Persistent history pruning deferred: cannot confirm {}: {reason}",
                 path.display()
             );
         }
@@ -424,7 +443,7 @@ fn resolve_startup_config(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     use std::io::Write as _;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use std::time::Instant;
@@ -439,14 +458,14 @@ mod tests {
     use super::*;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     use crate::runtime::ConfigPublication;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     use crate::runtime::WATCH_DEBOUNCE;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    use crate::runtime::publication::ReloadStatus;
     #[cfg(target_os = "windows")]
     use crate::runtime::publication::confirmed_save;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    use crate::runtime::publication::deferred_settings_warning;
     use crate::runtime::publication::save_confidence;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     use crate::runtime::tests::TEST_TIMEOUT;
     #[cfg(target_os = "windows")]
     use crate::runtime::watch_event::write_complete;
@@ -462,13 +481,8 @@ mod tests {
         {
             let current = current.lock();
             let config = &current.as_ref().unwrap().config;
-            if cfg!(target_os = "linux") {
-                assert_eq!(config.reload, ConfigReload::Unconfirmed);
-                assert_eq!(config.scrollback_lines, crate::DEFAULT_SCROLLBACK);
-            } else {
-                assert_eq!(config.reload, ConfigReload::Debounced);
-                assert_eq!(config.scrollback_lines, 5);
-            }
+            assert_eq!(config.reload, ConfigReload::Debounced);
+            assert_eq!(config.scrollback_lines, 5);
         }
 
         let rename = EventKind::Modify(ModifyKind::Name(RenameMode::To));
@@ -486,7 +500,13 @@ mod tests {
             ..Default::default()
         });
 
-        for (lines, pending) in [(100, None), (150, None), (50, Some(50)), (50, Some(50))] {
+        for (lines, pending) in [
+            (100, None),
+            (150, None),
+            (5, Some(5)),
+            (50, Some(50)),
+            (50, Some(50)),
+        ] {
             let parsed = parse_loaded_config(
                 Path::new("config.toml"),
                 &format!("scrollback_lines = {lines}"),
@@ -504,6 +524,96 @@ mod tests {
                 pending
             );
         }
+    }
+
+    #[test]
+    fn approved_scrollback_survives_equivalent_debounced_reloads() {
+        use crate::runtime::approve_limits;
+
+        let current = ConfigRuntime::with_config(Config {
+            scrollback_lines: 100,
+            ..Default::default()
+        });
+        let reload = |contents| {
+            let parsed = parse_loaded_config(Path::new("config.toml"), contents).unwrap();
+            install_config(&current, parsed, ConfigReload::Debounced);
+            current.published.load_full()
+        };
+
+        let reduced = reload("scrollback_lines = 50");
+        assert_eq!(reduced.pending_limits.scrollback, Some(50));
+        assert!(!reduced.allows_scrollback_trim());
+
+        {
+            let mut guard = current.lock();
+            let live = guard.as_mut().unwrap();
+            assert!(approve_limits(live, reduced.pending_limits).is_some());
+            current.published.store(Arc::clone(&live.config));
+        }
+        assert!(current.published.load().allows_scrollback_trim());
+
+        let same_limit = reload("opacity = 0.8\nscrollback_lines = 50");
+        assert_eq!(same_limit.approved_limits.scrollback, Some(50));
+        assert_eq!(same_limit.pending_limits.scrollback, None);
+        assert!(same_limit.allows_scrollback_trim());
+
+        let lower_again = reload("opacity = 0.8\nscrollback_lines = 25");
+        assert_eq!(lower_again.approved_limits.scrollback, None);
+        assert_eq!(lower_again.pending_limits.scrollback, Some(25));
+        assert!(!lower_again.allows_scrollback_trim());
+    }
+
+    #[test]
+    fn approving_other_limits_preserves_approved_scrollback() {
+        use crate::runtime::approve_limits;
+
+        let current = ConfigRuntime::with_config(Config {
+            scrollback_lines: 100,
+            ..Default::default()
+        });
+        let reload = |contents| {
+            let parsed = parse_loaded_config(Path::new("config.toml"), contents).unwrap();
+            install_config(&current, parsed, ConfigReload::Debounced);
+            current.published.load_full()
+        };
+
+        let reduced = reload("scrollback_lines = 50");
+        {
+            let mut guard = current.lock();
+            let live = guard.as_mut().unwrap();
+            assert!(approve_limits(live, reduced.pending_limits).is_some());
+            current.published.store(Arc::clone(&live.config));
+        }
+
+        let history_reduced = reload(
+            "scrollback_lines = 50\n[command_editor]\nmax_history = \
+             10\nmax_persistent_history_per_dir = 5",
+        );
+        assert_eq!(history_reduced.approved_limits.scrollback, Some(50));
+        assert_eq!(
+            history_reduced.command_editor.max_history,
+            Config::default().command_editor.max_history
+        );
+        assert_eq!(
+            history_reduced.pending_limits,
+            crate::HistoryLimits {
+                scrollback: None,
+                commands: Some(10),
+                per_directory: Some(5),
+            }
+        );
+
+        {
+            let mut guard = current.lock();
+            let live = guard.as_mut().unwrap();
+            assert!(approve_limits(live, history_reduced.pending_limits).is_some());
+            current.published.store(Arc::clone(&live.config));
+        }
+        let approved = current.published.load();
+        assert_eq!(approved.approved_limits.scrollback, Some(50));
+        assert!(approved.allows_scrollback_trim());
+        assert_eq!(approved.command_editor.max_history, 10);
+        assert_eq!(approved.command_editor.max_persistent_history_per_dir, 5);
     }
 
     #[test]
@@ -605,7 +715,7 @@ mod tests {
             ),
         ] {
             std::fs::write(&path, text).unwrap();
-            if cfg!(any(target_os = "linux", target_os = "windows")) {
+            if cfg!(target_os = "windows") {
                 check(limit, trim);
             } else {
                 check(usize::MAX, None);
@@ -622,7 +732,7 @@ mod tests {
             "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 1",
         )
         .unwrap();
-        let unavailable = Err(std::io::ErrorKind::PermissionDenied.into());
+        let unavailable = StartupConfirmation::Unconfirmed("permission denied".into());
         let StartupConfig {
             config,
             change,
@@ -671,7 +781,7 @@ mod tests {
             path,
             StartupRead {
                 parsed: parse_loaded_config(path, invalid),
-                confirmation: Ok(()),
+                confirmation: StartupConfirmation::Confirmed,
                 stamp: None,
             },
         );
@@ -719,7 +829,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[test]
     fn startup_keeps_history_until_a_split_save_finishes() {
         let dir = tempfile::tempdir().unwrap();
@@ -737,9 +847,6 @@ mod tests {
         } = load_startup_config(&path);
         let retry = observed.retry;
         assert!(retry);
-        #[cfg(target_os = "linux")]
-        assert_eq!(config.opacity, 0.5);
-        #[cfg(target_os = "windows")]
         assert_eq!(config.opacity, Config::default().opacity);
         assert_eq!(change.persistent_history_trim, None);
         assert_eq!(
@@ -757,11 +864,11 @@ mod tests {
         write!(writer, "000").unwrap();
         drop(writer);
 
-        let (replacement, status) = publication
+        let (replacement, confidence) = publication
             .flush(&path, publication.deadline().unwrap())
             .unwrap();
 
-        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        let installed = install_config(&current, replacement.unwrap(), confidence);
         assert_eq!(installed.change.persistent_history_trim, Some(1000));
         assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.5);
         assert_eq!(
@@ -776,7 +883,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[test]
     fn a_completed_startup_save_without_a_limit_does_not_trim_all_history() {
         let dir = tempfile::tempdir().unwrap();
@@ -800,16 +907,16 @@ mod tests {
 
         let mut publication = ConfigPublication::new(retry);
         let timeout = Instant::now() + TEST_TIMEOUT;
-        let (replacement, status) = loop {
+        let (replacement, confidence) = loop {
             if let Some(replacement) = publication.flush(&path, publication.deadline().unwrap()) {
                 break replacement;
             }
             assert!(Instant::now() < timeout, "startup save was not confirmed");
             std::thread::sleep(WATCH_DEBOUNCE);
         };
-        assert_eq!(status.confidence(), ConfigReload::Confirmed);
+        assert_eq!(confidence, ConfigReload::Confirmed);
 
-        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        let installed = install_config(&current, replacement.unwrap(), confidence);
         assert_eq!(installed.change.persistent_history_trim, None);
         let config = current.lock();
         let config = &config.as_ref().unwrap().config;
@@ -1010,18 +1117,18 @@ mod tests {
                 write!(writer, "opacity = 0.7").unwrap();
                 let mut publication = ConfigPublication::default();
                 let deadline = Instant::now();
-                publication.saved(event, None, deadline);
+                publication.saved(event, deadline);
                 assert!(publication.flush(&path, deadline).is_none());
                 assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.5);
 
                 write!(writer, "5").unwrap();
                 drop(writer);
-                let (replacement, status) = publication
+                let (replacement, confidence) = publication
                     .flush(&path, publication.deadline().unwrap())
                     .unwrap();
-                assert_eq!(status.confidence(), save_confidence(event));
+                assert_eq!(confidence, save_confidence(event));
 
-                install_config(&current, replacement.unwrap(), status.confidence());
+                install_config(&current, replacement.unwrap(), confidence);
                 assert_eq!(current.lock().as_ref().unwrap().config.opacity, 0.75);
                 assert_eq!(publication.deadline(), None);
             }
@@ -1042,8 +1149,8 @@ mod tests {
         ] {
             assert!(write_complete(kind));
             assert!(!confirmed_save(kind));
-            let status = ReloadStatus::Confidence(save_confidence(kind));
-            assert_eq!(status.confidence(), ConfigReload::Debounced);
+            let confidence = save_confidence(kind);
+            assert_eq!(confidence, ConfigReload::Debounced);
             for value in ["5", "0", "'5'", "-1", "[5]", "true", "2.5", "500"] {
                 let current = ConfigRuntime::with_config(previous.clone());
                 let text = format!(
@@ -1051,9 +1158,9 @@ mod tests {
                 );
                 let parsed = parse_loaded_config(path, &text).unwrap();
 
-                let installed = install_config(&current, parsed, status.confidence());
+                let installed = install_config(&current, parsed, confidence);
                 assert_eq!(installed.change.persistent_history_trim, None);
-                let warning = status.deferred_settings_warning(path, &installed.deferred);
+                let warning = deferred_settings_warning(confidence, path, &installed.deferred);
                 let config = current.lock().as_ref().unwrap().config.clone();
                 assert_eq!(config.opacity, 0.7);
                 assert_eq!(config.reload, ConfigReload::Debounced);
@@ -1083,7 +1190,7 @@ mod tests {
                     );
                 }
             }
-            assert!(status.deferred_settings_warning(path, &[]).is_none());
+            assert!(deferred_settings_warning(confidence, path, &[]).is_none());
         }
 
         let current = ConfigRuntime::with_config(previous);
@@ -1094,36 +1201,40 @@ mod tests {
             assert!(installed.deferred.is_empty());
             assert_eq!(installed.change.persistent_history_trim, None);
         }
-        let unconfirmed = ReloadStatus::Confidence(ConfigReload::Unconfirmed);
         assert!(
-            unconfirmed
-                .deferred_settings_warning(path, &["command_editor.max_persistent_history_per_dir"])
-                .unwrap()
-                .log
-                .contains("Restart term41 after the save finishes")
+            deferred_settings_warning(
+                ConfigReload::Unconfirmed,
+                path,
+                &["command_editor.max_persistent_history_per_dir"],
+            )
+            .unwrap()
+            .log
+            .contains("Restart term41 after the save finishes")
         );
         for mode in [RenameMode::To, RenameMode::Both] {
             let kind = EventKind::Modify(ModifyKind::Name(mode));
             assert!(confirmed_save(kind));
             assert_eq!(save_confidence(kind), ConfigReload::Confirmed);
         }
-        let status = ReloadStatus::Confidence(ConfigReload::Confirmed);
         assert!(
-            status
-                .deferred_settings_warning(path, &["command_editor.max_persistent_history_per_dir"])
-                .is_none()
+            deferred_settings_warning(
+                ConfigReload::Confirmed,
+                path,
+                &["command_editor.max_persistent_history_per_dir"],
+            )
+            .is_none()
         );
         let parsed =
             parse_loaded_config(path, "[command_editor]\nmax_persistent_history_per_dir = 5")
                 .unwrap();
-        let installed = install_config(&current, parsed, status.confidence());
+        let installed = install_config(&current, parsed, ConfigReload::Confirmed);
         assert_eq!(installed.change.persistent_history_trim, Some(5));
         assert!(installed.deferred.is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn macos_catch_up_applies_layout_without_pruning_persistent_history() {
+    fn debounced_catch_up_applies_layout_without_pruning_persistent_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let current = ConfigRuntime::with_config(Config::default());
@@ -1136,9 +1247,9 @@ mod tests {
         let mut publication = ConfigPublication::default();
         let due = Instant::now();
         publication.catch_up(due);
-        let (replacement, status) = publication.flush(&path, due).unwrap();
-        assert_eq!(status.confidence(), ConfigReload::Debounced);
-        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        let (replacement, confidence) = publication.flush(&path, due).unwrap();
+        assert_eq!(confidence, ConfigReload::Debounced);
+        let installed = install_config(&current, replacement.unwrap(), confidence);
         assert_eq!(
             installed.deferred,
             ["command_editor.max_persistent_history_per_dir"]
@@ -1159,9 +1270,9 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn macos_rename_does_not_confirm_persistent_history_reductions() {
+    fn debounced_rename_does_not_confirm_persistent_history_reductions() {
         let path = Path::new("config.toml");
 
         let initial = Config::default();
@@ -1173,14 +1284,13 @@ mod tests {
         };
         for mode in [RenameMode::Any, RenameMode::To, RenameMode::Both] {
             let kind = EventKind::Modify(ModifyKind::Name(mode));
-            let status = ReloadStatus::Confidence(save_confidence(kind));
-            assert_eq!(status.confidence(), ConfigReload::Debounced);
+            let confidence = save_confidence(kind);
+            assert_eq!(confidence, ConfigReload::Debounced);
             let installed = install(
                 "[command_editor]\nmax_persistent_history_per_dir = 5",
-                status.confidence(),
+                confidence,
             );
-            let warning = status
-                .deferred_settings_warning(path, &installed.deferred)
+            let warning = deferred_settings_warning(confidence, path, &installed.deferred)
                 .unwrap()
                 .log;
             assert!(warning.contains("command_editor.max_persistent_history_per_dir"));
@@ -1193,6 +1303,35 @@ mod tests {
             ConfigReload::Debounced,
         );
         assert!(installed.deferred.is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn debounced_save_without_explicit_history_limit_does_not_warn_after_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "opacity = 0.8").unwrap();
+        let startup = load_startup_config(&path);
+        assert_eq!(
+            startup.config.command_editor.max_persistent_history_per_dir,
+            KEEP_ALL_PERSISTENT_HISTORY
+        );
+        assert_eq!(startup.config.pending_limits.per_directory, None);
+
+        let current = ConfigRuntime::with_snapshot(startup.config);
+        let parsed = parse_loaded_config(&path, "opacity = 0.9").unwrap();
+        let installed = install_config(&current, parsed, ConfigReload::Debounced);
+        assert!(installed.deferred.is_empty());
+        assert!(
+            deferred_settings_warning(ConfigReload::Debounced, &path, &installed.deferred)
+                .is_none()
+        );
+        let live = current.published.load();
+        assert_eq!(live.opacity, 0.9);
+        assert_eq!(
+            live.command_editor.max_persistent_history_per_dir,
+            KEEP_ALL_PERSISTENT_HISTORY
+        );
     }
 
     #[test]

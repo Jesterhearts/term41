@@ -713,7 +713,6 @@ dependencies = [
  "cursor-icon",
  "dirs 7.0.0",
  "indexmap",
- "libc",
  "log",
  "notify",
  "palette",
@@ -5641,7 +5640,6 @@ version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "libc",
- "linux-raw-sys 0.12.1",
  "palette",
  "png",
  "rustix 1.1.6",

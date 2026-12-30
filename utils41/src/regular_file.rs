@@ -3,24 +3,17 @@ use std::io;
 use std::io::Read;
 use std::path::Path;
 
-#[cfg(target_os = "linux")]
-pub mod read_lease;
-
-/// Read bounded UTF-8 text without acquiring a read lease.
-pub fn read_regular_text(
-    path: &Path,
-    max_bytes: u64,
-) -> io::Result<String> {
-    read_regular_file(&open_regular_file(path)?, max_bytes)
-}
-
-/// Read a bounded regular text file. On Windows and on Linux with read leases
-/// available, return `WouldBlock` if another handle is open for writing.
+/// Read a bounded regular text file.
+///
+/// On Windows, file share modes exclude open writers and return `WouldBlock`.
+/// On Linux and macOS, this reads the regular file directly without taking a
+/// kernel read lease; callers rely on debounced reload handling rather than
+/// Linux `F_SETLEASE` writer exclusion.
 pub fn read_completed_text(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<String> {
-    read_completed_file(&open_regular_file(path)?, max_bytes)
+    read_regular_file(&open_regular_file(path)?, max_bytes)
 }
 
 /// The phase that failed while reading an optional regular text file.
@@ -32,12 +25,18 @@ pub enum CompletedTextError {
 
 /// Read like [`read_completed_text`], returning `None` if the path is missing
 /// or is not a regular file. Other failures retain their phase.
+///
+/// Design note: On Windows, file share modes return `WouldBlock` when a writer
+/// holds the file open. Linux intentionally matches macOS by reading the
+/// regular file directly without taking a kernel `F_SETLEASE` read lease,
+/// accepting that concurrent open writers on Linux (including during
+/// `scripting41` rescans) are not excluded via `WouldBlock`.
 pub fn read_completed_text_if_regular(
     path: &Path,
     max_bytes: u64,
 ) -> Result<Option<String>, CompletedTextError> {
     match try_open_regular_file(path) {
-        Ok((file, _)) => read_completed_file(&file, max_bytes)
+        Ok((file, _)) => read_regular_file(&file, max_bytes)
             .map(Some)
             .map_err(CompletedTextError::Read),
         Err(RegularOpenError::NonRegular) => Ok(None),
@@ -49,19 +48,6 @@ pub fn read_completed_text_if_regular(
         Err(RegularOpenError::Inspect(error)) => Err(CompletedTextError::Inspect(error)),
         Err(RegularOpenError::Open(error)) => Err(CompletedTextError::Read(error)),
     }
-}
-
-fn read_completed_file(
-    file: &fs::File,
-    max_bytes: u64,
-) -> io::Result<String> {
-    #[cfg(target_os = "linux")]
-    if let Err(error) = read_lease::acquire(file)
-        && error.kind() == io::ErrorKind::WouldBlock
-    {
-        return Err(error);
-    }
-    read_regular_file(file, max_bytes)
 }
 
 /// Open a regular file for reading. The path may be a symlink.

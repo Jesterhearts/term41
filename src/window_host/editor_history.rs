@@ -1312,7 +1312,7 @@ mod tests {
                 &store,
                 history41::HistoryQuery {
                     cwd: cwd.clone(),
-                    limit: seed_count + 3,
+                    limit: seed_count + 4,
                     include_global_fallback: false,
                 },
                 key.clone(),
@@ -1323,7 +1323,7 @@ mod tests {
             assert_eq!(recent.last().unwrap().command, expected_oldest);
             let global = history41::recent_commands(
                 &store,
-                history41::HistoryQuery::cwd(cwd.join("unvisited"), seed_count + 3),
+                history41::HistoryQuery::cwd(cwd.join("unvisited"), seed_count + 4),
             )
             .unwrap();
             assert_eq!(global.len(), expected_global);
@@ -1357,7 +1357,18 @@ mod tests {
         );
 
         let change = reload("[command_editor]\nmax_persistent_history_per_dir = 1".into());
-        assert_eq!(change.persistent_history_trim, Some(1));
-        save("after confirmed reload", 1, 20, "after confirmed reload");
+        assert_eq!(change.persistent_history_trim, None);
+        let pending = config41::config_snapshot().pending_limits;
+        assert_eq!(pending.per_directory, Some(1));
+        save(
+            "after debounced reload",
+            seed_count + 3,
+            seed_count + 3,
+            "old 0",
+        );
+
+        let approved = config41::apply_history_limits(pending).unwrap();
+        assert_eq!(approved.persistent_history_trim, Some(1));
+        save("after approved reload", 1, 20, "after approved reload");
     }
 }

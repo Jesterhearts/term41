@@ -12,9 +12,6 @@ web-time = { version = "1", optional = true }
 [dev-dependencies]
 tempfile.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-linux-raw-sys = { version = "0.12", optional = true }
-
 [target."cfg(unix)".dependencies]
 libc   = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["process"], optional = true }
@@ -27,7 +24,7 @@ default        = ["palette", "web-time"]
 base64         = ["dep:base64"]
 palette        = ["dep:palette"]
 png            = ["dep:png"]
-regular-file   = ["dep:libc", "dep:linux-raw-sys"]
+regular-file   = ["dep:libc"]
 web-time       = ["dep:web-time"]
 worker-process = ["dep:rustix"]
 
