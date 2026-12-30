@@ -2746,6 +2746,117 @@ pub(crate) mod test_support {
     use crate::window_host::InputEndpoint;
     use crate::window_host::WindowHost;
 
+    pub(crate) struct RenderFixture {
+        pub(crate) window: WindowHost,
+        pub(crate) messages: mpsc::Receiver<AppEvent>,
+        pub(crate) renderer: RenderHost,
+        _readers: Vec<pty_pipe41::PtyReader>,
+    }
+
+    impl RenderFixture {
+        pub(crate) fn new(
+            first_tab: ViewId,
+            size: (u32, u32),
+        ) -> Self {
+            let (mut window, messages) = crate::window_host::headless_host();
+            let mut renderer = connect_renderer(&mut window, first_tab);
+            renderer.session.window_size = size;
+            window.metrics.window_size = size;
+            Self {
+                window,
+                messages,
+                renderer,
+                _readers: Vec::new(),
+            }
+        }
+
+        pub(crate) fn open_tabs(
+            &mut self,
+            tabs: &[(TabId, ViewId)],
+        ) {
+            let startup: Vec<_> = tabs
+                .iter()
+                .map(|&(tab_id, view_id)| {
+                    let (tab, endpoint, reader) = test_tab_pty(view_id, "exec cat");
+                    self.window.input.endpoints.insert(view_id, endpoint);
+                    self._readers.push(reader);
+                    (tab_id, tab)
+                })
+                .collect();
+            self.renderer.accept_startup_tabs_with_ids(startup);
+        }
+
+        pub(crate) fn open_auto_tabs(
+            &mut self,
+            views: &[ViewId],
+        ) {
+            let startup: Vec<_> = views
+                .iter()
+                .map(|&view_id| {
+                    let (tab, endpoint, reader) = test_tab_pty(view_id, "exec cat");
+                    self.window.input.endpoints.insert(view_id, endpoint);
+                    self._readers.push(reader);
+                    tab
+                })
+                .collect();
+            self.renderer.accept_startup_tabs(startup);
+        }
+
+        pub(crate) fn split_cat_pane(
+            &mut self,
+            target: ViewId,
+            axis: term41::split::SplitAxis,
+            new_pane: ViewId,
+        ) {
+            let (tab, endpoint, reader) = test_tab_pty(new_pane, "exec cat");
+            self.window.input.endpoints.insert(new_pane, endpoint);
+            self._readers.push(reader);
+            self.renderer.session.tabs.push(tab);
+            assert!(
+                self.renderer
+                    .session
+                    .splits
+                    .split_pane(target, axis, new_pane)
+            );
+        }
+
+        pub(crate) fn focus_pane(
+            &mut self,
+            pane: ViewId,
+        ) {
+            self.renderer.session.active_tab_id = pane;
+            self.renderer.session.splits.focus_pane(pane);
+            self.renderer.session.reconcile_active_tab_grid();
+            self.renderer.session.sync_active_input_tab();
+            self.deliver();
+        }
+
+        pub(crate) fn deliver(&mut self) {
+            deliver_window_messages(&mut self.window, &self.messages);
+        }
+
+        pub(crate) fn sync(&mut self) {
+            self.renderer.drain_render_events();
+            self.deliver();
+        }
+
+        pub(crate) fn pane_viewport(
+            &self,
+            id: ViewId,
+        ) -> terminal41::Viewport {
+            *self
+                .renderer
+                .session
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .unwrap()
+                .terminal
+                .lock()
+                .viewport()
+        }
+    }
+
     pub(crate) fn connect_renderer(
         window: &mut WindowHost,
         first_tab: ViewId,
@@ -4933,77 +5044,54 @@ fn split_tab_reconciles_each_pane_grid_and_publishes_split_visibility_and_tab_ba
 fn split_tab_selection_routes_to_focused_pane_and_survives_root_pane_exit() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [left, right, other] = [ViewId(1), ViewId(2), ViewId(3)];
-    let mut renderer = connect_renderer(&mut window, left);
-    renderer.session.window_size = (1000, 600);
-
-    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
-    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
-    let (other_tab, other_ep, _other_reader) = test_tab_pty(other, "exec cat");
-    window.input.endpoints.insert(left, left_ep);
-    window.input.endpoints.insert(right, right_ep);
-    window.input.endpoints.insert(other, other_ep);
-
-    renderer.accept_startup_tabs(vec![left_tab, other_tab]);
-    renderer.session.tabs.push(right_tab);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(left, SplitAxis::Horizontal, right)
-    );
-    renderer.session.active_tab_id = right;
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(right));
+    let mut fx = test_support::RenderFixture::new(left, (1000, 600));
+    fx.open_auto_tabs(&[left, other]);
+    fx.split_cat_pane(left, SplitAxis::Horizontal, right);
+    fx.focus_pane(right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
     // NextTab from non-primary focused pane `right` moves to `other`, and
     // PrevTab returns directly to `right` (not `left`).
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::NextTab,
         right,
     ));
-    assert_eq!(window.input.active_tab, Some(other));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, other);
+    assert_eq!(fx.window.input.active_tab, Some(other));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, other);
 
-    let left_tab_id = renderer.session.splits.tab_id_for_pane(left).unwrap();
-    let other_tab_id = renderer.session.splits.tab_id_for_pane(other).unwrap();
+    let left_tab_id = fx.renderer.session.splits.tab_id_for_pane(left).unwrap();
+    let other_tab_id = fx.renderer.session.splits.tab_id_for_pane(other).unwrap();
 
     // Selecting tab-bar entry `left_tab_id` routes window input immediately to
     // its focused pane `right` even before the renderer replies.
-    crate::window_host::select_input_tab(&mut window, left_tab_id);
-    assert_eq!(window.input.active_tab, Some(right));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, right);
-    assert_eq!(window.input.active_tab, Some(right));
+    crate::window_host::select_input_tab(&mut fx.window, left_tab_id);
+    assert_eq!(fx.window.input.active_tab, Some(right));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
     // If the original root pane `left` exits, the surviving tab keeps its
     // stable tab-bar ID `left_tab_id` and stays selectable after switching
     // away.
-    renderer.session.handle_child_exited(left);
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert!(!window.input.endpoints.contains_key(&left));
+    fx.renderer.session.handle_child_exited(left);
+    fx.deliver();
+    assert!(!fx.window.input.endpoints.contains_key(&left));
     assert_eq!(
-        window.render.input_state.lock().tab_order,
+        fx.window.render.input_state.lock().tab_order,
         vec![left_tab_id, other_tab_id]
     );
 
-    crate::window_host::select_input_tab(&mut window, other_tab_id);
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(other));
+    crate::window_host::select_input_tab(&mut fx.window, other_tab_id);
+    fx.sync();
+    assert_eq!(fx.window.input.active_tab, Some(other));
 
-    crate::window_host::select_input_tab(&mut window, left_tab_id);
-    assert_eq!(window.input.active_tab, Some(right));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, right);
+    crate::window_host::select_input_tab(&mut fx.window, left_tab_id);
+    assert_eq!(fx.window.input.active_tab, Some(right));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, right);
 }
 
 #[cfg(all(test, unix))]
@@ -5011,23 +5099,16 @@ fn split_tab_selection_routes_to_focused_pane_and_survives_root_pane_exit() {
 fn host_resize_is_suppressed_and_restored_for_split_panes() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
-    let mut renderer = connect_renderer(&mut window, left);
-    renderer.session.window_size = (1000, 600);
+    let mut fx = test_support::RenderFixture::new(left, (1000, 600));
 
     let mut host_resize_config = Config::default();
     host_resize_config.feature_permissions.host_resize = true;
-    renderer.apply_config(host_resize_config, false);
+    fx.renderer.apply_config(host_resize_config, false);
 
-    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
-    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
-    window.input.endpoints.insert(left, left_ep);
-    window.input.endpoints.insert(right, right_ep);
-
-    renderer.accept_startup_tabs(vec![left_tab]);
+    fx.open_auto_tabs(&[left]);
     assert!(
-        renderer.session.tabs[0]
+        fx.renderer.session.tabs[0]
             .terminal
             .lock()
             .pane()
@@ -5037,29 +5118,11 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     );
 
     // Split the tab: host_resize permission is suppressed on both panes.
-    renderer.session.tabs.push(right_tab);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(left, SplitAxis::Horizontal, right)
-    );
-    renderer.session.active_tab_id = right;
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
+    fx.split_cat_pane(left, SplitAxis::Horizontal, right);
+    fx.focus_pane(right);
 
-    let assigned_cols = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == right)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .cols;
-    for tab in &renderer.session.tabs {
+    let assigned_cols = fx.pane_viewport(right).cols;
+    for tab in &fx.renderer.session.tabs {
         assert!(
             !tab.terminal
                 .lock()
@@ -5073,41 +5136,27 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     // DECSCPP (132-column mode) must not widen a split pane.
     let mut parser = TerminalProcessor::new();
     let effects = {
-        let mut terminal = window.input.endpoints[&right].terminal.lock();
+        let mut terminal = fx.window.input.endpoints[&right].terminal.lock();
         parser.process_bytes(&mut terminal, b"\x1b[?3h")
     };
     assert_eq!(effects.resize_request, None);
-    assert_eq!(
-        window.input.endpoints[&right]
-            .terminal
-            .lock()
-            .viewport()
-            .cols,
-        assigned_cols
-    );
+    assert_eq!(fx.pane_viewport(right).cols, assigned_cols);
 
     // Even if an in-flight DECSCPP mutated the terminal before the split took
     // effect, rejecting the resize request refits the pane back to its split
     // slot.
-    window.input.endpoints[&right]
+    fx.window.input.endpoints[&right]
         .terminal
         .lock()
         .resize(132, 24);
-    crate::window_host::request_window_grid_size(&mut window, 132, 24);
-    renderer.drain_render_events();
-    assert_eq!(
-        window.input.endpoints[&right]
-            .terminal
-            .lock()
-            .viewport()
-            .cols,
-        assigned_cols
-    );
+    crate::window_host::request_window_grid_size(&mut fx.window, 132, 24);
+    fx.renderer.drain_render_events();
+    assert_eq!(fx.pane_viewport(right).cols, assigned_cols);
 
     // Closing the sibling restores the configured host_resize permission.
-    renderer.session.handle_child_exited(left);
+    fx.renderer.session.handle_child_exited(left);
     assert!(
-        renderer.session.tabs[0]
+        fx.renderer.session.tabs[0]
             .terminal
             .lock()
             .pane()
@@ -5122,29 +5171,16 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
 fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [active, bg_left, bg_right] = [ViewId(1), ViewId(2), ViewId(3)];
     let [active_tab, bg_tab] = [TabId(10), TabId(20)];
-    let mut renderer = connect_renderer(&mut window, active);
-    let (active_t, active_ep, _r1) = test_tab_pty(active, "exec cat");
-    let (bg_left_t, bg_left_ep, _r2) = test_tab_pty(bg_left, "exec cat");
-    let (bg_right_t, bg_right_ep, _r3) = test_tab_pty(bg_right, "exec cat");
-    window.input.endpoints.insert(active, active_ep);
-    window.input.endpoints.insert(bg_left, bg_left_ep);
-    window.input.endpoints.insert(bg_right, bg_right_ep);
-    renderer.accept_startup_tabs_with_ids(vec![(active_tab, active_t), (bg_tab, bg_left_t)]);
-    renderer.session.tabs.push(bg_right_t);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(bg_left, SplitAxis::Horizontal, bg_right)
-    );
-    renderer.session.sync_input_state();
-    test_support::deliver_window_messages(&mut window, &messages);
+    let mut fx = test_support::RenderFixture::new(active, (640, 384));
+    fx.open_tabs(&[(active_tab, active), (bg_tab, bg_left)]);
+    fx.split_cat_pane(bg_left, SplitAxis::Horizontal, bg_right);
+    fx.renderer.session.sync_input_state();
+    fx.deliver();
 
-    crate::window_host::open_window_picker(&mut window, bg_tab, Vec::new());
-    window.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+    crate::window_host::open_window_picker(&mut fx.window, bg_tab, Vec::new());
+    fx.window.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
         tab_id: bg_tab,
         x: 0.0,
         hovered_item: None,
@@ -5152,10 +5188,10 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
 
     // Closing one pane of the background split tab leaves the tab alive, so its
     // tab context menu and window picker stay open.
-    renderer.session.handle_child_exited(bg_left);
-    test_support::deliver_window_messages(&mut window, &messages);
+    fx.renderer.session.handle_child_exited(bg_left);
+    fx.deliver();
     {
-        let state = window.render.input_state.lock();
+        let state = fx.window.render.input_state.lock();
         assert!(state.tab_context_menu.is_some());
         assert!(state.modals.window_picker().is_some());
     }
@@ -5163,9 +5199,9 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
     // Closing the final pane of the background tab removes the tab from
     // `input_state.splits` before the window thread processes `Remove`, yet
     // both tab-owned overlays must still be dismissed.
-    renderer.session.handle_child_exited(bg_right);
+    fx.renderer.session.handle_child_exited(bg_right);
     assert!(
-        window
+        fx.window
             .render
             .input_state
             .lock()
@@ -5173,8 +5209,8 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
             .tab(bg_tab)
             .is_none()
     );
-    test_support::deliver_window_messages(&mut window, &messages);
-    let state = window.render.input_state.lock();
+    fx.deliver();
+    let state = fx.window.render.input_state.lock();
     assert!(state.tab_context_menu.is_none());
     assert!(state.modals.window_picker().is_none());
 }
@@ -5185,56 +5221,46 @@ fn detaching_and_attaching_a_split_tab_preserves_tree_ratios_zoom_and_focus() {
     use term41::split::ResizeDirection;
     use term41::split::SplitAxis;
 
-    let (mut source, source_messages) = headless_host();
-    let (mut target, target_messages) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(10);
-    let mut source_renderer = connect_renderer(&mut source, left);
-    let mut target_renderer = connect_renderer(&mut target, left);
-    source_renderer.session.window_size = (1000, 600);
-    target_renderer.session.window_size = (800, 500);
+    let mut source = test_support::RenderFixture::new(left, (1000, 600));
+    let mut target = test_support::RenderFixture::new(left, (800, 500));
 
-    let (left_t, left_ep, _r1) = test_tab_pty(left, "exec cat");
-    let (right_t, right_ep, _r2) = test_tab_pty(right, "exec cat");
-    source.input.endpoints.insert(left, left_ep);
-    source.input.endpoints.insert(right, right_ep);
-    source_renderer.accept_startup_tabs_with_ids(vec![(tab_id, left_t)]);
-    source_renderer.session.tabs.push(right_t);
+    source.open_tabs(&[(tab_id, left)]);
+    source.split_cat_pane(left, SplitAxis::Horizontal, right);
     assert!(
-        source_renderer
-            .session
-            .splits
-            .split_pane(left, SplitAxis::Horizontal, right)
-    );
-    assert!(
-        source_renderer
+        source
+            .renderer
             .session
             .splits
             .resize_pane(right, ResizeDirection::Left, 0.2)
     );
     assert_eq!(
-        source_renderer.session.splits.toggle_zoom(right),
+        source.renderer.session.splits.toggle_zoom(right),
         Some(true)
     );
-    source_renderer.session.active_tab_id = right;
-    source_renderer.session.reconcile_active_tab_grid();
-    let expected_tree = source_renderer
+    source.renderer.session.active_tab_id = right;
+    source.renderer.session.reconcile_active_tab_grid();
+    let expected_tree = source
+        .renderer
         .session
         .splits
         .tab(tab_id)
         .unwrap()
         .tree
         .clone();
-    test_support::deliver_window_messages(&mut source, &source_messages);
+    source.deliver();
 
     source
+        .window
         .render
         .transfer_tx
         .send(TabTransfer::Detach(tab_id))
         .unwrap();
-    source_renderer.drain_transfers();
+    source.renderer.drain_transfers();
 
-    let detached = source_messages
+    let detached = source
+        .messages
         .try_iter()
         .find_map(|event| match event {
             AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabDetached(id, Some(detached)))
@@ -5245,14 +5271,15 @@ fn detaching_and_attaching_a_split_tab_preserves_tree_ratios_zoom_and_focus() {
             _ => None,
         })
         .expect("detached split tab");
-    assert_eq!(source_renderer.session.tabs.len(), 0);
-    assert_eq!(source_renderer.session.pending_departures, 1);
+    assert_eq!(source.renderer.session.tabs.len(), 0);
+    assert_eq!(source.renderer.session.pending_departures, 1);
     assert!(detached.restore.was_active);
     assert_eq!(detached.group.pane_ids(), vec![left, right]);
     assert_eq!(detached.group.focused_pane(), right);
     assert_eq!(detached.group.split_tab.tree, expected_tree);
 
     target
+        .window
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
@@ -5263,9 +5290,9 @@ fn detaching_and_attaching_a_split_tab_preserves_tree_ratios_zoom_and_focus() {
             recover_on_stop: true,
         })
         .unwrap();
-    target_renderer.drain_transfers();
+    target.renderer.drain_transfers();
 
-    assert!(target_messages.try_iter().any(|event| matches!(
+    assert!(target.messages.try_iter().any(|event| matches!(
         event,
         AppEvent::WindowLifecycle(
             _,
@@ -5277,10 +5304,10 @@ fn detaching_and_attaching_a_split_tab_preserves_tree_ratios_zoom_and_focus() {
             }
         ) if id == tab_id && views == vec![left, right] && focused_view == right
     )));
-    assert_eq!(target_renderer.session.active_tab_id, right);
-    assert_eq!(target_renderer.session.tabs.len(), 2);
+    assert_eq!(target.renderer.session.active_tab_id, right);
+    assert_eq!(target.renderer.session.tabs.len(), 2);
     assert_eq!(
-        target_renderer.session.splits.tab(tab_id).unwrap().tree,
+        target.renderer.session.splits.tab(tab_id).unwrap().tree,
         expected_tree
     );
 }
@@ -5292,14 +5319,11 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
     use crate::window_host::read_pty_until;
     use crate::window_host::run_local_action;
 
-    let (mut window, messages) = headless_host();
     let dir = tempfile::tempdir().unwrap();
     let initial = ViewId(1);
     let initial_tab = TabId(10);
-    let mut renderer = connect_renderer(&mut window, initial);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
-    window.set_focused_for_test(true);
+    let mut fx = test_support::RenderFixture::new(initial, (1000, 600));
+    fx.window.set_focused_for_test(true);
 
     let (first_tab, mut first_ep, mut first_reader) =
         test_tab_pty(initial, "stty raw -echo; printf ready; exec cat");
@@ -5318,18 +5342,23 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
         .into(),
     );
     TerminalProcessor::new().process_bytes(&mut first_ep.terminal.lock(), b"\x1b[?1004h");
-    window.input.endpoints.insert(initial, first_ep);
-    renderer.accept_startup_tabs_with_ids(vec![(initial_tab, first_tab)]);
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(initial));
-    let full_cols = renderer.session.tabs[0].terminal.lock().viewport().cols;
+    fx.window.input.endpoints.insert(initial, first_ep);
+    fx.renderer
+        .accept_startup_tabs_with_ids(vec![(initial_tab, first_tab)]);
+    fx.deliver();
+    assert_eq!(fx.window.input.active_tab, Some(initial));
+    let full_cols = fx.pane_viewport(initial).cols;
 
     // SplitRight launches a second pane asynchronously and focuses it.
-    assert!(run_local_action(&mut window, Action::SplitRight, initial));
+    assert!(run_local_action(
+        &mut fx.window,
+        Action::SplitRight,
+        initial
+    ));
     let deadline = Instant::now() + timeout;
     let right = loop {
-        renderer.drain_render_events();
-        if let Some(msg) = messages.try_iter().find_map(|event| match event {
+        fx.renderer.drain_render_events();
+        if let Some(msg) = fx.messages.try_iter().find_map(|event| match event {
             AppEvent::Window(_, msg @ WindowMessage::Tab(TabLifecycleMessage::Open { .. })) => {
                 Some(msg)
             }
@@ -5343,48 +5372,33 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
                 unreachable!();
             };
             let new_id = *tab_id;
-            window.handle_message(msg).unwrap();
+            fx.window.handle_message(msg).unwrap();
             break new_id;
         }
         assert!(Instant::now() < deadline, "split pane did not launch");
         std::thread::park_timeout(Duration::from_millis(5));
     };
     assert_ne!(right, initial);
-    assert_eq!(window.input.active_tab, Some(right));
+    assert_eq!(fx.window.input.active_tab, Some(right));
     assert_eq!(
-        renderer.session.splits.panes_in_tab(initial_tab),
+        fx.renderer.session.splits.panes_in_tab(initial_tab),
         vec![initial, right]
     );
-    let initial_split_cols = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == initial)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .cols;
-    let right_split_cols = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == right)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .cols;
+    let initial_split_cols = fx.pane_viewport(initial).cols;
+    let right_split_cols = fx.pane_viewport(right).cols;
     assert!(initial_split_cols < full_cols);
     assert!(right_split_cols < full_cols);
 
     // FocusPaneLeft moves focus back to `initial` and sends DECSET 1004
     // focus-in to `initial`.
-    assert!(run_local_action(&mut window, Action::FocusPaneLeft, right));
-    assert_eq!(window.input.active_tab, Some(initial));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, initial);
+    assert!(run_local_action(
+        &mut fx.window,
+        Action::FocusPaneLeft,
+        right
+    ));
+    assert_eq!(fx.window.input.active_tab, Some(initial));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, initial);
     assert_eq!(
         read_pty_until(&mut first_reader, b"\x1b[O\x1b[I", timeout),
         b"\x1b[I\x1b[O\x1b[I"
@@ -5392,74 +5406,52 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
 
     // ResizePaneRight widens `initial` and EqualizePanes restores balance.
     assert!(run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::ResizePaneRight,
         initial
     ));
-    renderer.drain_render_events();
-    let widened_cols = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == initial)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .cols;
-    assert!(widened_cols > initial_split_cols);
+    fx.renderer.drain_render_events();
+    assert!(fx.pane_viewport(initial).cols > initial_split_cols);
 
     assert!(run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::EqualizePanes,
         initial
     ));
-    renderer.drain_render_events();
-    let equalized_cols = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == initial)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .cols;
-    assert_eq!(equalized_cols, initial_split_cols);
+    fx.renderer.drain_render_events();
+    assert_eq!(fx.pane_viewport(initial).cols, initial_split_cols);
 
     // TogglePaneZoom hides sibling `right` via DECSET 2033; FocusNextPane
     // unzooms and switches focus to `right`.
     assert!(run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::TogglePaneZoom,
         initial
     ));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
+    fx.sync();
     assert!(
-        window.input.endpoints[&right]
+        fx.window.input.endpoints[&right]
             .terminal
             .lock()
             .is_view_hidden()
     );
 
     assert!(run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::FocusNextPane,
         initial
     ));
-    assert_eq!(window.input.active_tab, Some(right));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, right);
     assert!(
-        !window.input.endpoints[&initial]
+        !fx.window.input.endpoints[&initial]
             .terminal
             .lock()
             .is_view_hidden()
     );
     assert!(
-        !window.input.endpoints[&right]
+        !fx.window.input.endpoints[&right]
             .terminal
             .lock()
             .is_view_hidden()
@@ -5473,17 +5465,7 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
     );
-    let bottom_t = Tab {
-        id: bottom,
-        terminal: bottom_ep.terminal.clone(),
-        snapshot_output: bottom_ep.snapshot_output.clone(),
-        route: bottom_ep.route.clone(),
-        pty: bottom_pty,
-        window_sync_epoch: None,
-        synced_grid: None,
-        startup_grid: None,
-        terminal_thread: bottom_worker,
-    };
+    let bottom_t = test_support::tab_from_pty(bottom, &bottom_ep, bottom_pty, bottom_worker);
     let recorder = bottom_ep.recorder.clone();
     let (rec_done_tx, rec_done_rx) = mpsc::channel();
     recorder
@@ -5494,79 +5476,82 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
             },
         )
         .unwrap();
-    window.input.endpoints.insert(bottom, bottom_ep);
-    renderer.session.tabs.push(bottom_t);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(right, term41::split::SplitAxis::Vertical, bottom)
-    );
-    renderer.session.active_tab_id = bottom;
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(bottom));
+    fx.window.input.endpoints.insert(bottom, bottom_ep);
+    fx.renderer.session.tabs.push(bottom_t);
+    assert!(fx.renderer.session.splits.split_pane(
+        right,
+        term41::split::SplitAxis::Vertical,
+        bottom
+    ));
+    fx.focus_pane(bottom);
+    assert_eq!(fx.window.input.active_tab, Some(bottom));
 
     // ClosePane triggers the pane recording confirmation dialog.
-    assert!(run_local_action(&mut window, Action::ClosePane, bottom));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert!(window.render.input_state.lock().modals.recording.is_some());
+    assert!(run_local_action(&mut fx.window, Action::ClosePane, bottom));
+    fx.sync();
+    assert!(
+        fx.window
+            .render
+            .input_state
+            .lock()
+            .modals
+            .recording
+            .is_some()
+    );
 
     // Canceling restores `bottom` and keeps recording active.
     assert!(crate::window_host::handle_recording_popup_key(
-        &mut window,
+        &mut fx.window,
         &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
     ));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(bottom));
+    fx.sync();
+    assert_eq!(fx.window.input.active_tab, Some(bottom));
     assert!(recorder.is_capturing());
 
     // Confirming closes ONLY `bottom` and keeps `initial` + `right` alive.
-    assert!(run_local_action(&mut window, Action::ClosePane, bottom));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    crate::window_host::confirm_recording_close(&mut window);
+    assert!(run_local_action(&mut fx.window, Action::ClosePane, bottom));
+    fx.sync();
+    crate::window_host::confirm_recording_close(&mut fx.window);
     let rec_result = rec_done_rx.recv_timeout(timeout).unwrap();
     crate::window_host::settle_close_recording(
-        &mut window,
+        &mut fx.window,
         &rec_result,
         &rec_result.summary_message(),
     );
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert!(!window.input.endpoints.contains_key(&bottom));
+    fx.sync();
+    assert!(!fx.window.input.endpoints.contains_key(&bottom));
     assert_eq!(
-        renderer.session.splits.panes_in_tab(initial_tab),
+        fx.renderer.session.splits.panes_in_tab(initial_tab),
         vec![initial, right]
     );
-    assert_eq!(window.input.active_tab, Some(right));
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
     // BreakPaneToTab moves `right` into its own tab right after `initial_tab`.
-    assert!(run_local_action(&mut window, Action::BreakPaneToTab, right));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.splits.tab_count(), 2);
+    assert!(run_local_action(
+        &mut fx.window,
+        Action::BreakPaneToTab,
+        right
+    ));
+    fx.sync();
+    assert_eq!(fx.renderer.session.splits.tab_count(), 2);
     assert_eq!(
-        renderer.session.splits.panes_in_tab(initial_tab),
+        fx.renderer.session.splits.panes_in_tab(initial_tab),
         vec![initial]
     );
-    let new_tab = renderer.session.splits.tab_id_for_pane(right).unwrap();
+    let new_tab = fx.renderer.session.splits.tab_id_for_pane(right).unwrap();
     assert_ne!(new_tab, initial_tab);
     assert_eq!(
-        window.render.input_state.lock().tab_order,
+        fx.window.render.input_state.lock().tab_order,
         vec![initial_tab, new_tab]
     );
     assert!(
-        window.input.endpoints[&initial]
+        fx.window.input.endpoints[&initial]
             .terminal
             .lock()
             .is_view_hidden()
     );
     assert!(
-        !window.input.endpoints[&right]
+        !fx.window.input.endpoints[&right]
             .terminal
             .lock()
             .is_view_hidden()
@@ -5578,71 +5563,26 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
 fn stale_divider_ratio_event_cannot_resize_a_newly_selected_split_tab() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [a1, a2, b1, b2] = [ViewId(1), ViewId(2), ViewId(3), ViewId(4)];
     let [tab_a, tab_b] = [TabId(10), TabId(20)];
-    let mut renderer = connect_renderer(&mut window, a1);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
+    let mut fx = test_support::RenderFixture::new(a1, (1000, 600));
+    fx.open_tabs(&[(tab_a, a1), (tab_b, b1)]);
+    fx.split_cat_pane(a1, SplitAxis::Horizontal, a2);
+    fx.split_cat_pane(b1, SplitAxis::Vertical, b2);
+    fx.focus_pane(b2);
 
-    let (t_a1, ep_a1, _r1) = test_tab_pty(a1, "exec cat");
-    let (t_a2, ep_a2, _r2) = test_tab_pty(a2, "exec cat");
-    let (t_b1, ep_b1, _r3) = test_tab_pty(b1, "exec cat");
-    let (t_b2, ep_b2, _r4) = test_tab_pty(b2, "exec cat");
-    window.input.endpoints.insert(a1, ep_a1);
-    window.input.endpoints.insert(a2, ep_a2);
-    window.input.endpoints.insert(b1, ep_b1);
-    window.input.endpoints.insert(b2, ep_b2);
-
-    renderer.accept_startup_tabs_with_ids(vec![(tab_a, t_a1), (tab_b, t_b1)]);
-    renderer.session.tabs.push(t_a2);
-    renderer.session.tabs.push(t_b2);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(a1, SplitAxis::Horizontal, a2)
-    );
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(b1, SplitAxis::Vertical, b2)
-    );
-    renderer.session.active_tab_id = b2;
-    renderer.session.reconcile_active_tab_grid();
-    test_support::deliver_window_messages(&mut window, &messages);
-
-    let b1_rows_before = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == b1)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .rows;
-    let divider_id = renderer.session.active_split_layout().dividers[0].node_id;
+    let b1_rows_before = fx.pane_viewport(b1).rows;
+    let divider_id = fx.renderer.session.active_split_layout().dividers[0].node_id;
 
     // A stale SetDividerRatio for `tab_a` with the same SplitNodeId must not
     // resize `tab_b`.
-    renderer.handle_render_event(&RenderEvent::SetDividerRatio {
-        tab_id: tab_a,
-        node_id: divider_id,
-        ratio: 0.8,
-    });
-    let b1_rows_after = renderer
-        .session
-        .tabs
-        .iter()
-        .find(|t| t.id == b1)
-        .unwrap()
-        .terminal
-        .lock()
-        .viewport()
-        .rows;
-    assert_eq!(b1_rows_after, b1_rows_before);
+    fx.renderer
+        .handle_render_event(&RenderEvent::SetDividerRatio {
+            tab_id: tab_a,
+            node_id: divider_id,
+            ratio: 0.8,
+        });
+    assert_eq!(fx.pane_viewport(b1).rows, b1_rows_before);
 }
 
 #[cfg(all(test, unix))]
@@ -5650,59 +5590,40 @@ fn stale_divider_ratio_event_cannot_resize_a_newly_selected_split_tab() {
 fn break_pane_followed_immediately_by_close_tab_closes_only_the_broken_pane() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_a = TabId(10);
-    let mut renderer = connect_renderer(&mut window, left);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
-
-    let (t_left, ep_left, _r1) = test_tab_pty(left, "exec cat");
-    let (t_right, ep_right, _r2) = test_tab_pty(right, "exec cat");
-    window.input.endpoints.insert(left, ep_left);
-    window.input.endpoints.insert(right, ep_right);
-    renderer.accept_startup_tabs_with_ids(vec![(tab_a, t_left)]);
-    renderer.session.tabs.push(t_right);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(left, SplitAxis::Horizontal, right)
-    );
-    renderer.session.active_tab_id = right;
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(right));
+    let mut fx = test_support::RenderFixture::new(left, (1000, 600));
+    fx.open_tabs(&[(tab_a, left)]);
+    fx.split_cat_pane(left, SplitAxis::Horizontal, right);
+    fx.focus_pane(right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
     // Dispatch BreakPaneToTab and CloseActiveTab back-to-back BEFORE the
     // renderer drains its event queue.
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::BreakPaneToTab,
         right,
     ));
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::CloseActiveTab,
         right,
     ));
-    assert!(!window.input.closing_tabs.contains(&left));
-    assert!(window.input.closing_tabs.contains(&right));
+    assert!(!fx.window.input.closing_tabs.contains(&left));
+    assert!(fx.window.input.closing_tabs.contains(&right));
 
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
+    fx.sync();
+    fx.sync();
 
     // Only `right` closed; `left` survived in `tab_a` and is active and
     // selectable.
-    assert!(window.input.endpoints.contains_key(&left));
-    assert!(!window.input.endpoints.contains_key(&right));
-    assert!(!window.input.closing_tabs.contains(&left));
-    assert_eq!(window.input.active_tab, Some(left));
-    assert_eq!(renderer.session.splits.tab_ids(), vec![tab_a]);
-    assert_eq!(renderer.session.splits.panes_in_tab(tab_a), vec![left]);
+    assert!(fx.window.input.endpoints.contains_key(&left));
+    assert!(!fx.window.input.endpoints.contains_key(&right));
+    assert!(!fx.window.input.closing_tabs.contains(&left));
+    assert_eq!(fx.window.input.active_tab, Some(left));
+    assert_eq!(fx.renderer.session.splits.tab_ids(), vec![tab_a]);
+    assert_eq!(fx.renderer.session.splits.panes_in_tab(tab_a), vec![left]);
 }
 
 #[cfg(all(test, unix))]
@@ -5710,65 +5631,35 @@ fn break_pane_followed_immediately_by_close_tab_closes_only_the_broken_pane() {
 fn directional_focus_after_tab_switch_ignores_previous_tabs_cached_layout() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [a1, a2, b1, b2] = [ViewId(1), ViewId(2), ViewId(3), ViewId(4)];
     let [tab_a, tab_b] = [TabId(10), TabId(20)];
-    let mut renderer = connect_renderer(&mut window, a1);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
-
-    let (t_a1, ep_a1, _r1) = test_tab_pty(a1, "exec cat");
-    let (t_a2, ep_a2, _r2) = test_tab_pty(a2, "exec cat");
-    let (t_b1, ep_b1, _r3) = test_tab_pty(b1, "exec cat");
-    let (t_b2, ep_b2, _r4) = test_tab_pty(b2, "exec cat");
-    window.input.endpoints.insert(a1, ep_a1);
-    window.input.endpoints.insert(a2, ep_a2);
-    window.input.endpoints.insert(b1, ep_b1);
-    window.input.endpoints.insert(b2, ep_b2);
-
-    renderer.accept_startup_tabs_with_ids(vec![(tab_a, t_a1), (tab_b, t_b1)]);
-    renderer.session.tabs.push(t_a2);
-    renderer.session.tabs.push(t_b2);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(a1, SplitAxis::Horizontal, a2)
-    );
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(b1, SplitAxis::Horizontal, b2)
-    );
-    renderer.session.active_tab_id = a1;
-    renderer.session.splits.focus_pane(a1);
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(a1));
+    let mut fx = test_support::RenderFixture::new(a1, (1000, 600));
+    fx.open_tabs(&[(tab_a, a1), (tab_b, b1)]);
+    fx.split_cat_pane(a1, SplitAxis::Horizontal, a2);
+    fx.split_cat_pane(b1, SplitAxis::Horizontal, b2);
+    fx.focus_pane(a1);
+    assert_eq!(fx.window.input.active_tab, Some(a1));
 
     // Switch to `tab_b` (whose focused pane is `b2`) and immediately navigate
     // left to `b1` BEFORE the renderer updates `active_split_layout`.
-    crate::window_host::select_input_tab(&mut window, tab_b);
-    assert_eq!(window.input.active_tab, Some(b2));
+    crate::window_host::select_input_tab(&mut fx.window, tab_b);
+    assert_eq!(fx.window.input.active_tab, Some(b2));
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::FocusPaneLeft,
         b2,
     ));
-    assert_eq!(window.input.active_tab, Some(b1));
+    assert_eq!(fx.window.input.active_tab, Some(b1));
 
     // Switching away to `tab_a` and back to `tab_b` BEFORE the renderer drains
     // must still remember `b1` as `tab_b`'s focused pane.
-    crate::window_host::select_input_tab(&mut window, tab_a);
-    assert_eq!(window.input.active_tab, Some(a1));
-    crate::window_host::select_input_tab(&mut window, tab_b);
-    assert_eq!(window.input.active_tab, Some(b1));
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, b1);
-    assert_eq!(window.input.active_tab, Some(b1));
+    crate::window_host::select_input_tab(&mut fx.window, tab_a);
+    assert_eq!(fx.window.input.active_tab, Some(a1));
+    crate::window_host::select_input_tab(&mut fx.window, tab_b);
+    assert_eq!(fx.window.input.active_tab, Some(b1));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, b1);
+    assert_eq!(fx.window.input.active_tab, Some(b1));
 }
 
 #[cfg(all(test, unix))]
@@ -5776,49 +5667,31 @@ fn directional_focus_after_tab_switch_ignores_previous_tabs_cached_layout() {
 fn break_pane_followed_immediately_by_focus_direction_does_not_jump_across_tabs() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_a = TabId(10);
-    let mut renderer = connect_renderer(&mut window, left);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
-
-    let (t_left, ep_left, _r1) = test_tab_pty(left, "exec cat");
-    let (t_right, ep_right, _r2) = test_tab_pty(right, "exec cat");
-    window.input.endpoints.insert(left, ep_left);
-    window.input.endpoints.insert(right, ep_right);
-    renderer.accept_startup_tabs_with_ids(vec![(tab_a, t_left)]);
-    renderer.session.tabs.push(t_right);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(left, SplitAxis::Horizontal, right)
-    );
-    renderer.session.active_tab_id = right;
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(window.input.active_tab, Some(right));
+    let mut fx = test_support::RenderFixture::new(left, (1000, 600));
+    fx.open_tabs(&[(tab_a, left)]);
+    fx.split_cat_pane(left, SplitAxis::Horizontal, right);
+    fx.focus_pane(right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
     // Break `right` into its own single-pane tab, then immediately press
     // FocusPaneLeft BEFORE the renderer refreshes `active_split_layout`.
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::BreakPaneToTab,
         right,
     ));
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::FocusPaneLeft,
         right,
     ));
-    assert_eq!(window.input.active_tab, Some(right));
+    assert_eq!(fx.window.input.active_tab, Some(right));
 
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, right);
-    assert_eq!(window.input.active_tab, Some(right));
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, right);
+    assert_eq!(fx.window.input.active_tab, Some(right));
 }
 
 #[cfg(all(test, unix))]
@@ -5826,51 +5699,32 @@ fn break_pane_followed_immediately_by_focus_direction_does_not_jump_across_tabs(
 fn background_split_launch_preserves_target_tabs_focused_pane() {
     use term41::split::SplitAxis;
 
-    let (mut window, messages) = headless_host();
     let [a1, a2, b1] = [ViewId(1), ViewId(2), ViewId(3)];
     let [tab_a, tab_b] = [TabId(10), TabId(20)];
-    let mut renderer = connect_renderer(&mut window, a1);
-    renderer.session.window_size = (1000, 600);
-    window.metrics.window_size = (1000, 600);
-
-    let (t_a1, ep_a1, _r1) = test_tab_pty(a1, "exec cat");
-    let (t_a2, ep_a2, _r2) = test_tab_pty(a2, "exec cat");
-    let (t_b1, ep_b1, _r3) = test_tab_pty(b1, "exec cat");
-    window.input.endpoints.insert(a1, ep_a1);
-    window.input.endpoints.insert(a2, ep_a2);
-    window.input.endpoints.insert(b1, ep_b1);
-
-    renderer.accept_startup_tabs_with_ids(vec![(tab_a, t_a1), (tab_b, t_b1)]);
-    renderer.session.tabs.push(t_a2);
-    assert!(
-        renderer
-            .session
-            .splits
-            .split_pane(a1, SplitAxis::Horizontal, a2)
-    );
-    renderer.session.active_tab_id = a1;
-    renderer.session.splits.focus_pane(a1);
-    renderer.session.reconcile_active_tab_grid();
-    renderer.session.sync_active_input_tab();
-    test_support::deliver_window_messages(&mut window, &messages);
+    let mut fx = test_support::RenderFixture::new(a1, (1000, 600));
+    fx.open_tabs(&[(tab_a, a1), (tab_b, b1)]);
+    fx.split_cat_pane(a1, SplitAxis::Horizontal, a2);
+    fx.focus_pane(a1);
 
     // Start a split launch on `a1`, then select sibling `a2` and switch away
     // to `tab_b` before the new pane finishes spawning.
     let stale_focus_request = {
-        let mut state = window.render.input_state.lock();
+        let mut state = fx.window.render.input_state.lock();
         state.tab_focus_generation = state.tab_focus_generation.wrapping_add(1);
         state.tab_focus_generation
     };
     assert!(crate::window_host::run_local_action(
-        &mut window,
+        &mut fx.window,
         Action::FocusPaneRight,
         a1,
     ));
-    crate::window_host::select_input_tab(&mut window, tab_b);
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, b1);
-    assert_eq!(renderer.session.splits.focused_pane_of_tab(tab_a), Some(a2));
+    crate::window_host::select_input_tab(&mut fx.window, tab_b);
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, b1);
+    assert_eq!(
+        fx.renderer.session.splits.focused_pane_of_tab(tab_a),
+        Some(a2)
+    );
 
     let spawned_id = ViewId(4);
     let (tab, endpoint, _r4) = test_tab_pty(spawned_id, "exec cat");
@@ -5882,20 +5736,22 @@ fn background_split_launch_preserves_target_tabs_focused_pane() {
             crate::session::TestTerminalStart::Notify(started_tx),
         ),
     };
-    renderer.session.install_new_tab(
+    fx.renderer.session.install_new_tab(
         session,
         stale_focus_request,
         TabLaunchTarget::SplitPane(a1, SplitAxis::Horizontal),
     );
-    test_support::deliver_window_messages(&mut window, &messages);
+    fx.deliver();
 
     // `tab_b` stays active, and `tab_a` still remembers `a2` as its focused
     // pane when switching back.
-    assert_eq!(renderer.session.active_tab_id, b1);
-    assert_eq!(renderer.session.splits.focused_pane_of_tab(tab_a), Some(a2));
-    crate::window_host::select_input_tab(&mut window, tab_a);
-    renderer.drain_render_events();
-    test_support::deliver_window_messages(&mut window, &messages);
-    assert_eq!(renderer.session.active_tab_id, a2);
-    assert_eq!(window.input.active_tab, Some(a2));
+    assert_eq!(fx.renderer.session.active_tab_id, b1);
+    assert_eq!(
+        fx.renderer.session.splits.focused_pane_of_tab(tab_a),
+        Some(a2)
+    );
+    crate::window_host::select_input_tab(&mut fx.window, tab_a);
+    fx.sync();
+    assert_eq!(fx.renderer.session.active_tab_id, a2);
+    assert_eq!(fx.window.input.active_tab, Some(a2));
 }
