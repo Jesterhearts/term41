@@ -431,7 +431,7 @@ fn lookup_binding(
             }
             None
         })
-        .and_then(config41::keybindings::KeybindingAction::into_action)
+        .flatten()
 }
 
 fn normalized_local_key<'a>(
@@ -2020,12 +2020,12 @@ mod tests {
             config41::keybindings::Keybinding {
                 key: config41::keybindings::KeySpec::Char('r'),
                 mods: ModifiersState::CONTROL.into(),
-                action: Action::NewTab,
+                action: Some(Action::NewTab),
             },
             config41::keybindings::Keybinding {
                 key: config41::keybindings::KeySpec::Char('t'),
                 mods: ModifiersState::CONTROL.into(),
-                action: Action::NewTab,
+                action: Some(Action::NewTab),
             },
         ]);
 
@@ -2057,9 +2057,7 @@ mod tests {
 
     #[test]
     fn explicit_unbind_blocks_keyboard_layout_fallback() {
-        use config41::keybindings::KeybindingAction;
-        use config41::keybindings::KeybindingConfig;
-        use config41::keybindings::KeybindingRule;
+        use config41::keybindings::Keybinding;
 
         let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let cyrillic_tse = Key::Character("\u{0426}".into());
@@ -2068,11 +2066,7 @@ mod tests {
         let latin_c = Key::Character("c".into());
 
         let unbind_cyrillic = Keybindings::merged_with_defaults(vec![
-            KeybindingRule::from_config_entry(KeybindingConfig {
-                keys: "Ctrl+Shift+\u{0426}".into(),
-                action: KeybindingAction::Unbind,
-            })
-            .unwrap(),
+            Keybinding::unbind("Ctrl+Shift+\u{0426}").unwrap(),
         ]);
         assert_eq!(
             lookup_binding(
@@ -2095,13 +2089,8 @@ mod tests {
             Some(Action::Copy)
         );
 
-        let unbind_latin = Keybindings::merged_with_defaults(vec![
-            KeybindingRule::from_config_entry(KeybindingConfig {
-                keys: "Ctrl+Shift+W".into(),
-                action: KeybindingAction::Unbind,
-            })
-            .unwrap(),
-        ]);
+        let unbind_latin =
+            Keybindings::merged_with_defaults(vec![Keybinding::unbind("Ctrl+Shift+W").unwrap()]);
         assert_eq!(
             lookup_binding(
                 &unbind_latin,
@@ -2119,11 +2108,7 @@ mod tests {
             let option_shift_l = Key::Character("\u{00d2}".into());
             let latin_l = Key::Character("l".into());
             let unbind_option_char = Keybindings::merged_with_defaults(vec![
-                KeybindingRule::from_config_entry(KeybindingConfig {
-                    keys: "Alt+Shift+\u{00d2}".into(),
-                    action: KeybindingAction::Unbind,
-                })
-                .unwrap(),
+                Keybinding::unbind("Alt+Shift+\u{00d2}").unwrap(),
             ]);
             assert_eq!(
                 lookup_binding(
@@ -4630,7 +4615,7 @@ mod tests {
             state.keybindings = Keybindings::from_config(vec![Keybinding {
                 key: KeySpec::Char('k'),
                 mods: ModifiersState::CONTROL.into(),
-                action: Action::OpenSearch,
+                action: Some(Action::OpenSearch),
             }]);
         }
         let type_text = |host: &mut WindowHost| {

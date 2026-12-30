@@ -144,11 +144,11 @@ pub(crate) struct ColorsConfig {
     /// `[colors.cursor] cursor = "#009fff" text = "#000000"`.
     cursor: Option<CursorColorsConfig>,
     /// `[colors.primary]` - default foreground / background.
-    primary: Option<PrimaryColors>,
+    primary: Option<FgBgColors>,
     /// `[colors.selection]` - selection highlight colors.
     selection: Option<SelectionColors>,
     /// `[colors.status_line]` - DEC status line default colors.
-    status_line: Option<StatusLineColors>,
+    status_line: Option<FgBgColors>,
     /// `[colors.normal]` - the 8 standard ANSI colors.
     normal: Option<AnsiColors>,
     /// `[colors.bright]` - the 8 bright ANSI colors.
@@ -203,7 +203,7 @@ struct CursorColors {
 }
 
 #[derive(Deserialize, Default)]
-struct PrimaryColors {
+struct FgBgColors {
     foreground: Option<String>,
     background: Option<String>,
 }
@@ -212,12 +212,6 @@ struct PrimaryColors {
 struct SelectionColors {
     background: Option<String>,
     text: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct StatusLineColors {
-    foreground: Option<String>,
-    background: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

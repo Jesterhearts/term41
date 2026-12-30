@@ -207,9 +207,35 @@ where
     }
 }
 
+pub(crate) fn tolerant_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + SettingLabel + Default,
+{
+    Ok(tolerant_opt::<D, T>(deserializer)?.unwrap_or_default())
+}
+
 pub(crate) fn bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    tolerant_opt::<D, bool>(deserializer).map(Option::unwrap_or_default)
+    tolerant_default::<D, bool>(deserializer)
+}
+
+pub(crate) fn bool_true_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(tolerant_opt::<D, bool>(deserializer)?.unwrap_or(true))
+}
+
+pub(crate) struct TolerantUsize<const DEFAULT: usize>;
+
+impl<const DEFAULT: usize> TolerantUsize<DEFAULT> {
+    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<usize, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(tolerant_opt::<D, usize>(deserializer)?.unwrap_or(DEFAULT))
+    }
 }

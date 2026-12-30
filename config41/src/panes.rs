@@ -11,14 +11,17 @@ pub const MAX_PANE_DIVIDER_WIDTH: u32 = 8;
 pub const DEFAULT_INACTIVE_PANE_DIM: f32 = 0.15;
 pub const MAX_INACTIVE_PANE_DIM: f32 = 0.85;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct PanesConfig {
     /// Width (or height) of the divider drawn between split panes, in physical
     /// pixels.
+    #[serde(deserialize_with = "deserialize_divider_width")]
     pub divider_width: u32,
     /// Dimming strength applied over unfocused panes when a tab has multiple
     /// panes. `0.0` disables dimming; higher values darken unfocused panes up
     /// to `MAX_INACTIVE_PANE_DIM`.
+    #[serde(deserialize_with = "deserialize_inactive_dim")]
     pub inactive_dim: f32,
 }
 
@@ -31,31 +34,27 @@ impl Default for PanesConfig {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PanesSettings {
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    divider_width: Option<u32>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    inactive_dim: Option<f32>,
+fn deserialize_divider_width<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(width) = tolerant_opt::<D, u32>(deserializer)? else {
+        return Ok(DEFAULT_PANE_DIVIDER_WIDTH);
+    };
+    if !(MIN_PANE_DIVIDER_WIDTH..=MAX_PANE_DIVIDER_WIDTH).contains(&width) {
+        warn!(
+            "panes.divider_width value {width} out of range [{MIN_PANE_DIVIDER_WIDTH}, \
+             {MAX_PANE_DIVIDER_WIDTH}]; clamping"
+        );
+    }
+    Ok(width.clamp(MIN_PANE_DIVIDER_WIDTH, MAX_PANE_DIVIDER_WIDTH))
 }
 
-pub(crate) fn build_panes(settings: Option<PanesSettings>) -> PanesConfig {
-    let Some(settings) = settings else {
-        return PanesConfig::default();
-    };
-    let divider_width = match settings.divider_width {
-        Some(width) => {
-            if !(MIN_PANE_DIVIDER_WIDTH..=MAX_PANE_DIVIDER_WIDTH).contains(&width) {
-                warn!(
-                    "panes.divider_width value {width} out of range [{MIN_PANE_DIVIDER_WIDTH}, \
-                     {MAX_PANE_DIVIDER_WIDTH}]; clamping"
-                );
-            }
-            width.clamp(MIN_PANE_DIVIDER_WIDTH, MAX_PANE_DIVIDER_WIDTH)
-        }
-        None => DEFAULT_PANE_DIVIDER_WIDTH,
-    };
-    let inactive_dim = match settings.inactive_dim {
+fn deserialize_inactive_dim<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match tolerant_opt::<D, f32>(deserializer)? {
         Some(dim) if dim.is_finite() => {
             if !(0.0..=MAX_INACTIVE_PANE_DIM).contains(&dim) {
                 warn!(
@@ -63,17 +62,13 @@ pub(crate) fn build_panes(settings: Option<PanesSettings>) -> PanesConfig {
                      clamping"
                 );
             }
-            dim.clamp(0.0, MAX_INACTIVE_PANE_DIM)
+            Ok(dim.clamp(0.0, MAX_INACTIVE_PANE_DIM))
         }
         Some(dim) => {
             warn!("invalid panes.inactive_dim: {dim}; using default");
-            DEFAULT_INACTIVE_PANE_DIM
+            Ok(DEFAULT_INACTIVE_PANE_DIM)
         }
-        None => DEFAULT_INACTIVE_PANE_DIM,
-    };
-    PanesConfig {
-        divider_width,
-        inactive_dim,
+        None => Ok(DEFAULT_INACTIVE_PANE_DIM),
     }
 }
 

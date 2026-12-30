@@ -1,5 +1,8 @@
 use serde::Deserialize;
 
+use crate::deserialize::bool_default;
+use crate::deserialize::bool_true_default;
+use crate::deserialize::tolerant_default;
 use crate::deserialize::tolerant_opt;
 
 /// Policy for eight-bit C1 controls at VT200 and higher conformance levels.
@@ -71,13 +74,22 @@ impl EmojiCompatibilityMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct CompatibilityConfig {
+    #[serde(deserialize_with = "deserialize_cursor_icon")]
     pub default_pointer: cursor_icon::CursorIcon,
+    #[serde(deserialize_with = "deserialize_cursor_icon")]
     pub grabbed_pointer: cursor_icon::CursorIcon,
+    #[serde(deserialize_with = "tolerant_default")]
     pub kitty_cursor_movement: KittyCursorMovement,
+    #[serde(deserialize_with = "tolerant_default")]
     pub sgr_pixel_origin: SgrPixelOrigin,
+    /// Legacy shell emoji editing compatibility: `auto`, `off`, `on`, or
+    /// `legacy`.
+    #[serde(deserialize_with = "tolerant_default")]
     pub emoji: EmojiCompatibilityMode,
+    #[serde(deserialize_with = "tolerant_default")]
     pub s8c1t: S8C1T,
 }
 
@@ -94,29 +106,27 @@ impl Default for CompatibilityConfig {
     }
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct CompatibilitySettings {
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    default_pointer: Option<smol_str::SmolStr>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    grabbed_pointer: Option<smol_str::SmolStr>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    kitty_cursor_movement: Option<KittyCursorMovement>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    sgr_pixel_origin: Option<SgrPixelOrigin>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    s8c1t: Option<S8C1T>,
-    /// Legacy shell emoji editing compatibility: `auto`, `off`, `on`, or
-    /// `legacy`.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    emoji: Option<EmojiCompatibilityMode>,
+fn deserialize_cursor_icon<'de, D>(deserializer: D) -> Result<cursor_icon::CursorIcon, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(tolerant_opt::<D, smol_str::SmolStr>(deserializer)?
+        .and_then(|name| {
+            name.parse()
+                .map_err(|_| warn!("Unknown pointer shape: {name}"))
+                .ok()
+        })
+        .unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct ShellIntegrationConfig {
     /// Opt in to shell startup hooks that emit OSC 133 lifecycle markers.
+    #[serde(deserialize_with = "bool_default")]
     pub hooks: bool,
     /// Notify the desktop when a command finishes in an unfocused window.
+    #[serde(deserialize_with = "bool_true_default")]
     pub notify_on_finish: bool,
 }
 
@@ -126,47 +136,5 @@ impl Default for ShellIntegrationConfig {
             hooks: false,
             notify_on_finish: true,
         }
-    }
-}
-
-#[derive(Deserialize, Default)]
-pub(crate) struct ShellIntegrationSettings {
-    /// Install ephemeral shell hooks in spawned default shells.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    hooks: Option<bool>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    notify_on_finish: Option<bool>,
-}
-
-pub(crate) fn build_compatibility(raw: Option<CompatibilitySettings>) -> CompatibilityConfig {
-    let settings = raw.unwrap_or_default();
-    let pointer = |name: Option<smol_str::SmolStr>| {
-        name.and_then(|name| {
-            name.parse()
-                .map_err(|_| warn!("Unknown pointer shape: {name}"))
-                .ok()
-        })
-        .unwrap_or_default()
-    };
-    CompatibilityConfig {
-        default_pointer: pointer(settings.default_pointer),
-        grabbed_pointer: pointer(settings.grabbed_pointer),
-        kitty_cursor_movement: settings.kitty_cursor_movement.unwrap_or_default(),
-        sgr_pixel_origin: settings.sgr_pixel_origin.unwrap_or_default(),
-        s8c1t: settings.s8c1t.unwrap_or_default(),
-        emoji: settings.emoji.unwrap_or_default(),
-    }
-}
-
-pub(crate) fn build_shell_integration(
-    raw: Option<ShellIntegrationSettings>
-) -> ShellIntegrationConfig {
-    let settings = raw.unwrap_or_default();
-    let defaults = ShellIntegrationConfig::default();
-    ShellIntegrationConfig {
-        hooks: settings.hooks.unwrap_or(defaults.hooks),
-        notify_on_finish: settings
-            .notify_on_finish
-            .unwrap_or(defaults.notify_on_finish),
     }
 }

@@ -20,36 +20,39 @@ use crate::command_editor::CommandEditorSettings;
 use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
 #[cfg(feature = "file-config")]
 use crate::command_editor::build_command_editor;
-use crate::compatibility::CompatibilitySettings;
-use crate::compatibility::ShellIntegrationSettings;
-use crate::compatibility::build_compatibility;
-use crate::compatibility::build_shell_integration;
+use crate::compatibility::CompatibilityConfig;
+use crate::compatibility::ShellIntegrationConfig;
 use crate::deserialize::HistoryLimit;
 use crate::deserialize::KeybindingEntries;
 use crate::deserialize::background_blur_opt;
+use crate::deserialize::bool_default;
+use crate::deserialize::bool_true_default;
 use crate::deserialize::keybindings_opt;
 use crate::deserialize::shaders_opt;
+use crate::deserialize::tolerant_default;
 use crate::deserialize::tolerant_opt;
+use crate::keybindings::Keybinding;
 use crate::keybindings::KeybindingConfig;
-use crate::keybindings::KeybindingRule;
 use crate::keybindings::Keybindings;
 use crate::palette::ColorsConfig;
 use crate::palette::build_palette;
-use crate::panes::PanesSettings;
-use crate::panes::build_panes;
+use crate::panes::PanesConfig;
 #[cfg(feature = "file-config")]
 use crate::runtime::expand_path;
 use crate::security::SecuritySettings;
-use crate::security::build_security;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Deserialize)]
 pub(crate) struct ConfigFile {
     #[serde(default, deserialize_with = "tolerant_opt")]
     log_level: Option<log::LevelFilter>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    fullscreen: Option<bool>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    dimensions: Option<crate::WindowDimensions>,
+    #[serde(default, deserialize_with = "bool_default")]
+    fullscreen: bool,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    dimensions: crate::WindowDimensions,
     #[serde(default, deserialize_with = "tolerant_opt")]
     opacity: Option<f32>,
     #[serde(default, deserialize_with = "background_blur_opt")]
@@ -62,18 +65,18 @@ pub(crate) struct ConfigFile {
     scrollback_lines: HistoryLimit<u32>,
     /// Default DEC status-line mode on startup and after hard reset.
     /// `off` hides it; `indicator` shows the emulator-owned indicator line.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    status_line: Option<StatusLineMode>,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    status_line: StatusLineMode,
     /// Cursor shape: `block`, `underline`, or `beam`.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    cursor_shape: Option<CursorShape>,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    cursor_shape: CursorShape,
     /// Whether the cursor blinks. Defaults to true.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    cursor_blink: Option<bool>,
+    #[serde(default = "default_true", deserialize_with = "bool_true_default")]
+    cursor_blink: bool,
     /// When true, `keybindings` merges with the built-in defaults instead of
     /// replacing them. Defaults to false.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    merge_keybindings: Option<bool>,
+    #[serde(default, deserialize_with = "bool_default")]
+    merge_keybindings: bool,
     /// Keybinding definitions. By default, setting this replaces the default
     /// keybindings entirely (an empty array disables all bindings). When
     /// `merge_keybindings = true`, entries override or unbind defaults while
@@ -81,26 +84,26 @@ pub(crate) struct ConfigFile {
     #[serde(default, deserialize_with = "keybindings_opt")]
     keybindings: Option<KeybindingEntries>,
     /// Bell behaviour: `off`, `visual`, or `urgent`.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    bell: Option<BellMode>,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    bell: BellMode,
     /// Show the shell-integration gutter on the left edge - a thin strip
     /// where OSC 133 prompt rows get a coloured dot marking the last
     /// command's exit status. Defaults to on; disable for a pure
     /// terminal-text view or when the shell doesn't emit OSC 133 at all.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    gutter: Option<bool>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    allow_shift_escape: Option<bool>,
+    #[serde(default = "default_true", deserialize_with = "bool_true_default")]
+    gutter: bool,
+    #[serde(default = "default_true", deserialize_with = "bool_true_default")]
+    allow_shift_escape: bool,
     /// Detect plain-text http:// and https:// URLs in terminal output.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    detect_urls: Option<bool>,
+    #[serde(default = "default_true", deserialize_with = "bool_true_default")]
+    detect_urls: bool,
     /// Preferred power mode for the GPU. See wgpu::PowerPreference docs for
     /// details.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    power_preference: Option<PowerPreference>,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    power_preference: PowerPreference,
     /// Whether to enable vsync.
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    vsync: Option<VSync>,
+    #[serde(default, deserialize_with = "tolerant_default")]
+    vsync: VSync,
     /// Override the monitor's DPI scale factor. When absent, the system
     /// scale factor is used automatically. Set to `1.0` to disable DPI
     /// scaling entirely.
@@ -138,15 +141,15 @@ pub(crate) struct ConfigFile {
     colors: Option<ColorsConfig>,
     /// Security-sensitive settings.
     #[serde(default)]
-    security: Option<SecuritySettings>,
+    security: SecuritySettings,
     #[serde(default)]
-    compatibility: Option<CompatibilitySettings>,
+    compatibility: CompatibilityConfig,
     #[serde(default)]
-    shell_integration: Option<ShellIntegrationSettings>,
+    shell_integration: ShellIntegrationConfig,
     #[serde(default)]
     command_editor: Option<CommandEditorSettings>,
     #[serde(default)]
-    panes: Option<PanesSettings>,
+    panes: PanesConfig,
 }
 
 fn bounded_setting(
@@ -283,18 +286,17 @@ fn parse_settings(
         warn!("ignored unknown config key: {key}");
     }
 
-    let cursor_style = build_cursor_style(file.cursor_shape, file.cursor_blink);
-    let merge_keybindings = file.merge_keybindings.unwrap_or(false);
+    let cursor_style = CursorStyle {
+        shape: file.cursor_shape,
+        blink: file.cursor_blink,
+    };
     let keybindings = build_keybindings(
         file.keybindings.map(|entries| entries.bindings),
-        merge_keybindings,
+        file.merge_keybindings,
         source,
     );
     let palette = build_palette(file.colors);
-    let security = build_security(file.security);
-    let compatibility = build_compatibility(file.compatibility);
-    let shell_integration = build_shell_integration(file.shell_integration);
-    let panes = build_panes(file.panes);
+    let security = file.security.into_built();
     let invalid_history = InvalidHistoryLimits {
         scrollback_lines: file.scrollback_lines.take_error(),
         max_history: file
@@ -337,22 +339,22 @@ fn parse_settings(
     };
     let config = Config {
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
-        fullscreen: file.fullscreen.unwrap_or_default(),
-        dimensions: file.dimensions.unwrap_or_default(),
+        fullscreen: file.fullscreen,
+        dimensions: file.dimensions,
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         background_blur: file.background_blur.unwrap_or_default(),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
         scrollback_lines,
-        status_line: file.status_line.unwrap_or_default(),
+        status_line: file.status_line,
         cursor_style,
         keybindings,
-        bell: file.bell.unwrap_or_default(),
-        gutter: file.gutter.unwrap_or(true),
-        allow_shift_escape: file.allow_shift_escape.unwrap_or(true),
-        detect_urls: file.detect_urls.unwrap_or(true),
-        power_preference: file.power_preference.unwrap_or_default(),
-        vsync: file.vsync.unwrap_or(VSync::Auto),
+        bell: file.bell,
+        gutter: file.gutter,
+        allow_shift_escape: file.allow_shift_escape,
+        detect_urls: file.detect_urls,
+        power_preference: file.power_preference,
+        vsync: file.vsync,
         dpi_scale: bounded_optional_setting(file.dpi_scale, "dpi_scale", 0.25, 4.0),
         background_image: file.background_image.map(expand_path),
         background_opacity: bounded_setting(
@@ -368,10 +370,10 @@ fn parse_settings(
         feature_permissions: security.feature_permissions,
         limits: security.limits,
         script_permissions: security.script_permissions,
-        compatibility,
-        shell_integration,
+        compatibility: file.compatibility,
+        shell_integration: file.shell_integration,
         command_editor,
-        panes,
+        panes: file.panes,
         new_tab_text,
     };
     Ok(ParsedConfig {
@@ -422,17 +424,17 @@ fn build_keybindings(
     let Some(entries) = raw else {
         return Keybindings::defaults();
     };
-    let mut rules = Vec::with_capacity(entries.len());
+    let mut bindings = Vec::with_capacity(entries.len());
     for entry in entries {
-        match KeybindingRule::from_config_entry(entry) {
-            Ok(rule) => rules.push(rule),
+        match Keybinding::from_config_entry(entry) {
+            Ok(binding) => bindings.push(binding),
             Err(e) => warn!("invalid keybinding in {path}: {e}"),
         }
     }
     if merge_keybindings {
-        Keybindings::merged_with_defaults(rules)
+        Keybindings::merged_with_defaults(bindings)
     } else {
-        Keybindings::from_rules(rules)
+        Keybindings::from_config(bindings)
     }
 }
 
@@ -456,23 +458,6 @@ fn build_shaders(
         }
     }
     out
-}
-
-/// Map the optional shape + blink toml fields onto a [`CursorStyle`]. Falls
-/// back to [`CursorStyle::default`] when both are absent. Unknown shape names
-/// log a warning and default to block.
-fn build_cursor_style(
-    shape: Option<CursorShape>,
-    blink: Option<bool>,
-) -> CursorStyle {
-    let mut style = CursorStyle::default();
-    if let Some(s) = shape {
-        style.shape = s;
-    }
-    if let Some(b) = blink {
-        style.blink = b;
-    }
-    style
 }
 
 #[cfg(test)]

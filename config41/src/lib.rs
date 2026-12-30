@@ -762,182 +762,125 @@ keybindings = [{ keys = "Ctrl+Shift+W", action = "None", note = "disable" }]
     }
 
     #[test]
-    fn gutter_defaults_to_enabled_when_absent() {
-        assert!(parse("").gutter);
-    }
+    fn boolean_and_enum_top_level_settings_default_and_parse() {
+        for (key, get) in [
+            ("gutter", (|c: &Config| c.gutter) as fn(&Config) -> bool),
+            ("allow_shift_escape", |c| c.allow_shift_escape),
+            ("detect_urls", |c| c.detect_urls),
+        ] {
+            assert!(get(&parse("")), "{key} default");
+            assert!(get(&parse(&format!("{key} = true"))), "{key} true");
+            assert!(!get(&parse(&format!("{key} = false"))), "{key} false");
+            assert!(
+                get(&parse(&format!("{key} = \"invalid\""))),
+                "{key} invalid"
+            );
+        }
 
-    #[test]
-    fn shift_escape_defaults_to_allowed_and_accepts_a_boolean() {
-        assert!(parse("").allow_shift_escape);
-        assert!(parse("allow_shift_escape = true").allow_shift_escape);
-        assert!(!parse("allow_shift_escape = false").allow_shift_escape);
-    }
-
-    #[test]
-    fn detect_urls_defaults_to_enabled_and_accepts_a_boolean() {
-        assert!(parse("").detect_urls);
-        assert!(parse("detect_urls = true").detect_urls);
-        assert!(!parse("detect_urls = false").detect_urls);
-        assert!(parse("detect_urls = \"invalid\"").detect_urls);
-    }
-
-    #[test]
-    fn gutter_honours_explicit_false() {
-        assert!(!parse("gutter = false").gutter);
-    }
-
-    #[test]
-    fn gutter_honours_explicit_true() {
-        assert!(parse("gutter = true").gutter);
-    }
-
-    #[test]
-    fn status_line_defaults_to_off() {
         assert_eq!(parse("").status_line, StatusLineMode::Off);
-    }
-
-    #[test]
-    fn status_line_accepts_indicator() {
         assert_eq!(
             parse("status_line = \"indicator\"").status_line,
             StatusLineMode::Indicator
         );
+        assert_eq!(
+            parse(r#"power_preference = "low-power""#).power_preference,
+            PowerPreference::LowPower
+        );
     }
 
     #[test]
-    fn terminal_host_permissions_are_independent_and_opt_in() {
+    fn security_feature_allowlists_and_permissions() {
         let defaults = parse("").feature_permissions;
         assert!(!defaults.notifications && !defaults.screen_checksums && !defaults.host_resize);
+        assert_eq!(defaults.macros, ProgramAllowlist::DenyAll);
+        assert_eq!(defaults.udks, ProgramAllowlist::DenyAll);
+        assert_eq!(defaults.clipboard.read, PermissionPolicy::Ask);
+        assert_eq!(defaults.clipboard.write, PermissionPolicy::Ask);
+        assert_eq!(defaults.kitty_graphics_files, PermissionPolicy::Ask);
+        assert!(!defaults.kitty_graphics_temporary_media);
+
         let allowed = parse("[security.features]\nnotifications = true\nscreen_checksums = true\n")
             .feature_permissions;
         assert!(allowed.notifications && allowed.screen_checksums && !allowed.host_resize);
         let resize = parse("[security.features]\nhost_resize = true\n").feature_permissions;
         assert!(resize.host_resize && !resize.notifications && !resize.screen_checksums);
+
+        for (src, expected_macros, expected_udks) in [
+            (
+                "[security.features]\nmacros = \"all\"\n",
+                ProgramAllowlist::AllowAll,
+                ProgramAllowlist::DenyAll,
+            ),
+            (
+                "[security.features]\nmacros = \"*\"\nudks = \"all\"\n",
+                ProgramAllowlist::AllowAll,
+                ProgramAllowlist::AllowAll,
+            ),
+        ] {
+            let perms = parse(src).feature_permissions;
+            assert_eq!(perms.macros, expected_macros);
+            assert_eq!(perms.udks, expected_udks);
+        }
+
+        for (src, read, write) in [
+            (
+                "[security.clipboard]\nread = \"all\"\nwrite = \"allow\"\n",
+                PermissionPolicy::Allow,
+                PermissionPolicy::Allow,
+            ),
+            (
+                "[security.clipboard]\nread = \"*\"\n",
+                PermissionPolicy::Allow,
+                PermissionPolicy::Ask,
+            ),
+            (
+                "[security.clipboard]\nread = \"deny\"\nwrite = \"no\"\n",
+                PermissionPolicy::Deny,
+                PermissionPolicy::Deny,
+            ),
+            (
+                "[security.clipboard]\nread = \"none\"\n",
+                PermissionPolicy::Deny,
+                PermissionPolicy::Ask,
+            ),
+            (
+                "[security.clipboard]\nread = \"sometimes\"\n",
+                PermissionPolicy::Ask,
+                PermissionPolicy::Ask,
+            ),
+        ] {
+            let clipboard = parse(src).feature_permissions.clipboard;
+            assert_eq!((clipboard.read, clipboard.write), (read, write), "{src}");
+        }
+
+        for (src, files, temp_media) in [
+            (
+                "[security.kitty_graphics]\nfiles = \"allow\"\n",
+                PermissionPolicy::Allow,
+                false,
+            ),
+            (
+                "[security.kitty_graphics]\nfiles = \"*\"\ntemporary_media = true\n",
+                PermissionPolicy::Allow,
+                true,
+            ),
+            (
+                "[security.kitty_graphics]\nfiles = \"deny\"\n",
+                PermissionPolicy::Deny,
+                false,
+            ),
+        ] {
+            let perms = parse(src).feature_permissions;
+            assert_eq!(perms.kitty_graphics_files, files, "{src}");
+            assert_eq!(perms.kitty_graphics_temporary_media, temp_media, "{src}");
+        }
     }
 
     #[test]
-    fn macros_allowlist_defaults_to_deny_all() {
-        assert_eq!(
-            parse("").feature_permissions.macros,
-            ProgramAllowlist::DenyAll
-        );
-    }
-
-    #[test]
-    fn macros_allowlist_accepts_all_string() {
-        assert_eq!(
-            parse("[security.features]\nmacros = \"all\"\n")
-                .feature_permissions
-                .macros,
-            ProgramAllowlist::AllowAll
-        );
-        assert_eq!(
-            parse("[security.features]\nmacros = \"*\"\n")
-                .feature_permissions
-                .macros,
-            ProgramAllowlist::AllowAll
-        );
-    }
-
-    #[test]
-    fn udks_allowlist_defaults_to_deny_all() {
-        assert_eq!(
-            parse("").feature_permissions.udks,
-            ProgramAllowlist::DenyAll
-        );
-    }
-
-    #[test]
-    fn udks_allowlist_accepts_all_string() {
-        assert_eq!(
-            parse("[security.features]\nudks = \"all\"\n")
-                .feature_permissions
-                .udks,
-            ProgramAllowlist::AllowAll
-        );
-    }
-
-    #[test]
-    fn clipboard_permissions_default_to_ask() {
-        let permissions = parse("").feature_permissions.clipboard;
-        assert_eq!(permissions.read, PermissionPolicy::Ask);
-        assert_eq!(permissions.write, PermissionPolicy::Ask);
-    }
-
-    #[test]
-    fn clipboard_permissions_accept_read_and_write_modes() {
-        let allow = parse("[security.clipboard]\nread = \"all\"\nwrite = \"allow\"\n")
-            .feature_permissions
-            .clipboard;
-        assert_eq!(allow.read, PermissionPolicy::Allow);
-        assert_eq!(allow.write, PermissionPolicy::Allow);
-
-        let wildcard = parse("[security.clipboard]\nread = \"*\"\n")
-            .feature_permissions
-            .clipboard;
-        assert_eq!(wildcard.read, PermissionPolicy::Allow);
-        assert_eq!(wildcard.write, PermissionPolicy::Ask);
-
-        let deny = parse("[security.clipboard]\nread = \"deny\"\nwrite = \"no\"\n")
-            .feature_permissions
-            .clipboard;
-        assert_eq!(deny.read, PermissionPolicy::Deny);
-        assert_eq!(deny.write, PermissionPolicy::Deny);
-
-        let none = parse("[security.clipboard]\nread = \"none\"\n")
-            .feature_permissions
-            .clipboard;
-        assert_eq!(none.read, PermissionPolicy::Deny);
-        assert_eq!(none.write, PermissionPolicy::Ask);
-    }
-
-    #[test]
-    fn kitty_graphics_file_permission_defaults_to_ask() {
-        assert!(
-            !parse("[security.kitty_graphics]\nfiles = \"allow\"")
-                .feature_permissions
-                .kitty_graphics_temporary_media
-        );
-        assert!(
-            parse("[security.kitty_graphics]\ntemporary_media = true")
-                .feature_permissions
-                .kitty_graphics_temporary_media
-        );
-        assert_eq!(
-            parse("").feature_permissions.kitty_graphics_files,
-            PermissionPolicy::Ask
-        );
-    }
-
-    #[test]
-    fn kitty_graphics_file_permission_accepts_modes() {
-        assert_eq!(
-            parse("[security.kitty_graphics]\nfiles = \"allow\"\n")
-                .feature_permissions
-                .kitty_graphics_files,
-            PermissionPolicy::Allow
-        );
-        assert_eq!(
-            parse("[security.kitty_graphics]\nfiles = \"*\"\n")
-                .feature_permissions
-                .kitty_graphics_files,
-            PermissionPolicy::Allow
-        );
-        assert_eq!(
-            parse("[security.kitty_graphics]\nfiles = \"deny\"\n")
-                .feature_permissions
-                .kitty_graphics_files,
-            PermissionPolicy::Deny
-        );
-    }
-
-    #[test]
-    fn limits_default_to_terminal_defaults() {
+    fn security_limits_and_script_permissions() {
         assert_eq!(parse("").limits, TerminalLimits::default());
-    }
+        assert!(parse("").script_permissions.is_empty());
 
-    #[test]
-    fn limits_accept_individual_overrides() {
         let cfg = parse(
             r#"
 [security.limits]
@@ -953,39 +896,7 @@ kitty_graphics_payload_bytes = 65536
 kitty_graphics_storage_bytes = 1048576
 inline_graphics_payload_bytes = 32768
 inline_graphics_decoded_bytes = 65536
-"#,
-        );
-        assert_eq!(cfg.limits.macro_storage_bytes, 8192);
-        assert_eq!(cfg.limits.macro_invocation_depth, 12);
-        assert_eq!(cfg.limits.udk_storage_bytes, 1024);
-        assert_eq!(cfg.limits.decudk_payload_bytes, 4096);
-        assert_eq!(cfg.limits.drcs_payload_bytes, 131072);
-        assert_eq!(cfg.limits.xtgettcap_payload_bytes, 2048);
-        assert_eq!(cfg.limits.drcs_storage_bytes, 524288);
-        assert_eq!(cfg.limits.glyph_storage_bytes, 32768);
-        assert_eq!(cfg.limits.kitty_graphics_payload_bytes, 65536);
-        assert_eq!(cfg.limits.kitty_graphics_storage_bytes, 1048576);
-        assert_eq!(cfg.limits.inline_graphics_payload_bytes, 32768);
-        assert_eq!(cfg.limits.inline_graphics_decoded_bytes, 65536);
-    }
 
-    #[test]
-    fn script_permissions_default_to_empty_policy_map() {
-        assert!(parse("").script_permissions.is_empty());
-    }
-
-    #[test]
-    fn documented_low_power_preference_selects_the_low_power_adapter() {
-        assert_eq!(
-            parse(r#"power_preference = "low-power""#).power_preference,
-            PowerPreference::LowPower
-        );
-    }
-
-    #[test]
-    fn script_permissions_parse_under_security() {
-        let cfg = parse(
-            r#"
 [security.scripts.status]
 filesystem = true
 resource_usage = true
@@ -994,6 +905,23 @@ resource_usage = true
 shell = true
 process_info = true
 "#,
+        );
+        assert_eq!(
+            cfg.limits,
+            TerminalLimits {
+                macro_storage_bytes: 8192,
+                macro_invocation_depth: 12,
+                udk_storage_bytes: 1024,
+                decudk_payload_bytes: 4096,
+                drcs_payload_bytes: 131072,
+                xtgettcap_payload_bytes: 2048,
+                drcs_storage_bytes: 524288,
+                glyph_storage_bytes: 32768,
+                kitty_graphics_payload_bytes: 65536,
+                kitty_graphics_storage_bytes: 1048576,
+                inline_graphics_payload_bytes: 32768,
+                inline_graphics_decoded_bytes: 65536,
+            }
         );
         assert_eq!(
             cfg.script_permissions.get("status"),
@@ -1011,27 +939,26 @@ process_info = true
                 ..ScriptPermissions::default()
             })
         );
+
+        // Invalid limit values fall back to each field's default rather than 0.
+        let invalid = parse("[security.limits]\nmacro_storage_bytes = 'bad'\n");
+        assert_eq!(invalid.limits, TerminalLimits::default());
     }
 
     #[test]
-    fn invalid_clipboard_permission_falls_back_to_ask() {
-        let permissions = parse("[security.clipboard]\nread = \"sometimes\"\n")
-            .feature_permissions
-            .clipboard;
-        assert_eq!(permissions.read, PermissionPolicy::Ask);
-        assert_eq!(permissions.write, PermissionPolicy::Ask);
-    }
-
-    #[test]
-    fn compatibility_policies() {
+    fn compatibility_and_shell_integration_policies() {
         let pointers =
             parse("[compatibility]\ndefault_pointer='text'\ngrabbed_pointer='crosshair'")
                 .compatibility;
         assert_eq!(pointers.default_pointer, cursor_icon::CursorIcon::Text);
         assert_eq!(pointers.grabbed_pointer, cursor_icon::CursorIcon::Crosshair);
+
         let defaults = parse("").compatibility;
         assert_eq!(defaults.kitty_cursor_movement, KittyCursorMovement::Kitty);
         assert_eq!(defaults.sgr_pixel_origin, SgrPixelOrigin::OneBased);
+        assert_eq!(defaults.emoji, EmojiCompatibilityMode::Auto);
+        assert_eq!(defaults.s8c1t, S8C1T::Auto);
+
         let settings = parse(
             "[compatibility]\nkitty_cursor_movement='spec'\nsgr_pixel_origin='zero-based'\nemoji='\
              legacy'",
@@ -1040,11 +967,7 @@ process_info = true
         assert_eq!(settings.kitty_cursor_movement, KittyCursorMovement::Spec);
         assert_eq!(settings.sgr_pixel_origin, SgrPixelOrigin::ZeroBased);
         assert_eq!(settings.emoji, EmojiCompatibilityMode::Legacy);
-    }
 
-    #[test]
-    fn compatibility_s8c1t_policy() {
-        assert_eq!(parse("").compatibility.s8c1t, S8C1T::Auto);
         for (value, expected) in [
             ("auto", S8C1T::Auto),
             ("off", S8C1T::Off),
@@ -1058,56 +981,31 @@ process_info = true
                 expected
             );
         }
-    }
 
-    #[test]
-    fn compatibility_emoji_defaults_to_auto() {
-        assert_eq!(parse("").compatibility.emoji, EmojiCompatibilityMode::Auto);
-    }
+        for (value, expected) in [
+            ("auto", EmojiCompatibilityMode::Auto),
+            ("off", EmojiCompatibilityMode::Off),
+            ("on", EmojiCompatibilityMode::On),
+            ("sometimes", EmojiCompatibilityMode::Auto),
+        ] {
+            assert_eq!(
+                parse(&format!("[compatibility]\nemoji = \"{value}\""))
+                    .compatibility
+                    .emoji,
+                expected
+            );
+        }
 
-    #[test]
-    fn compatibility_emoji_accepts_modes() {
-        assert_eq!(
-            parse("[compatibility]\nemoji = \"off\"\n")
-                .compatibility
-                .emoji,
-            EmojiCompatibilityMode::Off
-        );
-        assert_eq!(
-            parse("[compatibility]\nemoji = \"on\"\n")
-                .compatibility
-                .emoji,
-            EmojiCompatibilityMode::On
-        );
-        assert_eq!(
-            parse("[compatibility]\nemoji = \"auto\"\n")
-                .compatibility
-                .emoji,
-            EmojiCompatibilityMode::Auto
-        );
-    }
-
-    #[test]
-    fn command_notifications_can_be_disabled_independently_of_hooks() {
-        assert!(parse("").shell_integration.notify_on_finish);
-        let settings = parse("[shell_integration]\nhooks = true\nnotify_on_finish = false\n")
+        let shell_defaults = parse("").shell_integration;
+        assert!(!shell_defaults.hooks);
+        assert!(shell_defaults.notify_on_finish);
+        let shell_custom = parse("[shell_integration]\nhooks = true\nnotify_on_finish = false\n")
             .shell_integration;
-        assert!(settings.hooks);
-        assert!(!settings.notify_on_finish);
-    }
-
-    #[test]
-    fn shell_integration_hooks_default_to_off() {
-        assert!(!parse("").shell_integration.hooks);
-    }
-
-    #[test]
-    fn shell_integration_hooks_are_opt_in() {
-        assert!(
-            parse("[shell_integration]\nhooks = true\n")
-                .shell_integration
-                .hooks
-        );
+        assert!(shell_custom.hooks);
+        assert!(!shell_custom.notify_on_finish);
+        let shell_invalid =
+            parse("[shell_integration]\nnotify_on_finish = 'bad'\n").shell_integration;
+        assert!(shell_invalid.notify_on_finish);
     }
 
     #[test]
@@ -1162,39 +1060,20 @@ max_persistent_history_per_dir = 75
     }
 
     #[test]
-    fn invalid_compatibility_emoji_falls_back_to_auto() {
-        assert_eq!(
-            parse("[compatibility]\nemoji = \"sometimes\"\n")
-                .compatibility
-                .emoji,
-            EmojiCompatibilityMode::Auto
-        );
-    }
-
-    #[test]
-    fn malformed_toml_preserves_the_parse_error() {
+    fn malformed_toml_and_unknown_keys_are_reported() {
         let error = crate::schema::parse_config("gutter = [", &"<test>").unwrap_err();
         assert!(error.to_string().contains("gutter"));
-    }
-
-    #[test]
-    fn invalid_gutter_value_uses_the_field_default() {
-        assert!(parse("gutter = \"yes-please\"").gutter);
-    }
-
-    #[test]
-    fn unknown_top_level_keys_are_reported() {
         assert_eq!(
             ignored_keys("allow_feature = true\n"),
             vec!["allow_feature"]
         );
-    }
-
-    #[test]
-    fn unknown_nested_keys_are_reported() {
         assert_eq!(
             ignored_keys("[features]\nmacros = \"all\"\n"),
             vec!["features"]
+        );
+        assert_eq!(
+            ignored_keys("[compatibility]\nunknown_opt = true\n[panes]\nextra = 1\n"),
+            vec!["compatibility.unknown_opt", "panes.extra"]
         );
     }
 
@@ -1217,30 +1096,26 @@ max_persistent_history_per_dir = 75
     }
 
     #[test]
-    fn background_image_defaults_to_none() {
-        let cfg = parse("");
-        assert!(cfg.background_image.is_none());
-        // 1.0 is the no-op multiplier: image painted at full brightness
-        // when set, but doesn't affect anything when unset.
-        assert_eq!(cfg.background_opacity, 1.0);
-    }
+    fn background_image_and_opacity_settings() {
+        let defaults = parse("");
+        assert!(defaults.background_image.is_none());
+        assert_eq!(defaults.background_opacity, 1.0);
 
-    #[test]
-    fn background_image_and_opacity_round_trip() {
-        let cfg = parse("background_image = \"/tmp/wallpaper.png\"\nbackground_opacity = 0.6\n");
+        let custom = parse("background_image = \"/tmp/wallpaper.png\"\nbackground_opacity = 0.6\n");
         assert_eq!(
-            cfg.background_image.as_deref(),
+            custom.background_image.as_deref(),
             Some(Path::new("/tmp/wallpaper.png"))
         );
-        assert_eq!(cfg.background_opacity, 0.6);
-    }
+        assert_eq!(custom.background_opacity, 0.6);
 
-    #[test]
-    fn background_opacity_clamps_to_unit_range() {
-        let cfg = parse("background_opacity = 1.7");
-        assert_eq!(cfg.background_opacity, 1.0);
-        let cfg = parse("background_opacity = -0.3");
-        assert_eq!(cfg.background_opacity, 0.0);
+        assert_eq!(parse("background_opacity = 1.7").background_opacity, 1.0);
+        assert_eq!(parse("background_opacity = -0.3").background_opacity, 0.0);
+
+        let abs = parse("background_image = \"/srv/share/wall.png\"");
+        assert_eq!(
+            abs.background_image.as_deref(),
+            Some(Path::new("/srv/share/wall.png"))
+        );
     }
 
     #[test]
@@ -1323,15 +1198,6 @@ max_persistent_history_per_dir = 75
         let cfg = parse("background_image = \"$TERM41_TEST_WALLPAPER_DIR/term41-wallpaper.png\"");
         let expected = Path::new(WALLPAPER_DIR).join("term41-wallpaper.png");
         assert_eq!(cfg.background_image.as_deref(), Some(expected.as_path()));
-    }
-
-    #[test]
-    fn background_image_absolute_path_passes_through() {
-        let cfg = parse("background_image = \"/srv/share/wall.png\"");
-        assert_eq!(
-            cfg.background_image.as_deref(),
-            Some(Path::new("/srv/share/wall.png"))
-        );
     }
 
     #[test]

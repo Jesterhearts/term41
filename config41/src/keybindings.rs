@@ -146,32 +146,24 @@ pub enum Action {
     ClearHistoryEntries,
 }
 
+struct ActionMeta {
+    label: &'static str,
+    repeats_on_hold: bool,
+}
+
+const fn meta(
+    label: &'static str,
+    repeats_on_hold: bool,
+) -> ActionMeta {
+    ActionMeta {
+        label,
+        repeats_on_hold,
+    }
+}
+
 impl Action {
     pub fn repeats_on_hold(self) -> bool {
-        matches!(
-            self,
-            Self::ScrollPageUp
-                | Self::ScrollPageDown
-                | Self::ScrollPrevPrompt
-                | Self::ScrollNextPrompt
-                | Self::ScrollPrevMark
-                | Self::ScrollNextMark
-                | Self::JumpToPreviousFailed
-                | Self::JumpToPreviousCommand
-                | Self::JumpToPreviousSuccessful
-                | Self::NextTab
-                | Self::PrevTab
-                | Self::FocusPaneLeft
-                | Self::FocusPaneRight
-                | Self::FocusPaneUp
-                | Self::FocusPaneDown
-                | Self::FocusNextPane
-                | Self::FocusPrevPane
-                | Self::ResizePaneLeft
-                | Self::ResizePaneRight
-                | Self::ResizePaneUp
-                | Self::ResizePaneDown
-        )
+        self.meta().repeats_on_hold
     }
 
     /// Actions shown by the command palette. This intentionally excludes
@@ -185,64 +177,71 @@ impl Action {
     }
 
     pub fn palette_label(self) -> &'static str {
+        self.meta().label
+    }
+
+    const fn meta(self) -> ActionMeta {
         match self {
-            Action::ScrollPageUp => "Scroll page up",
-            Action::ScrollPageDown => "Scroll page down",
-            Action::Copy => "Copy",
-            Action::Paste => "Paste",
-            Action::OpenSearch => "Open search",
-            Action::OpenRegexSearch => "Open regex search",
-            Action::ScrollPrevPrompt => "Scroll to previous prompt",
-            Action::ScrollNextPrompt => "Scroll to next prompt",
-            Action::ScrollPrevMark => "Scroll to previous mark",
-            Action::ScrollNextMark => "Scroll to next mark",
-            Action::JumpToPreviousFailed => "Jump to previous failed",
-            Action::JumpToPreviousCommand => "Jump to previous command",
-            Action::JumpToPreviousSuccessful => "Jump to previous successful",
-            Action::OpenWindow => "Open new window",
-            Action::MoveTabToNewWindow => "Move Tab to New Window",
-            Action::MoveTabToWindow => "Move Tab to Window",
-            Action::NewTab => "New tab",
-            Action::SplitRight => "Split pane right",
-            Action::SplitDown => "Split pane down",
-            Action::ClosePane => "Close pane",
-            Action::FocusPaneLeft => "Focus pane left",
-            Action::FocusPaneRight => "Focus pane right",
-            Action::FocusPaneUp => "Focus pane up",
-            Action::FocusPaneDown => "Focus pane down",
-            Action::FocusNextPane => "Focus next pane",
-            Action::FocusPrevPane => "Focus previous pane",
-            Action::ResizePaneLeft => "Resize pane left",
-            Action::ResizePaneRight => "Resize pane right",
-            Action::ResizePaneUp => "Resize pane up",
-            Action::ResizePaneDown => "Resize pane down",
-            Action::TogglePaneZoom => "Toggle pane zoom",
-            Action::EqualizePanes => "Equalize pane sizes",
-            Action::BreakPaneToTab => "Move pane to new tab",
-            Action::CloseActiveTab => "Close active tab",
-            Action::CloseWindow => "Close window",
-            Action::QuitApplication => "Quit application",
-            Action::ApplyHistoryLimits => "Apply history limits",
-            Action::NextTab => "Next tab",
-            Action::PrevTab => "Previous tab",
-            Action::PasteAsBackground => "Paste as background",
-            Action::ClearPastedBackground => "Clear pasted background",
-            Action::ToggleOutputRecording => "Toggle output recording",
-            Action::CycleEmojiCompatibility => "Cycle emoji compatibility",
-            Action::ToggleCommandEditor => "Toggle command editor",
-            Action::OpenCommandPalette => "Open command palette",
-            Action::SetLogLevel(level) => match level {
-                log::LevelFilter::Off => "Set log level to off",
-                log::LevelFilter::Error => "Set log level to error",
-                log::LevelFilter::Warn => "Set log level to warn",
-                log::LevelFilter::Info => "Set log level to info",
-                log::LevelFilter::Debug => "Set log level to debug",
-                log::LevelFilter::Trace => "Set log level to trace",
-            },
-            Action::RestoreLogLevel => "Restore default log level",
-            Action::ClearAllHistory => "Clear all history...",
-            Action::ClearDirectoryHistory => "Clear directory history...",
-            Action::ClearHistoryEntries => "Clear history entries...",
+            Self::ScrollPageUp => meta("Scroll page up", true),
+            Self::ScrollPageDown => meta("Scroll page down", true),
+            Self::Copy => meta("Copy", false),
+            Self::Paste => meta("Paste", false),
+            Self::OpenSearch => meta("Open search", false),
+            Self::OpenRegexSearch => meta("Open regex search", false),
+            Self::ScrollPrevPrompt => meta("Scroll to previous prompt", true),
+            Self::ScrollNextPrompt => meta("Scroll to next prompt", true),
+            Self::ScrollPrevMark => meta("Scroll to previous mark", true),
+            Self::ScrollNextMark => meta("Scroll to next mark", true),
+            Self::JumpToPreviousFailed => meta("Jump to previous failed", true),
+            Self::JumpToPreviousCommand => meta("Jump to previous command", true),
+            Self::JumpToPreviousSuccessful => meta("Jump to previous successful", true),
+            Self::OpenWindow => meta("Open new window", false),
+            Self::MoveTabToNewWindow => meta("Move Tab to New Window", false),
+            Self::MoveTabToWindow => meta("Move Tab to Window", false),
+            Self::NewTab => meta("New tab", false),
+            Self::SplitRight => meta("Split pane right", false),
+            Self::SplitDown => meta("Split pane down", false),
+            Self::ClosePane => meta("Close pane", false),
+            Self::FocusPaneLeft => meta("Focus pane left", true),
+            Self::FocusPaneRight => meta("Focus pane right", true),
+            Self::FocusPaneUp => meta("Focus pane up", true),
+            Self::FocusPaneDown => meta("Focus pane down", true),
+            Self::FocusNextPane => meta("Focus next pane", true),
+            Self::FocusPrevPane => meta("Focus previous pane", true),
+            Self::ResizePaneLeft => meta("Resize pane left", true),
+            Self::ResizePaneRight => meta("Resize pane right", true),
+            Self::ResizePaneUp => meta("Resize pane up", true),
+            Self::ResizePaneDown => meta("Resize pane down", true),
+            Self::TogglePaneZoom => meta("Toggle pane zoom", false),
+            Self::EqualizePanes => meta("Equalize pane sizes", false),
+            Self::BreakPaneToTab => meta("Move pane to new tab", false),
+            Self::CloseActiveTab => meta("Close active tab", false),
+            Self::CloseWindow => meta("Close window", false),
+            Self::QuitApplication => meta("Quit application", false),
+            Self::ApplyHistoryLimits => meta("Apply history limits", false),
+            Self::NextTab => meta("Next tab", true),
+            Self::PrevTab => meta("Previous tab", true),
+            Self::PasteAsBackground => meta("Paste as background", false),
+            Self::ClearPastedBackground => meta("Clear pasted background", false),
+            Self::ToggleOutputRecording => meta("Toggle output recording", false),
+            Self::CycleEmojiCompatibility => meta("Cycle emoji compatibility", false),
+            Self::ToggleCommandEditor => meta("Toggle command editor", false),
+            Self::OpenCommandPalette => meta("Open command palette", false),
+            Self::SetLogLevel(level) => meta(
+                match level {
+                    log::LevelFilter::Off => "Set log level to off",
+                    log::LevelFilter::Error => "Set log level to error",
+                    log::LevelFilter::Warn => "Set log level to warn",
+                    log::LevelFilter::Info => "Set log level to info",
+                    log::LevelFilter::Debug => "Set log level to debug",
+                    log::LevelFilter::Trace => "Set log level to trace",
+                },
+                false,
+            ),
+            Self::RestoreLogLevel => meta("Restore default log level", false),
+            Self::ClearAllHistory => meta("Clear all history...", false),
+            Self::ClearDirectoryHistory => meta("Clear directory history...", false),
+            Self::ClearHistoryEntries => meta("Clear history entries...", false),
         }
     }
 }
@@ -313,38 +312,13 @@ pub enum KeySpec {
     Char(char),
 }
 
+/// One validated keybinding entry: maps a `(key, mods)` combination to an
+/// [`Action`], or `None` to explicitly unbind the shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keybinding {
     pub key: KeySpec,
     pub mods: KeyModifiers,
-    pub action: Action,
-}
-
-/// Target action configured for a keybinding entry in `config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeybindingAction {
-    /// Run a runtime [`Action`].
-    Action(Action),
-    /// Disable any binding for the shortcut (for example, to remove a default
-    /// shortcut when `merge_keybindings = true`).
-    Unbind,
-}
-
-impl KeybindingAction {
-    /// Extract the runtime [`Action`], returning `None` for
-    /// [`KeybindingAction::Unbind`].
-    pub fn into_action(self) -> Option<Action> {
-        match self {
-            Self::Action(action) => Some(action),
-            Self::Unbind => None,
-        }
-    }
-}
-
-impl From<Action> for KeybindingAction {
-    fn from(action: Action) -> Self {
-        Self::Action(action)
-    }
+    pub action: Option<Action>,
 }
 
 #[derive(Deserialize)]
@@ -353,30 +327,22 @@ enum UnbindMarker {
     None,
 }
 
-impl<'de> Deserialize<'de> for KeybindingAction {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = toml::Value::deserialize(deserializer)?;
-        if UnbindMarker::deserialize(value.clone()).is_ok() {
-            return Ok(Self::Unbind);
-        }
-        Action::deserialize(value)
-            .map(Self::Action)
-            .map_err(serde::de::Error::custom)
+fn deserialize_keybinding_action<'de, D>(deserializer: D) -> Result<Option<Action>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    if UnbindMarker::deserialize(value.clone()).is_ok() {
+        return Ok(None);
     }
-}
-
-/// Validated keybinding rule parsed from configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeybindingRule {
-    /// Bind a shortcut to an [`Action`].
-    Bind(Keybinding),
-    /// Remove any binding for a shortcut.
-    Unbind { key: KeySpec, mods: KeyModifiers },
+    Action::deserialize(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Keybindings {
-    rules: Vec<KeybindingRule>,
+    bindings: Vec<Keybinding>,
 }
 
 impl Keybindings {
@@ -459,45 +425,41 @@ impl Keybindings {
             (ctrl_shift, Char('p'), Action::OpenCommandPalette),
         ]
         .into_iter()
-        .map(|(mods, key, action)| KeybindingRule::Bind(Keybinding { key, mods, action }))
+        .map(|(mods, key, action)| Keybinding {
+            key,
+            mods,
+            action: Some(action),
+        })
         .collect();
-        Self { rules: bindings }
+        Self { bindings }
     }
 
-    /// Use exactly the configured bindings. An empty list disables shortcuts.
-    pub fn from_config(parsed: Vec<Keybinding>) -> Self {
-        Self {
-            rules: parsed.into_iter().map(KeybindingRule::Bind).collect(),
-        }
-    }
-
-    /// Use configured rules without including built-in defaults.
+    /// Use exactly the configured bindings without built-in defaults.
     ///
-    /// Rules are evaluated in order and the first rule matching a key event
-    /// wins (including [`KeybindingRule::Unbind`]).
-    pub fn from_rules(rules: Vec<KeybindingRule>) -> Self {
-        Self { rules }
+    /// Entries are evaluated in order and the first match wins, including
+    /// explicit unbinds (`action: None`). An empty list disables shortcuts.
+    pub fn from_config(bindings: Vec<Keybinding>) -> Self {
+        Self { bindings }
     }
 
-    /// Merge configured rules on top of [`Keybindings::defaults`].
+    /// Merge configured bindings on top of [`Keybindings::defaults`].
     ///
-    /// Rules are evaluated in order ahead of the defaults so configured
-    /// entries take precedence over matching defaults.
-    /// [`KeybindingRule::Unbind`] disables a matching default shortcut.
-    pub fn merged_with_defaults(mut rules: Vec<KeybindingRule>) -> Self {
-        rules.extend(Self::defaults().rules);
-        Self { rules }
+    /// Configured entries are evaluated ahead of the defaults so they override
+    /// or unbind matching defaults.
+    pub fn merged_with_defaults(mut bindings: Vec<Keybinding>) -> Self {
+        bindings.extend(Self::defaults().bindings);
+        Self { bindings }
     }
 
-    /// Return the first matching rule's configured action for a desktop key
-    /// event. Returns `None` when no rule matched and
-    /// `Some(KeybindingAction::Unbind)` when an explicit unbind matched.
+    /// Return the first matching entry's action for a desktop key event:
+    /// `None` when no entry matched, `Some(None)` when an explicit unbind
+    /// matched, and `Some(Some(action))` when a bound action matched.
     #[cfg(feature = "winit")]
     pub fn lookup_match(
         &self,
         key: &winit::keyboard::Key,
         mods: winit::keyboard::ModifiersState,
-    ) -> Option<KeybindingAction> {
+    ) -> Option<Option<Action>> {
         use winit::keyboard::Key;
 
         let key = match key {
@@ -522,22 +484,21 @@ impl Keybindings {
         key: &winit::keyboard::Key,
         mods: winit::keyboard::ModifiersState,
     ) -> Option<Action> {
-        self.lookup_match(key, mods)
-            .and_then(KeybindingAction::into_action)
+        self.lookup_match(key, mods).flatten()
     }
 
-    /// Return the first matching rule's configured action for a key and
-    /// modifier set. Returns `None` when no rule matched and
-    /// `Some(KeybindingAction::Unbind)` when an explicit unbind matched.
+    /// Return the first matching entry's action for a key and modifier set:
+    /// `None` when no entry matched, `Some(None)` when an explicit unbind
+    /// matched, and `Some(Some(action))` when a bound action matched.
     pub fn lookup_key_match(
         &self,
         key: &KeySpec,
         mods: KeyModifiers,
-    ) -> Option<KeybindingAction> {
-        self.rules
+    ) -> Option<Option<Action>> {
+        self.bindings
             .iter()
-            .find(|rule| combo_matches(rule.mods(), rule.key(), mods, key))
-            .map(KeybindingRule::binding_action)
+            .find(|binding| combo_matches(binding.mods, &binding.key, mods, key))
+            .map(|binding| binding.action)
     }
 
     /// Return the first matching binding for a key and modifier set.
@@ -546,8 +507,7 @@ impl Keybindings {
         key: &KeySpec,
         mods: KeyModifiers,
     ) -> Option<Action> {
-        self.lookup_key_match(key, mods)
-            .and_then(KeybindingAction::into_action)
+        self.lookup_key_match(key, mods).flatten()
     }
 }
 
@@ -573,12 +533,13 @@ fn keys_match(
 }
 
 /// Wire format for a single keybinding entry: `keys = "Ctrl+Shift+V"`.
-/// Parsed via [`KeybindingRule::from_config_entry`] so the TOML side stays a
+/// Parsed via [`Keybinding::from_config_entry`] so the TOML side stays a
 /// plain string-bag and all validation lives in one place.
 #[derive(Deserialize)]
 pub struct KeybindingConfig {
     pub keys: String,
-    pub action: KeybindingAction,
+    #[serde(deserialize_with = "deserialize_keybinding_action")]
+    pub action: Option<Action>,
 }
 
 impl Keybinding {
@@ -589,45 +550,33 @@ impl Keybinding {
         action: Action,
     ) -> Result<Self, String> {
         let (key, mods) = parse_key_combo(keys)?;
-        Ok(Self { key, mods, action })
+        Ok(Self {
+            key,
+            mods,
+            action: Some(action),
+        })
     }
-}
 
-impl KeybindingRule {
-    /// Convert a parsed config entry into a validated [`KeybindingRule`].
+    /// Parse a shortcut string and mark it as explicitly unbound.
+    pub fn unbind(keys: &str) -> Result<Self, String> {
+        let (key, mods) = parse_key_combo(keys)?;
+        Ok(Self {
+            key,
+            mods,
+            action: None,
+        })
+    }
+
+    /// Convert a parsed config entry into a validated [`Keybinding`].
     /// Errors are descriptive so a typo in `config.toml` shows the offending
     /// token.
     pub fn from_config_entry(entry: KeybindingConfig) -> Result<Self, String> {
         let (key, mods) = parse_key_combo(&entry.keys)?;
-        Ok(match entry.action {
-            KeybindingAction::Action(action) => Self::Bind(Keybinding { key, mods, action }),
-            KeybindingAction::Unbind => Self::Unbind { key, mods },
+        Ok(Self {
+            key,
+            mods,
+            action: entry.action,
         })
-    }
-
-    pub fn key(&self) -> &KeySpec {
-        match self {
-            Self::Bind(binding) => &binding.key,
-            Self::Unbind { key, .. } => key,
-        }
-    }
-
-    pub fn mods(&self) -> KeyModifiers {
-        match self {
-            Self::Bind(binding) => binding.mods,
-            Self::Unbind { mods, .. } => *mods,
-        }
-    }
-
-    pub fn binding_action(&self) -> KeybindingAction {
-        match self {
-            Self::Bind(binding) => KeybindingAction::Action(binding.action),
-            Self::Unbind { .. } => KeybindingAction::Unbind,
-        }
-    }
-
-    pub fn action(&self) -> Option<Action> {
-        self.binding_action().into_action()
     }
 }
 
@@ -718,65 +667,75 @@ mod tests {
         Keybinding::parse(keys, action).expect("valid keybinding")
     }
 
-    fn rule(
-        keys: &str,
-        action: KeybindingAction,
-    ) -> KeybindingRule {
-        KeybindingRule::from_config_entry(KeybindingConfig {
-            keys: keys.to_owned(),
-            action,
-        })
-        .expect("valid keybinding rule")
+    fn unbind(keys: &str) -> Keybinding {
+        Keybinding::unbind(keys).expect("valid unbind")
     }
 
     #[test]
-    fn parse_ctrl_shift_v() {
-        let b = cfg("Ctrl+Shift+V", Action::Paste);
-        assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-        assert!(matches!(b.key, KeySpec::Char('V')));
-    }
+    fn parse_keybindings_valid_and_invalid() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
 
-    #[test]
-    fn parse_named_key() {
-        let b = cfg("Shift+PageUp", Action::ScrollPageUp);
-        assert_eq!(b.mods, KeyModifiers::SHIFT);
-        assert!(matches!(b.key, KeySpec::Named(NamedKey::PageUp)));
-    }
+        for (spec, action, expected_mods, expected_key) in [
+            (
+                "Ctrl+Shift+V",
+                Action::Paste,
+                ctrl_shift,
+                KeySpec::Char('V'),
+            ),
+            (
+                "Shift+PageUp",
+                Action::ScrollPageUp,
+                KeyModifiers::SHIFT,
+                KeySpec::Named(NamedKey::PageUp),
+            ),
+            (
+                "F1",
+                Action::Copy,
+                KeyModifiers::empty(),
+                KeySpec::Named(NamedKey::F1),
+            ),
+            (
+                "Control+a",
+                Action::Copy,
+                KeyModifiers::CONTROL,
+                KeySpec::Char('a'),
+            ),
+            (
+                "Cmd+a",
+                Action::Copy,
+                KeyModifiers::SUPER,
+                KeySpec::Char('a'),
+            ),
+            (
+                "Ctrl+Alt+F",
+                Action::JumpToPreviousFailed,
+                ctrl_alt,
+                KeySpec::Char('F'),
+            ),
+            (
+                "Ctrl+Shift+R",
+                Action::OpenRegexSearch,
+                ctrl_shift,
+                KeySpec::Char('R'),
+            ),
+        ] {
+            let binding = cfg(spec, action);
+            assert_eq!(binding.mods, expected_mods, "{spec}");
+            assert_eq!(binding.key, expected_key, "{spec}");
+            assert_eq!(binding.action, Some(action), "{spec}");
+        }
 
-    #[test]
-    fn parse_no_modifier() {
-        let b = cfg("F1", Action::Copy);
-        assert_eq!(b.mods, KeyModifiers::empty());
-    }
-
-    #[test]
-    fn parse_modifier_aliases() {
-        let b = cfg("Control+a", Action::Copy);
-        assert!(b.mods.contains(KeyModifiers::CONTROL));
-        let b = cfg("Cmd+a", Action::Copy);
-        assert!(b.mods.contains(KeyModifiers::SUPER));
-    }
-
-    #[test]
-    fn paste_as_background_default_binding() {
-        let defaults = Keybindings::defaults();
-        let key = KeySpec::Char('b');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(
-            defaults.lookup_key(&key, mods),
-            Some(Action::PasteAsBackground)
-        );
-    }
-
-    #[test]
-    fn clear_pasted_background_default_binding() {
-        let defaults = Keybindings::defaults();
-        let key = KeySpec::Named(NamedKey::Backspace);
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(
-            defaults.lookup_key(&key, mods),
-            Some(Action::ClearPastedBackground)
-        );
+        for invalid in ["Ctrl++V", "Hyper+a"] {
+            assert!(
+                Keybinding::from_config_entry(KeybindingConfig {
+                    keys: invalid.into(),
+                    action: Some(Action::Paste),
+                })
+                .is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[cfg(feature = "winit")]
@@ -811,35 +770,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_empty_token() {
-        let err = KeybindingRule::from_config_entry(KeybindingConfig {
-            keys: "Ctrl++V".into(),
-            action: KeybindingAction::Action(Action::Paste),
-        });
-        assert!(err.is_err());
-    }
+    fn lookup_case_modifiers_and_precedence() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
 
-    #[test]
-    fn parse_rejects_unknown_modifier() {
-        let err = KeybindingRule::from_config_entry(KeybindingConfig {
-            keys: "Hyper+a".into(),
-            action: KeybindingAction::Action(Action::Paste),
-        });
-        assert!(err.is_err());
-    }
+        let single = Keybindings::from_config(vec![cfg("Ctrl+Shift+V", Action::Paste)]);
+        assert_eq!(
+            single.lookup_key(&KeySpec::Char('v'), ctrl_shift),
+            Some(Action::Paste)
+        );
+        assert_eq!(
+            single.lookup_key(&KeySpec::Char('V'), ctrl_shift),
+            Some(Action::Paste)
+        );
+        // Plain Ctrl+V should still produce the legacy 0x16 byte.
+        assert_eq!(
+            single.lookup_key(&KeySpec::Char('v'), KeyModifiers::CONTROL),
+            None
+        );
 
-    #[test]
-    fn lookup_matches_case_insensitive_char() {
-        let bindings = Keybindings::from_config(vec![cfg("Ctrl+Shift+V", Action::Paste)]);
-        let key_lower = KeySpec::Char('v');
-        let key_upper = KeySpec::Char('V');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(bindings.lookup_key(&key_lower, mods), Some(Action::Paste));
-        assert_eq!(bindings.lookup_key(&key_upper, mods), Some(Action::Paste));
-    }
+        let first_wins = Keybindings::from_config(vec![
+            cfg("Ctrl+Shift+V", Action::Copy),
+            cfg("Ctrl+Shift+V", Action::Paste),
+        ]);
+        assert_eq!(
+            first_wins.lookup_key(&KeySpec::Char('v'), ctrl_shift),
+            Some(Action::Copy)
+        );
 
-    #[test]
-    fn lookup_matches_shifted_unicode_letters() {
         for (configured, shifted) in [
             ('\u{e9}', '\u{c9}'),
             ('\u{3c2}', '\u{3a3}'),
@@ -847,87 +804,33 @@ mod tests {
         ] {
             let bindings =
                 Keybindings::from_config(vec![cfg(&format!("Shift+{configured}"), Action::Paste)]);
-            let key = KeySpec::Char(shifted);
             assert_eq!(
-                bindings.lookup_key(&key, KeyModifiers::SHIFT),
+                bindings.lookup_key(&KeySpec::Char(shifted), KeyModifiers::SHIFT),
                 Some(Action::Paste)
             );
         }
     }
 
     #[test]
-    fn lookup_misses_when_modifiers_differ() {
-        let bindings = Keybindings::from_config(vec![cfg("Ctrl+Shift+V", Action::Paste)]);
-        let key = KeySpec::Char('v');
-        // Plain Ctrl+V should still produce the legacy 0x16 byte.
-        assert_eq!(bindings.lookup_key(&key, KeyModifiers::CONTROL), None);
-    }
-
-    #[test]
-    fn lookup_first_match_wins() {
-        let bindings = Keybindings::from_config(vec![
-            cfg("Ctrl+Shift+V", Action::Copy),
-            cfg("Ctrl+Shift+V", Action::Paste),
-        ]);
-        let key = KeySpec::Char('v');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::Copy));
-    }
-
-    #[test]
-    fn defaults_cover_legacy_shortcuts() {
-        let bindings = Keybindings::defaults();
-        let key = KeySpec::Char('c');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::Copy));
-
-        let pgup = KeySpec::Named(NamedKey::PageUp);
-        assert_eq!(
-            bindings.lookup_key(&pgup, KeyModifiers::SHIFT),
-            Some(Action::ScrollPageUp)
-        );
-    }
-
-    #[test]
-    fn defaults_bind_ctrl_shift_n_to_open_new_window() {
-        let bindings = Keybindings::defaults();
-        let key = KeySpec::Char('n');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(bindings.lookup_key(&key, mods), Some(Action::OpenWindow));
-    }
-
-    #[test]
-    fn open_window_accepts_legacy_config_action() {
-        for name in ["OpenWindow", "OpenNewWindow"] {
+    fn keybinding_action_deserializes_aliases_unbind_and_parameterized_actions() {
+        for (expr, expected) in [
+            ("'OpenWindow'", Some(Action::OpenWindow)),
+            ("'OpenNewWindow'", Some(Action::OpenWindow)),
+            ("'None'", None),
+            ("'Unbind'", None),
+            ("{ None = {} }", None),
+            ("{ Unbind = [] }", None),
+            ("{ Copy = {} }", Some(Action::Copy)),
+            ("{ Copy = [] }", Some(Action::Copy)),
+            (
+                "{ SetLogLevel = 'Debug' }",
+                Some(Action::SetLogLevel(log::LevelFilter::Debug)),
+            ),
+        ] {
             let binding: KeybindingConfig =
-                toml::from_str(&format!("keys = 'F8'\naction = '{name}'")).unwrap();
-            assert_eq!(binding.action, KeybindingAction::Action(Action::OpenWindow));
+                toml::from_str(&format!("keys = 'F9'\naction = {expr}")).unwrap();
+            assert_eq!(binding.action, expected, "{expr}");
         }
-    }
-
-    #[test]
-    fn keybinding_action_deserializes_unbind_and_parameterized_actions() {
-        for name in ["None", "Unbind"] {
-            let binding: KeybindingConfig =
-                toml::from_str(&format!("keys = 'Ctrl+Shift+W'\naction = '{name}'")).unwrap();
-            assert_eq!(binding.action, KeybindingAction::Unbind);
-        }
-        for expr in ["{ None = {} }", "{ Unbind = [] }"] {
-            let binding: KeybindingConfig =
-                toml::from_str(&format!("keys = 'Ctrl+Shift+W'\naction = {expr}")).unwrap();
-            assert_eq!(binding.action, KeybindingAction::Unbind);
-        }
-        for expr in ["{ Copy = {} }", "{ Copy = [] }"] {
-            let binding: KeybindingConfig =
-                toml::from_str(&format!("keys = 'Ctrl+Shift+C'\naction = {expr}")).unwrap();
-            assert_eq!(binding.action, KeybindingAction::Action(Action::Copy));
-        }
-        let log_binding: KeybindingConfig =
-            toml::from_str("keys = 'F9'\naction = { SetLogLevel = 'Debug' }").unwrap();
-        assert_eq!(
-            log_binding.action,
-            KeybindingAction::Action(Action::SetLogLevel(log::LevelFilter::Debug))
-        );
         for invalid in [
             "123",
             "'Unknown'",
@@ -948,9 +851,9 @@ mod tests {
         let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
 
         let merged = Keybindings::merged_with_defaults(vec![
-            rule("Ctrl+Alt+F", Action::JumpToPreviousFailed.into()),
-            rule("Ctrl+Shift+C", Action::OpenRegexSearch.into()),
-            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
+            cfg("Ctrl+Alt+F", Action::JumpToPreviousFailed),
+            cfg("Ctrl+Shift+C", Action::OpenRegexSearch),
+            unbind("Ctrl+Shift+W"),
         ]);
 
         assert_eq!(
@@ -964,7 +867,7 @@ mod tests {
         assert_eq!(merged.lookup_key(&KeySpec::Char('w'), ctrl_shift), None);
         assert_eq!(
             merged.lookup_key_match(&KeySpec::Char('w'), ctrl_shift),
-            Some(KeybindingAction::Unbind)
+            Some(None)
         );
         assert_eq!(
             merged.lookup_key_match(&KeySpec::Char('q'), ctrl_shift),
@@ -985,8 +888,8 @@ mod tests {
         let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
 
         let unbind_first = Keybindings::merged_with_defaults(vec![
-            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
-            rule("Ctrl+Shift+w", Action::Copy.into()),
+            unbind("Ctrl+Shift+W"),
+            cfg("Ctrl+Shift+w", Action::Copy),
         ]);
         assert_eq!(
             unbind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
@@ -994,17 +897,17 @@ mod tests {
         );
 
         let bind_first = Keybindings::merged_with_defaults(vec![
-            rule("Ctrl+Shift+W", Action::Copy.into()),
-            rule("Ctrl+Shift+w", KeybindingAction::Unbind),
+            cfg("Ctrl+Shift+W", Action::Copy),
+            unbind("Ctrl+Shift+w"),
         ]);
         assert_eq!(
             bind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
             Some(Action::Copy)
         );
 
-        let replace_unbind_first = Keybindings::from_rules(vec![
-            rule("Ctrl+Shift+W", KeybindingAction::Unbind),
-            rule("Ctrl+Shift+W", Action::Paste.into()),
+        let replace_unbind_first = Keybindings::from_config(vec![
+            unbind("Ctrl+Shift+W"),
+            cfg("Ctrl+Shift+W", Action::Paste),
         ]);
         assert_eq!(
             replace_unbind_first.lookup_key(&KeySpec::Char('w'), ctrl_shift),
@@ -1016,9 +919,9 @@ mod tests {
     fn rules_preserve_overlapping_unicode_case_mappings() {
         // U+03F4 and U+03B8 share lowercase U+03B8, while U+03B8 and U+03D1
         // share uppercase U+0398; U+03F4 does not match U+03D1.
-        let bindings = Keybindings::from_rules(vec![
-            rule("Shift+\u{03f4}", Action::Copy.into()),
-            rule("Shift+\u{03b8}", Action::Paste.into()),
+        let bindings = Keybindings::from_config(vec![
+            cfg("Shift+\u{03f4}", Action::Copy),
+            cfg("Shift+\u{03b8}", Action::Paste),
         ]);
         assert_eq!(
             bindings.lookup_key(&KeySpec::Char('\u{03f4}'), KeyModifiers::SHIFT),
@@ -1034,8 +937,8 @@ mod tests {
         );
 
         let unbound = Keybindings::merged_with_defaults(vec![
-            rule("Shift+\u{03f4}", KeybindingAction::Unbind),
-            rule("Shift+\u{03b8}", Action::Paste.into()),
+            unbind("Shift+\u{03f4}"),
+            cfg("Shift+\u{03b8}", Action::Paste),
         ]);
         assert_eq!(
             unbound.lookup_key(&KeySpec::Char('\u{03f4}'), KeyModifiers::SHIFT),
@@ -1052,150 +955,111 @@ mod tests {
     }
 
     #[test]
-    fn defaults_bind_alt_shift_l_to_emoji_compatibility_cycle() {
+    fn default_keybindings_and_uniqueness() {
         let bindings = Keybindings::defaults();
-        let key = KeySpec::Char('l');
-        let mods = KeyModifiers::ALT | KeyModifiers::SHIFT;
-        assert_eq!(
-            bindings.lookup_key(&key, mods),
-            Some(Action::CycleEmojiCompatibility)
-        );
-    }
-
-    #[test]
-    fn defaults_bind_ctrl_shift_d_to_command_editor_toggle() {
-        let bindings = Keybindings::defaults();
-        let key = KeySpec::Char('d');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(
-            bindings.lookup_key(&key, mods),
-            Some(Action::ToggleCommandEditor)
-        );
-    }
-
-    #[test]
-    fn defaults_bind_ctrl_shift_p_to_command_palette() {
-        let bindings = Keybindings::defaults();
-        let key = KeySpec::Char('p');
-        let mods = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert_eq!(
-            bindings.lookup_key(&key, mods),
-            Some(Action::OpenCommandPalette)
-        );
-    }
-
-    #[test]
-    fn command_palette_actions_exclude_palette_open_action() {
-        assert!(!Action::command_palette_actions().contains(&Action::OpenCommandPalette));
-        assert!(Action::command_palette_actions().contains(&Action::ToggleCommandEditor));
-    }
-
-    #[test]
-    fn command_palette_actions_include_unbound_jump_actions() {
-        let actions = Action::command_palette_actions();
-        assert!(actions.contains(&Action::JumpToPreviousFailed));
-        assert!(actions.contains(&Action::JumpToPreviousCommand));
-        assert!(actions.contains(&Action::JumpToPreviousSuccessful));
-    }
-
-    #[test]
-    fn command_palette_actions_include_unbound_history_actions() {
-        let actions = Action::command_palette_actions();
-        assert!(actions.contains(&Action::ClearAllHistory));
-        assert!(actions.contains(&Action::ClearDirectoryHistory));
-        assert!(actions.contains(&Action::ClearHistoryEntries));
-    }
-
-    #[test]
-    fn unbound_jump_actions_can_be_configured() {
-        let b = cfg("Ctrl+Alt+F", Action::JumpToPreviousFailed);
-        assert_eq!(b.mods, KeyModifiers::CONTROL | KeyModifiers::ALT);
-        assert!(matches!(b.key, KeySpec::Char('F')));
-        assert_eq!(b.action, Action::JumpToPreviousFailed);
-    }
-
-    #[test]
-    fn open_regex_search_is_in_command_palette_and_configurable() {
-        assert!(Action::command_palette_actions().contains(&Action::OpenRegexSearch));
-        assert_eq!(Action::OpenRegexSearch.palette_label(), "Open regex search");
-        let binding = cfg("Ctrl+Shift+R", Action::OpenRegexSearch);
-        assert_eq!(binding.mods, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-        assert!(matches!(binding.key, KeySpec::Char('R')));
-        assert_eq!(binding.action, Action::OpenRegexSearch);
-    }
-
-    #[test]
-    fn defaults_include_split_pane_shortcuts_without_conflicts() {
-        let bindings = Keybindings::defaults();
+        let shift = KeyModifiers::SHIFT;
         let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
         let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
         let ctrl_alt_shift = ctrl_alt | KeyModifiers::SHIFT;
 
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Char('o'), ctrl_shift),
-            Some(Action::SplitRight)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Char('e'), ctrl_shift),
-            Some(Action::SplitDown)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Char('w'), alt_shift),
-            Some(Action::ClosePane)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Char('z'), ctrl_shift),
-            Some(Action::TogglePaneZoom)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowLeft), ctrl_alt),
-            Some(Action::FocusPaneLeft)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowRight), ctrl_alt),
-            Some(Action::FocusPaneRight)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowUp), ctrl_alt),
-            Some(Action::FocusPaneUp)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowDown), ctrl_alt),
-            Some(Action::FocusPaneDown)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowLeft), ctrl_alt_shift),
-            Some(Action::ResizePaneLeft)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowRight), ctrl_alt_shift),
-            Some(Action::ResizePaneRight)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowUp), ctrl_alt_shift),
-            Some(Action::ResizePaneUp)
-        );
-        assert_eq!(
-            bindings.lookup_key(&KeySpec::Named(NamedKey::ArrowDown), ctrl_alt_shift),
-            Some(Action::ResizePaneDown)
-        );
+        for (key, mods, expected) in [
+            (KeySpec::Char('c'), ctrl_shift, Action::Copy),
+            (
+                KeySpec::Named(NamedKey::PageUp),
+                shift,
+                Action::ScrollPageUp,
+            ),
+            (KeySpec::Char('n'), ctrl_shift, Action::OpenWindow),
+            (KeySpec::Char('b'), ctrl_shift, Action::PasteAsBackground),
+            (
+                KeySpec::Named(NamedKey::Backspace),
+                ctrl_shift,
+                Action::ClearPastedBackground,
+            ),
+            (
+                KeySpec::Char('l'),
+                alt_shift,
+                Action::CycleEmojiCompatibility,
+            ),
+            (KeySpec::Char('d'), ctrl_shift, Action::ToggleCommandEditor),
+            (KeySpec::Char('p'), ctrl_shift, Action::OpenCommandPalette),
+            (KeySpec::Char('o'), ctrl_shift, Action::SplitRight),
+            (KeySpec::Char('e'), ctrl_shift, Action::SplitDown),
+            (KeySpec::Char('w'), alt_shift, Action::ClosePane),
+            (KeySpec::Char('z'), ctrl_shift, Action::TogglePaneZoom),
+            (
+                KeySpec::Named(NamedKey::ArrowLeft),
+                ctrl_alt,
+                Action::FocusPaneLeft,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowRight),
+                ctrl_alt,
+                Action::FocusPaneRight,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowUp),
+                ctrl_alt,
+                Action::FocusPaneUp,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowDown),
+                ctrl_alt,
+                Action::FocusPaneDown,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowLeft),
+                ctrl_alt_shift,
+                Action::ResizePaneLeft,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowRight),
+                ctrl_alt_shift,
+                Action::ResizePaneRight,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowUp),
+                ctrl_alt_shift,
+                Action::ResizePaneUp,
+            ),
+            (
+                KeySpec::Named(NamedKey::ArrowDown),
+                ctrl_alt_shift,
+                Action::ResizePaneDown,
+            ),
+        ] {
+            assert_eq!(bindings.lookup_key(&key, mods), Some(expected));
+        }
 
-        for (i, left) in bindings.rules.iter().enumerate() {
-            for right in &bindings.rules[i + 1..] {
+        for (i, left) in bindings.bindings.iter().enumerate() {
+            for right in &bindings.bindings[i + 1..] {
                 assert!(
-                    !combo_matches(left.mods(), left.key(), right.mods(), right.key()),
+                    !combo_matches(left.mods, &left.key, right.mods, &right.key),
                     "duplicate default binding for {:?} + {:?}: {:?} vs {:?}",
-                    left.mods(),
-                    left.key(),
-                    left.action(),
-                    right.action()
+                    left.mods,
+                    left.key,
+                    left.action,
+                    right.action
                 );
             }
         }
+    }
 
+    #[test]
+    fn command_palette_actions_and_labels() {
         let palette = Action::command_palette_actions();
+        assert!(!palette.contains(&Action::OpenCommandPalette));
+        assert_eq!(Action::OpenRegexSearch.palette_label(), "Open regex search");
         for action in [
+            Action::ToggleCommandEditor,
+            Action::OpenRegexSearch,
+            Action::JumpToPreviousFailed,
+            Action::JumpToPreviousCommand,
+            Action::JumpToPreviousSuccessful,
+            Action::ClearAllHistory,
+            Action::ClearDirectoryHistory,
+            Action::ClearHistoryEntries,
             Action::SplitRight,
             Action::SplitDown,
             Action::ClosePane,
@@ -1205,7 +1069,7 @@ mod tests {
             Action::EqualizePanes,
             Action::BreakPaneToTab,
         ] {
-            assert!(palette.contains(&action));
+            assert!(palette.contains(&action), "{action:?}");
         }
     }
 }

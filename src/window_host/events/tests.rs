@@ -1095,17 +1095,17 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
         Keybinding {
             key: KeySpec::Char('t'),
             mods: ModifiersState::empty().into(),
-            action: Action::NewTab,
+            action: Some(Action::NewTab),
         },
         Keybinding {
             key: KeySpec::Char('t'),
             mods: ModifiersState::CONTROL.into(),
-            action: Action::NewTab,
+            action: Some(Action::NewTab),
         },
         Keybinding {
             key: KeySpec::Char('f'),
             mods: ModifiersState::CONTROL.into(),
-            action: Action::OpenSearch,
+            action: Some(Action::OpenSearch),
         },
     ]);
     open_input_tab(&mut host);

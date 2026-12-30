@@ -9,8 +9,16 @@ use crate::MAX_DRCS_TOTAL_STORAGE_BYTES;
 use crate::MAX_MACRO_BYTES;
 use crate::MAX_MACRO_INVOCATION_DEPTH;
 use crate::MAX_UDK_BYTES;
+use crate::deserialize::TolerantUsize;
 use crate::deserialize::bool_default;
-use crate::deserialize::tolerant_opt;
+use crate::deserialize::tolerant_default;
+
+const DEFAULT_XTGETTCAP_PAYLOAD_BYTES: usize = 4096;
+const DEFAULT_GLYPH_STORAGE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_KITTY_GRAPHICS_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_KITTY_GRAPHICS_STORAGE_BYTES: usize = 128 * 1024 * 1024;
+const DEFAULT_INLINE_GRAPHICS_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_INLINE_GRAPHICS_DECODED_BYTES: usize = 128 * 1024 * 1024;
 
 /// Permission gates for terminal features that can execute stored data or
 /// otherwise need explicit host approval.
@@ -39,35 +47,56 @@ pub struct FeaturePermissions {
 /// These are deliberately grouped separately from feature permissions:
 /// permissions answer "may this feature run?", while limits answer "how much
 /// state may this terminal retain or process for enabled features?".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct TerminalLimits {
     /// Maximum decoded bytes retained across all VT macro definitions.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_MACRO_BYTES>::deserialize")]
     pub macro_storage_bytes: usize,
     /// Maximum nested macro expansion depth.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_MACRO_INVOCATION_DEPTH>::deserialize")]
     pub macro_invocation_depth: usize,
     /// Maximum decoded bytes retained across all DEC user-defined keys.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_UDK_BYTES>::deserialize")]
     pub udk_storage_bytes: usize,
     /// Maximum bytes accumulated for one DECUDK DCS payload.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_DECUDK_PAYLOAD_BYTES>::deserialize")]
     pub decudk_payload_bytes: usize,
     /// Maximum bytes accumulated for one DRCS DCS payload.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_DRCS_PAYLOAD_BYTES>::deserialize")]
     pub drcs_payload_bytes: usize,
     /// Maximum bytes accumulated for one XTGETTCAP capability query payload.
+    #[serde(deserialize_with = "TolerantUsize::<DEFAULT_XTGETTCAP_PAYLOAD_BYTES>::deserialize")]
     pub xtgettcap_payload_bytes: usize,
     /// DRCS budget: decoded pixels plus 128 bytes per glyph variant and
     /// 256 bytes per occupied font buffer. Excludes older snapshots.
+    #[serde(deserialize_with = "TolerantUsize::<MAX_DRCS_TOTAL_STORAGE_BYTES>::deserialize")]
     pub drcs_storage_bytes: usize,
     /// Session glyph outlines, including a fixed charge per registration.
+    #[serde(deserialize_with = "TolerantUsize::<DEFAULT_GLYPH_STORAGE_BYTES>::deserialize")]
     pub glyph_storage_bytes: usize,
     /// Maximum base64 payload bytes accepted for one kitty graphics command.
+    #[serde(
+        deserialize_with = "TolerantUsize::<DEFAULT_KITTY_GRAPHICS_PAYLOAD_BYTES>::deserialize"
+    )]
     pub kitty_graphics_payload_bytes: usize,
     /// Maximum decoded kitty image bytes retained for reusable images.
     /// Also caps shared in-flight render bytes when starting a Kitty frame
     /// edit.
+    #[serde(
+        deserialize_with = "TolerantUsize::<DEFAULT_KITTY_GRAPHICS_STORAGE_BYTES>::deserialize"
+    )]
     pub kitty_graphics_storage_bytes: usize,
     /// Maximum wire payload bytes for a Sixel or iTerm2 image transfer.
+    #[serde(
+        deserialize_with = "TolerantUsize::<DEFAULT_INLINE_GRAPHICS_PAYLOAD_BYTES>::deserialize"
+    )]
     pub inline_graphics_payload_bytes: usize,
     /// Maximum decoded RGBA bytes retained by inline placements per terminal.
     /// Also caps shared in-flight render bytes when starting a sixel render.
+    #[serde(
+        deserialize_with = "TolerantUsize::<DEFAULT_INLINE_GRAPHICS_DECODED_BYTES>::deserialize"
+    )]
     pub inline_graphics_decoded_bytes: usize,
 }
 
@@ -79,13 +108,13 @@ impl Default for TerminalLimits {
             udk_storage_bytes: MAX_UDK_BYTES,
             decudk_payload_bytes: MAX_DECUDK_PAYLOAD_BYTES,
             drcs_payload_bytes: MAX_DRCS_PAYLOAD_BYTES,
-            xtgettcap_payload_bytes: 4096,
+            xtgettcap_payload_bytes: DEFAULT_XTGETTCAP_PAYLOAD_BYTES,
             drcs_storage_bytes: MAX_DRCS_TOTAL_STORAGE_BYTES,
-            glyph_storage_bytes: 8 * 1024 * 1024,
-            kitty_graphics_payload_bytes: 32 * 1024 * 1024,
-            kitty_graphics_storage_bytes: 128 * 1024 * 1024,
-            inline_graphics_payload_bytes: 32 * 1024 * 1024,
-            inline_graphics_decoded_bytes: 128 * 1024 * 1024,
+            glyph_storage_bytes: DEFAULT_GLYPH_STORAGE_BYTES,
+            kitty_graphics_payload_bytes: DEFAULT_KITTY_GRAPHICS_PAYLOAD_BYTES,
+            kitty_graphics_storage_bytes: DEFAULT_KITTY_GRAPHICS_STORAGE_BYTES,
+            inline_graphics_payload_bytes: DEFAULT_INLINE_GRAPHICS_PAYLOAD_BYTES,
+            inline_graphics_decoded_bytes: DEFAULT_INLINE_GRAPHICS_DECODED_BYTES,
         }
     }
 }
@@ -113,11 +142,14 @@ impl ProgramAllowlist {
 }
 
 /// Read/write permission gates for host-driven clipboard access.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
 pub struct ClipboardPermissions {
     /// Whether host programs may read local clipboard contents.
+    #[serde(deserialize_with = "tolerant_default")]
     pub read: PermissionPolicy,
     /// Whether host programs may write local clipboard contents.
+    #[serde(deserialize_with = "tolerant_default")]
     pub write: PermissionPolicy,
 }
 
@@ -140,27 +172,34 @@ pub enum PermissionPolicy {
 #[derive(Deserialize)]
 struct ScriptPermissionSettings {
     #[serde(default, deserialize_with = "bool_default")]
-    pub filesystem: bool,
+    filesystem: bool,
     #[serde(default, deserialize_with = "bool_default")]
-    pub shell: bool,
+    shell: bool,
     #[serde(default, deserialize_with = "bool_default")]
-    pub process_info: bool,
+    process_info: bool,
     #[serde(default, deserialize_with = "bool_default")]
-    pub resource_usage: bool,
+    resource_usage: bool,
+}
+
+impl From<ScriptPermissionSettings> for ScriptPermissions {
+    fn from(settings: ScriptPermissionSettings) -> Self {
+        Self {
+            filesystem: settings.filesystem,
+            shell: settings.shell,
+            process_info: settings.process_info,
+            resource_usage: settings.resource_usage,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct SecuritySettings {
-    #[serde(default)]
-    features: Option<AllowFeaturesConfig>,
-    #[serde(default)]
-    clipboard: Option<ClipboardPermissionsConfig>,
-    #[serde(default)]
-    kitty_graphics: Option<KittyGraphicsPermissionsConfig>,
-    #[serde(default)]
-    limits: Option<LimitSettings>,
-    #[serde(default)]
-    scripts: Option<BTreeMap<String, ScriptPermissionSettings>>,
+    features: AllowFeaturesConfig,
+    clipboard: ClipboardPermissions,
+    kitty_graphics: KittyGraphicsPermissionsConfig,
+    limits: TerminalLimits,
+    scripts: BTreeMap<String, ScriptPermissionSettings>,
 }
 
 #[derive(Debug)]
@@ -171,150 +210,48 @@ pub(crate) struct BuiltSecurity {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(default)]
 struct AllowFeaturesConfig {
-    #[serde(default, deserialize_with = "bool_default")]
+    #[serde(deserialize_with = "bool_default")]
     host_resize: bool,
-    #[serde(default, deserialize_with = "bool_default")]
+    #[serde(deserialize_with = "bool_default")]
     notifications: bool,
-    #[serde(default, deserialize_with = "bool_default")]
+    #[serde(deserialize_with = "bool_default")]
     screen_checksums: bool,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    macros: Option<ProgramAllowlist>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    udks: Option<ProgramAllowlist>,
+    #[serde(deserialize_with = "tolerant_default")]
+    macros: ProgramAllowlist,
+    #[serde(deserialize_with = "tolerant_default")]
+    udks: ProgramAllowlist,
 }
 
 #[derive(Deserialize, Default)]
-struct ClipboardPermissionsConfig {
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    read: Option<PermissionPolicy>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    write: Option<PermissionPolicy>,
-}
-
-#[derive(Deserialize, Default)]
+#[serde(default)]
 struct KittyGraphicsPermissionsConfig {
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    files: Option<PermissionPolicy>,
-    #[serde(default, deserialize_with = "bool_default")]
+    #[serde(deserialize_with = "tolerant_default")]
+    files: PermissionPolicy,
+    #[serde(deserialize_with = "bool_default")]
     temporary_media: bool,
 }
 
-#[derive(Deserialize, Default)]
-struct LimitSettings {
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    macro_storage_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    macro_invocation_depth: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    udk_storage_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    decudk_payload_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    drcs_payload_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    xtgettcap_payload_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    drcs_storage_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    glyph_storage_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    kitty_graphics_payload_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    kitty_graphics_storage_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    inline_graphics_payload_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "tolerant_opt")]
-    inline_graphics_decoded_bytes: Option<usize>,
-}
-
-pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
-    let SecuritySettings {
-        features,
-        clipboard,
-        kitty_graphics,
-        limits,
-        scripts,
-    } = raw.unwrap_or_default();
-    let features = features.unwrap_or_default();
-    let clipboard = clipboard.unwrap_or_default();
-    let kitty_graphics = kitty_graphics.unwrap_or_default();
-    BuiltSecurity {
-        feature_permissions: FeaturePermissions {
-            macros: features.macros.unwrap_or_default(),
-            udks: features.udks.unwrap_or_default(),
-            clipboard: ClipboardPermissions {
-                read: clipboard.read.unwrap_or_default(),
-                write: clipboard.write.unwrap_or_default(),
+impl SecuritySettings {
+    pub(crate) fn into_built(self) -> BuiltSecurity {
+        BuiltSecurity {
+            feature_permissions: FeaturePermissions {
+                macros: self.features.macros,
+                udks: self.features.udks,
+                clipboard: self.clipboard,
+                kitty_graphics_files: self.kitty_graphics.files,
+                kitty_graphics_temporary_media: self.kitty_graphics.temporary_media,
+                host_resize: self.features.host_resize,
+                notifications: self.features.notifications,
+                screen_checksums: self.features.screen_checksums,
             },
-            kitty_graphics_files: kitty_graphics.files.unwrap_or_default(),
-            kitty_graphics_temporary_media: kitty_graphics.temporary_media,
-            host_resize: features.host_resize,
-            notifications: features.notifications,
-            screen_checksums: features.screen_checksums,
-        },
-        limits: build_limits(limits),
-        script_permissions: scripts
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, settings)| {
-                let ScriptPermissionSettings {
-                    filesystem,
-                    shell,
-                    process_info,
-                    resource_usage,
-                } = settings;
-                let permissions = ScriptPermissions {
-                    filesystem,
-                    shell,
-                    process_info,
-                    resource_usage,
-                };
-                (name, permissions)
-            })
-            .collect(),
-    }
-}
-
-fn build_limits(raw: Option<LimitSettings>) -> TerminalLimits {
-    let settings = raw.unwrap_or_default();
-    let defaults = TerminalLimits::default();
-    TerminalLimits {
-        macro_storage_bytes: settings
-            .macro_storage_bytes
-            .unwrap_or(defaults.macro_storage_bytes),
-        macro_invocation_depth: settings
-            .macro_invocation_depth
-            .unwrap_or(defaults.macro_invocation_depth),
-        udk_storage_bytes: settings
-            .udk_storage_bytes
-            .unwrap_or(defaults.udk_storage_bytes),
-        decudk_payload_bytes: settings
-            .decudk_payload_bytes
-            .unwrap_or(defaults.decudk_payload_bytes),
-        drcs_payload_bytes: settings
-            .drcs_payload_bytes
-            .unwrap_or(defaults.drcs_payload_bytes),
-        xtgettcap_payload_bytes: settings
-            .xtgettcap_payload_bytes
-            .unwrap_or(defaults.xtgettcap_payload_bytes),
-        drcs_storage_bytes: settings
-            .drcs_storage_bytes
-            .unwrap_or(defaults.drcs_storage_bytes),
-        glyph_storage_bytes: settings
-            .glyph_storage_bytes
-            .unwrap_or(defaults.glyph_storage_bytes),
-        kitty_graphics_payload_bytes: settings
-            .kitty_graphics_payload_bytes
-            .unwrap_or(defaults.kitty_graphics_payload_bytes),
-        kitty_graphics_storage_bytes: settings
-            .kitty_graphics_storage_bytes
-            .unwrap_or(defaults.kitty_graphics_storage_bytes),
-        inline_graphics_payload_bytes: settings
-            .inline_graphics_payload_bytes
-            .unwrap_or(defaults.inline_graphics_payload_bytes),
-        inline_graphics_decoded_bytes: settings
-            .inline_graphics_decoded_bytes
-            .unwrap_or(defaults.inline_graphics_decoded_bytes),
+            limits: self.limits,
+            script_permissions: self
+                .scripts
+                .into_iter()
+                .map(|(name, settings)| (name, settings.into()))
+                .collect(),
+        }
     }
 }
