@@ -1482,76 +1482,48 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
 #[cfg(unix)]
 #[test]
 fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
-    use std::time::Duration;
-
-    let (mut host, _) = headless_host();
-    let tab_id = ViewId(1);
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, term.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(tab_id, endpoint);
-    host.input.active_tab = Some(tab_id);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
-    host.mouse.mouse_buttons.left = true;
-    host.mouse.left_drag_active = true;
-    host.mouse.selection_drag_moved = true;
-    host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
-    open_command_palette(&mut host);
-    assert!(!host.mouse.left_drag_active);
-    handle_cursor_moved(&mut host, 48.0, 80.0, false);
-    handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(!host.mouse.mouse_buttons.left);
-    assert!(!host.mouse.left_drag_active);
-    assert!(host.mouse.selection_autoscroll_next.is_none());
-    let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
-    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+    let mut fx = super::test_support::HostFixture::echo(term.inner);
+    fx.set_cell_metrics(0, None);
+    fx.host.mouse.mouse_buttons.left = true;
+    fx.host.mouse.left_drag_active = true;
+    fx.host.mouse.selection_drag_moved = true;
+    fx.host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
+    open_command_palette(&mut fx.host);
+    assert!(!fx.host.mouse.left_drag_active);
+    fx.move_to(48.0, 80.0);
+    fx.wheel(0.0, -1.0);
+    fx.release_mouse(MouseButton::Left);
+    assert!(!fx.host.mouse.mouse_buttons.left);
+    assert!(!fx.host.mouse.left_drag_active);
+    assert!(fx.host.mouse.selection_autoscroll_next.is_none());
+    assert_eq!(fx.capture_pty(), b"|");
 
-    close_command_palette(&mut host);
-    handle_cursor_moved(&mut host, 48.0, 80.0, false);
-    let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
-    assert!(capture_pty_input(writer, &mut reader, timeout).starts_with(b"\x1b[<35;"));
+    close_command_palette(&mut fx.host);
+    fx.move_to(48.0, 80.0);
+    assert!(fx.capture_pty().starts_with(b"\x1b[<35;"));
 
-    host.mouse.left_drag_active = true;
-    host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
-    host.handle_window_event(winit::event::WindowEvent::Focused(false), false);
-    assert!(!host.mouse.left_drag_active);
-    assert!(host.mouse.selection_autoscroll_next.is_none());
+    fx.host.mouse.left_drag_active = true;
+    fx.host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());
+    fx.host
+        .handle_window_event(winit::event::WindowEvent::Focused(false), false);
+    assert!(!fx.host.mouse.left_drag_active);
+    assert!(fx.host.mouse.selection_autoscroll_next.is_none());
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_click_routes_full_osc8_url_to_permission_review() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let url = format!("https://example.test/{}?tail=END", "x".repeat(4030));
     let mut terminal = TestTerm::new_80x24();
     terminal.process(format!("\x1b[?1049h\x1b]8;;{url}\x07link\x1b]8;;\x07").as_bytes());
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-    }
-    host.keyboard.modifiers = ModifiersState::CONTROL;
-    handle_cursor_moved(&mut host, 12.0, 32.0, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(
-        matches!(host.modals.permissions.active().as_ref().map(|modal| &modal.request),
-        Some(PermissionRequest::OpenLink(link)) if link == &url)
-    );
-    let state = host.render.input_state.lock();
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    fx.configure_grid(80, 24, 0, false);
+    fx.set_modifiers(ModifiersState::CONTROL);
+    fx.click_at(MouseButton::Left, 12.0, 32.0);
+    assert_eq!(fx.opened_link(), Some(url.as_str()));
+    let state = fx.host.render.input_state.lock();
     let modal = state.modals.permission.as_ref().unwrap();
     assert_eq!(
         modal.feature(),
@@ -1562,142 +1534,63 @@ fn ctrl_click_routes_full_osc8_url_to_permission_review() {
 #[cfg(unix)]
 #[test]
 fn ctrl_click_routes_plain_text_url_and_wrapped_url_to_permission_review() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new(20, 4, 100, 16, 8);
     terminal.process(b"\x1b[?1049hSee (https://example.test/wrapped/path).");
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-    }
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (20 * 8, tab_bar + 4 * 16);
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(20, 4, 0, false);
 
     // Click on the continuation row (row 1, col 4 -> ".test/wrapped/path").
-    let x = 4.0 * 8.0 + 4.0;
-    let y = f64::from(tab_bar + 16 + 8);
-    host.keyboard.modifiers = ModifiersState::CONTROL;
-    handle_cursor_moved(&mut host, x, y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(matches!(
-        host.modals
-            .permissions
-            .active()
-            .as_ref()
-            .map(|modal| &modal.request),
-        Some(PermissionRequest::OpenLink(link)) if link == "https://example.test/wrapped/path"
-    ));
+    fx.set_modifiers(ModifiersState::CONTROL);
+    fx.click_at(
+        MouseButton::Left,
+        4.0 * 8.0 + 4.0,
+        f64::from(tab_bar + 16 + 8),
+    );
+    assert_eq!(fx.opened_link(), Some("https://example.test/wrapped/path"));
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_click_isolates_pinned_prompt_from_viewport_wrapping() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new(20, 3, 100, 16, 8);
     terminal.process(
         b"\x1b]133;A\x07https://prompt.test/long/path\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2",
     );
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-    }
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (20 * 8, tab_bar + 3 * 16);
-    host.keyboard.modifiers = ModifiersState::CONTROL;
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(20, 3, 0, false);
+    fx.set_modifiers(ModifiersState::CONTROL);
 
     // Row 1 does not wrap backward into the pinned prompt on row 0.
     let x = 2.0 * 8.0 + 4.0;
-    let row1_y = f64::from(tab_bar + 16 + 8);
-    handle_cursor_moved(&mut host, x, row1_y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.modals.permissions.active().is_none());
+    fx.click_at(MouseButton::Left, x, f64::from(tab_bar + 16 + 8));
+    assert!(fx.host.modals.permissions.active().is_none());
 
     // Clicking the pinned prompt on row 0 opens only the visible portion in
     // that prompt row, without wrapping into row 1.
-    let row0_y = f64::from(tab_bar + 8);
-    handle_cursor_moved(&mut host, x, row0_y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(matches!(
-        host.modals
-            .permissions
-            .active()
-            .as_ref()
-            .map(|modal| &modal.request),
-        Some(PermissionRequest::OpenLink(link)) if link == "https://prompt.test/"
-    ));
+    fx.click_at(MouseButton::Left, x, f64::from(tab_bar + 8));
+    assert_eq!(fx.opened_link(), Some("https://prompt.test/"));
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_click_on_synchronized_scene_opens_displayed_plain_text_url() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049hhttps://displayed.example");
     let presented_snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut terminal.inner));
     // Begin synchronized update and overwrite the live row so live !=
     // presented.
     terminal.process(b"\x1b[?2026h\x1b[1;1H\x1b[2Khttps://live-unpresented.example");
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: presented_snap,
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
-    }
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (80 * 8, tab_bar + 24 * 16);
-    host.keyboard.modifiers = ModifiersState::CONTROL;
-    let x = 4.0 * 8.0 + 4.0;
-    let y = f64::from(tab_bar + 8);
-    handle_cursor_moved(&mut host, x, y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(matches!(
-        host.modals
-            .permissions
-            .active()
-            .as_ref()
-            .map(|modal| &modal.request),
-        Some(PermissionRequest::OpenLink(link)) if link == "https://displayed.example"
-    ));
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 24, 0, true);
+    fx.commit_presented_snapshot(fx.tab, presented_snap, std::sync::Arc::new([]));
+    fx.set_modifiers(ModifiersState::CONTROL);
+    fx.click_at(MouseButton::Left, 4.0 * 8.0 + 4.0, f64::from(tab_bar + 8));
+    assert_eq!(fx.opened_link(), Some("https://displayed.example"));
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_shift_click_opens_live_osc8_link_even_with_surviving_captured_selection() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(
         b"\x1b[?1049h\x1b[?1000hword \x1b]8;;https://osc8-shift.example\x07link\x1b]8;;\x07",
@@ -1712,52 +1605,20 @@ fn ctrl_shift_click_opens_live_osc8_link_even_with_surviving_captured_selection(
         )
         .expect("captured selection on word"),
     );
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: snap,
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    endpoint.route.with_presentation(|_, sel| {
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 24, 0, true);
+    fx.commit_presented_snapshot(fx.tab, snap, std::sync::Arc::new([]));
+    fx.endpoint().route.with_presentation(|_, sel| {
         *sel = Some(captured);
     });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
-    }
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (80 * 8, tab_bar + 24 * 16);
-    let link_x = 6.0 * 8.0 + 4.0;
-    let row0_y = f64::from(tab_bar + 8);
-
-    host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
-    handle_cursor_moved(&mut host, link_x, row0_y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(matches!(
-        host.modals
-            .permissions
-            .active()
-            .as_ref()
-            .map(|modal| &modal.request),
-        Some(PermissionRequest::OpenLink(link)) if link == "https://osc8-shift.example"
-    ));
+    fx.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+    fx.click_at(MouseButton::Left, 6.0 * 8.0 + 4.0, f64::from(tab_bar + 8));
+    assert_eq!(fx.opened_link(), Some("https://osc8-shift.example"));
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_shift_click_on_unsupported_osc8_scheme_extends_captured_selection() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049hword \x1b]8;;file:///etc/passwd\x07link\x1b]8;;\x07");
     let snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut terminal.inner));
@@ -1770,39 +1631,18 @@ fn ctrl_shift_click_on_unsupported_osc8_scheme_extends_captured_selection() {
         )
         .expect("captured selection on word"),
     );
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: snap,
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    endpoint.route.with_presentation(|_, sel| {
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 24, 0, true);
+    fx.commit_presented_snapshot(fx.tab, snap, std::sync::Arc::new([]));
+    fx.endpoint().route.with_presentation(|_, sel| {
         *sel = Some(captured);
     });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
-    }
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (80 * 8, tab_bar + 24 * 16);
-    let link_x = 6.0 * 8.0 + 4.0;
-    let row0_y = f64::from(tab_bar + 8);
-
-    host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
-    handle_cursor_moved(&mut host, link_x, row0_y, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    assert!(host.mouse.left_drag_active);
-    assert!(host.modals.permissions.active().is_none());
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    fx.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+    fx.move_to(6.0 * 8.0 + 4.0, f64::from(tab_bar + 8));
+    fx.press_mouse(MouseButton::Left);
+    assert!(fx.host.mouse.left_drag_active);
+    assert!(fx.host.modals.permissions.active().is_none());
+    fx.release_mouse(MouseButton::Left);
 }
 
 #[test]
@@ -1858,59 +1698,82 @@ fn physical_modifier_keys_update_url_hover_before_modifiers_changed() {
 }
 
 #[cfg(unix)]
+fn frame_has_hovered_link(
+    host: &WindowHost,
+    tab: ViewId,
+    snapshot_output: &parking_lot::Mutex<terminal41::TermSnapshotOutput>,
+    tab_bar: u32,
+    surface_h: u32,
+    editor_tab: Option<ViewId>,
+) -> bool {
+    let endpoint = host.input.endpoints.get(&tab).unwrap();
+    let snapshots = crate::renderer::frame_prep::collect_window_snapshots(
+        std::iter::once((tab, snapshot_output)),
+        tab,
+        snapshot_output,
+    );
+    let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
+        source: crate::renderer::frame_prep::WindowFrameSource {
+            id: tab,
+            route: &endpoint.route,
+            terminal: &endpoint.terminal,
+            worker_failed: false,
+            startup_grid: None,
+        },
+        output: snapshot_output,
+        rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
+    }];
+    crate::renderer::frame_prep::prepare_window_frame(
+        tab,
+        &pane_sources,
+        &[],
+        snapshots,
+        16,
+        editor_tab,
+        None,
+        &host.render.input_state,
+        None,
+    )
+    .panes[0]
+        .terminal
+        .hovered_link
+        .is_some()
+}
+
+#[cfg(unix)]
 #[test]
 fn ctrl_hover_motion_only_requests_redraw_when_hovered_cell_changes() {
     use term41::Redraw;
 
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049hhttps://hover.example");
     let snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut terminal.inner));
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: snap,
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
-    }
-    let redraw = host.render.thread_handle.clone();
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (80 * 8, tab_bar + 24 * 16);
-    super::input::handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 24, 0, true);
+    fx.commit_presented_snapshot(fx.tab, snap, std::sync::Arc::new([]));
+    let redraw = fx.host.render.thread_handle.clone();
+    super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::CONTROL);
     let _ = redraw.take_request();
 
     // Entering col 1, row 0 requests a pointer redraw once.
     let row0_y = f64::from(tab_bar + 4);
-    handle_cursor_moved(&mut host, 9.0, row0_y, false);
+    fx.move_to(9.0, row0_y);
     assert_ne!(redraw.take_request(), Redraw::None);
 
     // Moving within the same cell (col 1, row 0) must not request another
     // redraw.
-    handle_cursor_moved(&mut host, 14.0, f64::from(tab_bar + 10), false);
+    fx.move_to(14.0, f64::from(tab_bar + 10));
     assert_eq!(redraw.take_request(), Redraw::None);
 
     // Moving into the next cell (col 2, row 0) requests a redraw.
-    handle_cursor_moved(&mut host, 18.0, row0_y, false);
+    fx.move_to(18.0, row0_y);
     assert_ne!(redraw.take_request(), Redraw::None);
 
     // Moving into the tab bar clears the hovered cell and requests a redraw
     // once; subsequent motion within the same tab bar region does not redraw.
-    handle_cursor_moved(&mut host, 18.0, 6.0, false);
+    fx.move_to(18.0, 6.0);
     assert_ne!(redraw.take_request(), Redraw::None);
-    handle_cursor_moved(&mut host, 22.0, 8.0, false);
+    fx.move_to(22.0, 8.0);
     assert_eq!(redraw.take_request(), Redraw::None);
 
     // Pressing Ctrl while stationary over a URL records the hovered cell so
@@ -1922,39 +1785,29 @@ fn ctrl_hover_motion_only_requests_redraw_when_hovered_cell_changes() {
     let main_snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut main_terminal.inner));
     let (main_endpoint, _main_pty, _main_reader) =
         test_pty(ViewId(2), main_terminal.inner, "exec cat");
-    main_endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: main_snap,
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    host.input.active_tab = Some(ViewId(2));
-    host.input.endpoints.insert(ViewId(2), main_endpoint);
-    {
-        let mut state = host.render.input_state.lock();
-        state.gutter_width = 16;
-        state.last_presented_tab = Some(ViewId(2));
-    }
+    fx.host.input.active_tab = Some(ViewId(2));
+    fx.host.input.endpoints.insert(ViewId(2), main_endpoint);
+    fx.commit_presented_snapshot(ViewId(2), main_snap, std::sync::Arc::new([]));
+    fx.host.render.input_state.lock().gutter_width = 16;
     let main_row_y = f64::from(tab_bar + 23 * 16 + 4);
-    super::input::handle_modifiers_changed(&mut host, ModifiersState::empty());
-    handle_cursor_moved(&mut host, 26.0, main_row_y, false);
+    super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::empty());
+    fx.move_to(26.0, main_row_y);
     let _ = redraw.take_request();
-    super::input::handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+    super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::CONTROL);
     assert_ne!(redraw.take_request(), Redraw::None);
-    handle_cursor_moved(&mut host, 4.0, main_row_y, false);
+    fx.move_to(4.0, main_row_y);
     assert_ne!(redraw.take_request(), Redraw::None);
-    handle_cursor_moved(&mut host, 8.0, main_row_y, false);
+    fx.move_to(8.0, main_row_y);
     assert_eq!(redraw.take_request(), Redraw::None);
 
     // Enabling `detect_urls` via config reload while Ctrl is held over a URL
     // must still clear the underline when the next pointer move enters the
     // gutter.
-    host.render.input_state.lock().set_detect_urls(false);
-    handle_cursor_moved(&mut host, 26.0, main_row_y, false);
+    fx.host.render.input_state.lock().set_detect_urls(false);
+    fx.move_to(26.0, main_row_y);
     let _ = redraw.take_request();
-    host.render.input_state.lock().set_detect_urls(true);
-    handle_cursor_moved(&mut host, 4.0, main_row_y, false);
+    fx.host.render.input_state.lock().set_detect_urls(true);
+    fx.move_to(4.0, main_row_y);
     assert_ne!(redraw.take_request(), Redraw::None);
 }
 
@@ -1964,8 +1817,6 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
     use commands41::CommandEditorCursorStyle;
     use commands41::CommandLineView;
 
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new(80, 6, 100, 16, 8);
     // Print a URL on the row directly above the bottom prompt row so the
     // completion popup (placed above the caret when at the bottom row) covers
@@ -1974,16 +1825,10 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
     let (_, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
     let snapshot_output = parking_lot::Mutex::new(snapshot_output);
     let snap = snapshot_output.lock().read().clone();
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: snap.clone(),
-            images: std::sync::Arc::new([]),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 6, 0, true);
+    let surface_h = fx.host.metrics.window_size.1;
+    fx.commit_presented_snapshot(fx.tab, snap, std::sync::Arc::new([]));
     let editor = CommandLineView {
         text: "cd ".into(),
         cursor: 3,
@@ -1994,21 +1839,12 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
         candidates: vec!["alpha".into(), "beta".into()],
         candidate_index: 0,
     };
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    let surface_h = tab_bar + 6 * 16;
-    host.metrics.window_size = (80 * 8, surface_h);
     {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
+        let mut state = fx.host.render.input_state.lock();
         std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
-        state.command_editor_views.insert(tab, editor);
+        state.command_editor_views.insert(fx.tab, editor);
     }
-    super::input::handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+    super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::CONTROL);
 
     // Row 4 holds `https://covered.example/path`, and the caret is at row 5,
     // col 2, so the 2-row completion popup covers rows 3..5 and cols 2..9.
@@ -2017,99 +1853,72 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
     let uncovered_x = 20.0 * 8.0 + 4.0;
 
     // Hovering inside the completion popup must not underline the URL beneath.
-    handle_cursor_moved(&mut host, covered_x, url_y, false);
-    {
-        let endpoint = host.input.endpoints.get(&tab).unwrap();
-        let snapshots = crate::renderer::frame_prep::collect_window_snapshots(
-            std::iter::once((tab, &snapshot_output)),
-            tab,
-            &snapshot_output,
-        );
-        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
-            source: crate::renderer::frame_prep::WindowFrameSource {
-                id: tab,
-                route: &endpoint.route,
-                terminal: &endpoint.terminal,
-                worker_failed: false,
-                startup_grid: None,
-            },
-            output: &snapshot_output,
-            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
-        }];
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            tab,
-            &pane_sources,
-            &[],
-            snapshots,
-            16,
-            Some(tab),
-            None,
-            &host.render.input_state,
-            None,
-        );
-        assert_eq!(frame.panes[0].terminal.hovered_link, None);
-    }
+    fx.move_to(covered_x, url_y);
+    assert!(!frame_has_hovered_link(
+        &fx.host,
+        fx.tab,
+        &snapshot_output,
+        tab_bar,
+        surface_h,
+        Some(fx.tab)
+    ));
 
     // Ctrl+clicking inside the completion popup must not request link open.
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().modals.permission.is_none());
+    fx.click(MouseButton::Left);
+    assert!(
+        fx.host
+            .render
+            .input_state
+            .lock()
+            .modals
+            .permission
+            .is_none()
+    );
 
     // Hovering and Ctrl+clicking the uncovered portion of the URL still works.
-    handle_cursor_moved(&mut host, uncovered_x, url_y, false);
-    {
-        let endpoint = host.input.endpoints.get(&tab).unwrap();
-        let snapshots = crate::renderer::frame_prep::collect_window_snapshots(
-            std::iter::once((tab, &snapshot_output)),
-            tab,
-            &snapshot_output,
-        );
-        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
-            source: crate::renderer::frame_prep::WindowFrameSource {
-                id: tab,
-                route: &endpoint.route,
-                terminal: &endpoint.terminal,
-                worker_failed: false,
-                startup_grid: None,
-            },
-            output: &snapshot_output,
-            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
-        }];
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            tab,
-            &pane_sources,
-            &[],
-            snapshots,
-            16,
-            Some(tab),
-            None,
-            &host.render.input_state,
-            None,
-        );
-        assert!(frame.panes[0].terminal.hovered_link.is_some());
-    }
+    fx.move_to(uncovered_x, url_y);
+    assert!(frame_has_hovered_link(
+        &fx.host,
+        fx.tab,
+        &snapshot_output,
+        tab_bar,
+        surface_h,
+        Some(fx.tab)
+    ));
     // Active terminal IME preedit blocks Ctrl+click URL activation even on the
     // uncovered portion of the URL, matching hover suppression.
-    host.render.input_state.lock().preedit = Some(renderer41::PreeditState {
+    fx.host.render.input_state.lock().preedit = Some(renderer41::PreeditState {
         text: "nihao".into(),
         cursor: None,
         field: renderer41::PreeditField::Terminal,
     });
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().modals.permission.is_none());
-    host.render.input_state.lock().preedit = None;
+    fx.click(MouseButton::Left);
+    assert!(
+        fx.host
+            .render
+            .input_state
+            .lock()
+            .modals
+            .permission
+            .is_none()
+    );
+    fx.host.render.input_state.lock().preedit = None;
 
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().modals.permission.is_some());
+    fx.click(MouseButton::Left);
+    assert!(
+        fx.host
+            .render
+            .input_state
+            .lock()
+            .modals
+            .permission
+            .is_some()
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn foreground_image_blocks_url_hover_and_ctrl_click() {
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut terminal = TestTerm::new(80, 6, 100, 16, 8);
     // Print a URL on row 0, then place a 10x1 foreground OSC 1337 image over
     // cols 0..10 using `doNotMoveCursor=1`.
@@ -2126,29 +1935,12 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
     let snapshot_output = parking_lot::Mutex::new(snapshot_output);
     let snap = snapshot_output.lock().read().clone();
     assert!(!snap.visuals.images.is_empty());
-    let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
-    endpoint
-        .route
-        .commit_presentation(crate::session::PresentedTerminalScene {
-            snapshot: snap.clone(),
-            images: snap.visuals.images.clone(),
-            blink_sampled_at: std::time::Instant::now(),
-        });
-    host.input.active_tab = Some(tab);
-    host.input.endpoints.insert(tab, endpoint);
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    let surface_h = tab_bar + 6 * 16;
-    host.metrics.window_size = (80 * 8, surface_h);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.last_presented_tab = Some(tab);
-    }
-    super::input::handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+    let images = snap.visuals.images.clone();
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(80, 6, 0, true);
+    let surface_h = fx.host.metrics.window_size.1;
+    fx.commit_presented_snapshot(fx.tab, snap, images);
+    super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::CONTROL);
 
     let row0_y = f64::from(tab_bar + 8);
     let covered_x = 3.0 * 8.0 + 4.0;
@@ -2156,76 +1948,44 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
 
     // Hover and Ctrl+click over the foreground image must not highlight or
     // activate the hidden URL underneath.
-    handle_cursor_moved(&mut host, covered_x, row0_y, false);
-    {
-        let endpoint = host.input.endpoints.get(&tab).unwrap();
-        let snapshots = crate::renderer::frame_prep::collect_window_snapshots(
-            std::iter::once((tab, &snapshot_output)),
-            tab,
-            &snapshot_output,
-        );
-        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
-            source: crate::renderer::frame_prep::WindowFrameSource {
-                id: tab,
-                route: &endpoint.route,
-                terminal: &endpoint.terminal,
-                worker_failed: false,
-                startup_grid: None,
-            },
-            output: &snapshot_output,
-            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
-        }];
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            tab,
-            &pane_sources,
-            &[],
-            snapshots,
-            16,
-            None,
-            None,
-            &host.render.input_state,
-            None,
-        );
-        assert_eq!(frame.panes[0].terminal.hovered_link, None);
-    }
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().modals.permission.is_none());
+    fx.move_to(covered_x, row0_y);
+    assert!(!frame_has_hovered_link(
+        &fx.host,
+        fx.tab,
+        &snapshot_output,
+        tab_bar,
+        surface_h,
+        None
+    ));
+    fx.click(MouseButton::Left);
+    assert!(
+        fx.host
+            .render
+            .input_state
+            .lock()
+            .modals
+            .permission
+            .is_none()
+    );
 
     // Hover and Ctrl+click on the uncovered tail of the URL still work.
-    handle_cursor_moved(&mut host, uncovered_x, row0_y, false);
-    {
-        let endpoint = host.input.endpoints.get(&tab).unwrap();
-        let snapshots = crate::renderer::frame_prep::collect_window_snapshots(
-            std::iter::once((tab, &snapshot_output)),
-            tab,
-            &snapshot_output,
-        );
-        let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
-            source: crate::renderer::frame_prep::WindowFrameSource {
-                id: tab,
-                route: &endpoint.route,
-                terminal: &endpoint.terminal,
-                worker_failed: false,
-                startup_grid: None,
-            },
-            output: &snapshot_output,
-            rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
-        }];
-        let frame = crate::renderer::frame_prep::prepare_window_frame(
-            tab,
-            &pane_sources,
-            &[],
-            snapshots,
-            16,
-            None,
-            None,
-            &host.render.input_state,
-            None,
-        );
-        assert!(frame.panes[0].terminal.hovered_link.is_some());
-    }
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().modals.permission.is_some());
+    fx.move_to(uncovered_x, row0_y);
+    assert!(frame_has_hovered_link(
+        &fx.host,
+        fx.tab,
+        &snapshot_output,
+        tab_bar,
+        surface_h,
+        None
+    ));
+    fx.click(MouseButton::Left);
+    assert!(
+        fx.host
+            .render
+            .input_state
+            .lock()
+            .modals
+            .permission
+            .is_some()
+    );
 }

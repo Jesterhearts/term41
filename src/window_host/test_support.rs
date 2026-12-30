@@ -1,5 +1,4 @@
 #[cfg(unix)]
-#[cfg(unix)]
 use pty_pipe41::LaunchCommand;
 #[cfg(unix)]
 use pty_pipe41::PtyGeometry;
@@ -33,6 +32,239 @@ use super::WindowHostInit;
 use super::state::RenderRuntime;
 use super::state::StartupState;
 use super::state::WindowMetrics;
+
+#[cfg(unix)]
+pub(crate) struct HostFixture {
+    pub(crate) host: WindowHost,
+    _events: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
+    pub(crate) tab: ViewId,
+    _ptys: Vec<pty_pipe41::Pty>,
+    pub(crate) reader: Option<PtyReader>,
+}
+
+#[cfg(unix)]
+impl HostFixture {
+    pub(crate) fn new() -> Self {
+        let (host, _events) = headless_host();
+        Self {
+            host,
+            _events,
+            tab: ViewId(1),
+            _ptys: Vec::new(),
+            reader: None,
+        }
+    }
+
+    pub(crate) fn echo(terminal: Terminal) -> Self {
+        let mut fixture = Self::new();
+        let (pty, reader) = attach_echo_pty(&mut fixture.host, fixture.tab, terminal);
+        fixture._ptys.push(pty);
+        fixture.reader = Some(reader);
+        fixture
+    }
+
+    pub(crate) fn cat(terminal: Terminal) -> Self {
+        let mut fixture = Self::new();
+        let (endpoint, pty, reader) = test_pty(fixture.tab, terminal, "exec cat");
+        fixture.host.input.endpoints.insert(fixture.tab, endpoint);
+        fixture.host.input.active_tab = Some(fixture.tab);
+        fixture._ptys.push(pty);
+        fixture.reader = Some(reader);
+        fixture
+    }
+
+    pub(crate) fn configure_grid(
+        &mut self,
+        cols: u32,
+        rows: u32,
+        gutter_width: u32,
+        presented: bool,
+    ) -> u32 {
+        let tab = self.tab;
+        {
+            let mut state = self.host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = gutter_width;
+            if state.splits.tab_id_for_pane(tab).is_none() {
+                state.splits.add_single_tab(super::TabId(tab.0), tab, None);
+            }
+            state.tab_order = state.splits.tab_ids();
+            state.tab_count = state.tab_order.len();
+            if presented {
+                state.last_presented_tab = Some(tab);
+            }
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        self.host.metrics.window_size = (cols * 8 + gutter_width, tab_bar + rows * 16);
+        tab_bar
+    }
+
+    pub(crate) fn set_cell_metrics(
+        &mut self,
+        tab_count: usize,
+        presented: Option<ViewId>,
+    ) {
+        let mut state = self.host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = tab_count;
+        if let Some(tab) = presented {
+            state.last_presented_tab = Some(tab);
+        }
+    }
+
+    pub(crate) fn commit_presented_snapshot(
+        &mut self,
+        tab: ViewId,
+        snapshot: std::sync::Arc<terminal41::TermSnapshot>,
+        images: std::sync::Arc<[terminal41::VisibleImage]>,
+    ) {
+        self.host.input.endpoints[&tab].route.commit_presentation(
+            crate::session::PresentedTerminalScene {
+                snapshot,
+                images,
+                blink_sampled_at: std::time::Instant::now(),
+            },
+        );
+        self.host.render.input_state.lock().last_presented_tab = Some(tab);
+    }
+
+    pub(crate) fn set_modifiers(
+        &mut self,
+        modifiers: ModifiersState,
+    ) {
+        self.host.keyboard.modifiers = modifiers;
+    }
+
+    pub(crate) fn move_to(
+        &mut self,
+        x: f64,
+        y: f64,
+    ) {
+        super::mouse::handle_cursor_moved(&mut self.host, x, y, false);
+    }
+
+    pub(crate) fn press_mouse(
+        &mut self,
+        button: winit::event::MouseButton,
+    ) {
+        super::mouse::handle_mouse_input(&mut self.host, true, button, false);
+    }
+
+    pub(crate) fn release_mouse(
+        &mut self,
+        button: winit::event::MouseButton,
+    ) {
+        super::mouse::handle_mouse_input(&mut self.host, false, button, false);
+    }
+
+    pub(crate) fn click(
+        &mut self,
+        button: winit::event::MouseButton,
+    ) {
+        self.press_mouse(button);
+        self.release_mouse(button);
+    }
+
+    pub(crate) fn click_at(
+        &mut self,
+        button: winit::event::MouseButton,
+        x: f64,
+        y: f64,
+    ) {
+        self.move_to(x, y);
+        self.click(button);
+    }
+
+    pub(crate) fn left_drag(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) {
+        self.move_to(from.0, from.1);
+        self.press_mouse(winit::event::MouseButton::Left);
+        self.move_to(to.0, to.1);
+        self.release_mouse(winit::event::MouseButton::Left);
+    }
+
+    pub(crate) fn wheel(
+        &mut self,
+        dx: f64,
+        dy: f64,
+    ) {
+        super::mouse::handle_mouse_wheel(&mut self.host, dx, dy, false);
+    }
+
+    pub(crate) fn wheel_pixels(
+        &mut self,
+        dx: f64,
+        dy: f64,
+    ) {
+        super::mouse::handle_mouse_wheel(&mut self.host, dx, dy, true);
+    }
+
+    pub(crate) fn press_key(
+        &mut self,
+        key: Key,
+        code: KeyCode,
+        repeat: bool,
+    ) {
+        press_test_key(&mut self.host, key, code, repeat);
+    }
+
+    pub(crate) fn release_key(
+        &mut self,
+        code: KeyCode,
+    ) {
+        super::keyboard::handle_key_release(&mut self.host, PhysicalKey::Code(code));
+    }
+
+    pub(crate) fn endpoint(&self) -> &InputEndpoint {
+        &self.host.input.endpoints[&self.tab]
+    }
+
+    pub(crate) fn endpoint_mut(&mut self) -> &mut InputEndpoint {
+        self.host.input.endpoints.get_mut(&self.tab).unwrap()
+    }
+
+    pub(crate) fn terminal(&self) -> std::sync::Arc<parking_lot::Mutex<Terminal>> {
+        self.endpoint().terminal.clone()
+    }
+
+    pub(crate) fn capture_pty(&mut self) -> Vec<u8> {
+        let writer = &mut self.host.input.endpoints.get_mut(&self.tab).unwrap().writer;
+        capture_pty_input(
+            writer,
+            self.reader.as_mut().expect("fixture has no PTY reader"),
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    pub(crate) fn read_pty_until(
+        &mut self,
+        expected: &[u8],
+    ) -> Vec<u8> {
+        read_pty_until(
+            self.reader.as_mut().expect("fixture has no PTY reader"),
+            expected,
+            std::time::Duration::from_secs(5),
+        )
+    }
+
+    pub(crate) fn opened_link(&self) -> Option<&str> {
+        match self
+            .host
+            .modals
+            .permissions
+            .active()
+            .map(|modal| &modal.request)
+        {
+            Some(super::PermissionRequest::OpenLink(link)) => Some(link.as_str()),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) fn headless_host() -> (
     WindowHost,

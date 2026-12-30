@@ -727,26 +727,25 @@ mod tests {
     #[test]
     #[ignore = "counts redraws before the terminal publishes any echo"]
     fn bench_forwarded_key_redraws() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
-        let (_pty, _reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        host.render.thread_handle.take_redraw();
+        fx.host.render.thread_handle.take_redraw();
         let mut redraws = 0;
         for _ in 0..100 {
             for repeat in [false, true] {
-                press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, repeat);
-                redraws += usize::from(host.render.thread_handle.take_redraw());
+                fx.press_key(Key::Character("a".into()), KeyCode::KeyA, repeat);
+                redraws += usize::from(fx.host.render.thread_handle.take_redraw());
             }
             assert!(
-                host.keyboard
+                fx.host
+                    .keyboard
                     .forwarded_keys
                     .contains_key(&PhysicalKey::Code(KeyCode::KeyA))
             );
-            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
-            redraws += usize::from(host.render.thread_handle.take_redraw());
+            fx.release_key(KeyCode::KeyA);
+            redraws += usize::from(fx.host.render.thread_handle.take_redraw());
         }
         eprintln!("{redraws} redraw requests for 300 forwarded events before echo");
         assert_eq!(redraws, 0);
@@ -755,24 +754,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forwarded_keys_skip_immediate_redraw_at_the_live_bottom() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        let _ = host.render.thread_handle.take_redraw();
+        let _ = fx.host.render.thread_handle.take_redraw();
         for repeat in [false, true] {
-            press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, repeat);
-            assert!(!host.render.thread_handle.take_redraw());
+            fx.press_key(Key::Character("a".into()), KeyCode::KeyA, repeat);
+            assert!(!fx.host.render.thread_handle.take_redraw());
         }
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
-        assert!(!host.render.thread_handle.take_redraw());
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|"
-        );
+        fx.release_key(KeyCode::KeyA);
+        assert!(!fx.host.render.thread_handle.take_redraw());
+        assert_eq!(fx.capture_pty(), b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|");
     }
 
     #[cfg(unix)]
@@ -833,26 +826,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forwarding_redraws_local_changes_without_waiting_for_echo() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(&b"line\r\n".repeat(50));
         assert_eq!(term.inner.scroll_viewport_up(12), 12);
-        let (_pty, _reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        host.render.thread_handle.take_redraw();
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        assert!(host.render.thread_handle.take_redraw());
+        fx.host.render.thread_handle.take_redraw();
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        assert!(fx.host.render.thread_handle.take_redraw());
         let view = commands41::CommandEditor::new().view(&Default::default());
-        host.render
+        fx.host
+            .render
             .input_state
             .lock()
             .command_editor_views
-            .insert(tab, view);
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, true);
-        assert!(host.render.thread_handle.take_redraw());
+            .insert(fx.tab, view);
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, true);
+        assert!(fx.host.render.thread_handle.take_redraw());
         assert!(
-            host.render
+            fx.host
+                .render
                 .input_state
                 .lock()
                 .command_editor_views

@@ -1278,7 +1278,7 @@ mod tests {
 
     use super::*;
     #[cfg(unix)]
-    use crate::window_host::test_support::attach_echo_pty;
+    use crate::window_host::test_support::HostFixture;
     #[cfg(unix)]
     use crate::window_host::test_support::capture_pty_input;
     #[cfg(unix)]
@@ -1522,50 +1522,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
-
-        set_mouse_grid(&host, 1, None);
-        host.metrics.window_size = (640, 408);
-        host.mouse.pos = (12.0, 40.0);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert_eq!(read_pty_until(&mut reader, b"M", timeout), b"\x1b[<0;2;2M");
-        let other_input =
-            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        let mut fx = HostFixture::echo(term.inner);
+        fx.set_cell_metrics(1, None);
+        fx.host.metrics.window_size = (640, 408);
+        fx.host.mouse.pos = (12.0, 40.0);
+        fx.press_mouse(MouseButton::Left);
+        assert_eq!(fx.read_pty_until(b"M"), b"\x1b[<0;2;2M");
+        let other_input = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+        fx.release_mouse(MouseButton::Left);
+        fx.release_mouse(MouseButton::Left);
         drop(other_input);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
-            b"\x1b[<0;2;2m|"
-        );
+        assert_eq!(fx.capture_pty(), b"\x1b[<0;2;2m|");
     }
 
     #[cfg(unix)]
     #[test]
     fn shift_escape_reports_click_drag_release_and_wheel_to_the_pty() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1002;1006h\x1b[>1s");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
-        set_mouse_grid(&host, 1, None);
-        host.metrics.window_size = (640, 408);
-        host.keyboard.modifiers = ModifiersState::SHIFT;
-        handle_cursor_moved(&mut host, 12.0, 40.0, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 28.0, 40.0, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let mut fx = HostFixture::echo(term.inner);
+        fx.set_cell_metrics(1, None);
+        fx.host.metrics.window_size = (640, 408);
+        fx.set_modifiers(ModifiersState::SHIFT);
+        fx.left_drag((12.0, 40.0), (28.0, 40.0));
+        fx.wheel(0.0, 1.0);
         assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            fx.capture_pty(),
             b"\x1b[<4;2;2M\x1b[<36;4;2M\x1b[<4;4;2m\x1b[<68;4;2M|"
         );
     }
@@ -1573,47 +1557,42 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_release_over_chrome_uses_the_last_reported_drag_position() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1002;1006h");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
-
-        set_mouse_grid(&host, 1, None);
-        host.metrics.window_size = (640, 408);
-        handle_cursor_moved(&mut host, 12.0, 40.0, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 28.0, 40.0, false);
-        handle_cursor_moved(&mut host, 36.0, 8.0, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[<0;2;2M\x1b[<32;4;2M\x1b[<0;4;2m|"
-        );
+        let mut fx = HostFixture::echo(term.inner);
+        fx.set_cell_metrics(1, None);
+        fx.host.metrics.window_size = (640, 408);
+        fx.move_to(12.0, 40.0);
+        fx.press_mouse(MouseButton::Left);
+        fx.move_to(28.0, 40.0);
+        fx.move_to(36.0, 8.0);
+        fx.release_mouse(MouseButton::Left);
+        assert_eq!(fx.capture_pty(), b"\x1b[<0;2;2M\x1b[<32;4;2M\x1b[<0;4;2m|");
     }
 
     #[cfg(unix)]
     #[test]
     fn mouse_press_reports_full_pty_input_queue() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1000;1006h");
-        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
-        let _reservations = reserve_remaining_input(&mut endpoint.writer);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, None);
-        host.metrics.window_size = (640, 408);
-        host.mouse.pos = (12.0, 40.0);
+        let mut fx = HostFixture::cat(term.inner);
+        let _reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+        fx.set_cell_metrics(1, None);
+        fx.host.metrics.window_size = (640, 408);
+        fx.host.mouse.pos = (12.0, 40.0);
 
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        fx.press_mouse(MouseButton::Left);
 
-        assert!(host.mouse.reported_presses.is_empty());
+        assert!(fx.host.mouse.reported_presses.is_empty());
         assert_eq!(
-            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            fx.host
+                .render
+                .input_state
+                .lock()
+                .toast
+                .as_ref()
+                .unwrap()
+                .text,
             "Terminal input was dropped: the queue is full"
         );
     }
@@ -2058,26 +2037,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(16, 2, 100, 16, 8);
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[1$~\x1b]133;A\x07$ prompt\r\noutput");
         assert_eq!(term.viewport().rows, 1);
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
-        let terminal = endpoint.terminal.clone();
-        install_active_tab(&mut host, tab, endpoint, 12);
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (140, tab_bar + 32);
+        let mut fx = HostFixture::cat(term.inner);
+        let terminal = fx.terminal();
+        let tab_bar = fx.configure_grid(16, 2, 12, false);
         let text_y = f64::from(tab_bar + 8);
         assert!(
-            app_mouse_report_position_at(&host, layout_snapshot(&host.render), 16.0, text_y)
+            app_mouse_report_position_at(&fx.host, layout_snapshot(&fx.host.render), 16.0, text_y)
                 .is_some()
         );
-        handle_cursor_moved(&mut host, 16.0, text_y, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 56.0, text_y, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        fx.left_drag((16.0, text_y), (56.0, text_y));
         assert_eq!(
             terminal
                 .lock()
@@ -2092,35 +2064,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_selection_hits_live_row_when_a_command_homes_the_cursor() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(
             b"\x1b]133;A\x07$ long\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2\r\nout3\r\nout4\x1b[H",
         );
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
-        let terminal = endpoint.terminal.clone();
+        let mut fx = HostFixture::cat(term.inner);
+        let terminal = fx.terminal();
         assert_eq!(
-            endpoint.snapshot_output.lock().output_buffer().input_caret,
+            fx.endpoint()
+                .snapshot_output
+                .lock()
+                .output_buffer()
+                .input_caret,
             Some((0, 0))
         );
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.tab_count = 1;
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-        }
+        fx.set_cell_metrics(1, None);
         let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (64, tab_bar + 3 * 16);
+        fx.host.metrics.window_size = (64, tab_bar + 3 * 16);
         let text_y = f64::from(tab_bar + 8);
 
-        handle_cursor_moved(&mut host, 4.0, text_y, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 28.0, text_y, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        fx.left_drag((4.0, text_y), (28.0, text_y));
 
         assert_eq!(
             terminal
@@ -2254,28 +2218,20 @@ mod tests {
     fn status_row_motion_uses_the_default_cursor_and_resets_reporting() {
         use winit::window::CursorIcon;
 
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\x1b[?1003;1006h\x1b]22;text\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        install_active_tab(&mut host, tab, endpoint, 12);
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (172, tab_bar + 64);
+        let mut fx = HostFixture::echo(term.inner);
+        let tab_bar = fx.configure_grid(20, 4, 12, false);
 
         let text_y = f64::from(tab_bar + 40);
-        handle_cursor_moved(&mut host, 20.0, text_y, false);
-        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Text));
-        assert_eq!(host.mouse.last_motion_position, Some((tab, (1, 2))));
-        handle_cursor_moved(&mut host, 20.0, f64::from(tab_bar + 56), false);
-        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Default));
-        assert_eq!(host.mouse.last_motion_position, None);
-        handle_cursor_moved(&mut host, 20.0, text_y, false);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[<35;2;3M\x1b[<35;2;3M|"
-        );
+        fx.move_to(20.0, text_y);
+        assert_eq!(fx.host.mouse.last_cursor, Some(CursorIcon::Text));
+        assert_eq!(fx.host.mouse.last_motion_position, Some((fx.tab, (1, 2))));
+        fx.move_to(20.0, f64::from(tab_bar + 56));
+        assert_eq!(fx.host.mouse.last_cursor, Some(CursorIcon::Default));
+        assert_eq!(fx.host.mouse.last_motion_position, None);
+        fx.move_to(20.0, text_y);
+        assert_eq!(fx.capture_pty(), b"\x1b[<35;2;3M\x1b[<35;2;3M|");
     }
 
     #[cfg(unix)]
@@ -2456,62 +2412,49 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        install_active_tab(&mut host, tab, endpoint, 8);
-        let timeout = Duration::from_secs(5);
-
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (88, tab_bar + 48);
-        let terminal = host.input.endpoints[&tab].terminal.clone();
+        let mut fx = HostFixture::echo(term.inner);
+        let tab_bar = fx.configure_grid(10, 3, 8, false);
+        let terminal = fx.terminal();
         let mut processor = terminal41::TerminalProcessor::new();
         let mut process = |bytes: &[u8]| {
             processor.process_bytes(&mut terminal.lock(), bytes);
         };
 
-        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        fx.wheel(0.0, 1.0);
         assert_eq!(terminal.lock().viewport_offset(), 1);
         process(b"\x1b[?1049h\x1b[?1007l");
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        fx.wheel(0.0, 1.0);
         process(b"\x1b[?1007;1006h");
-        handle_mouse_wheel(&mut host, 1.0, 0.0, false);
-        handle_mouse_wheel(&mut host, 0.0, 8.0, true);
-        handle_mouse_wheel(&mut host, 0.0, 8.0, true);
-        handle_mouse_wheel(&mut host, 0.0, -2.0, false);
-        host.keyboard.modifiers = ModifiersState::SHIFT;
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.keyboard.modifiers = ModifiersState::empty();
+        fx.wheel(1.0, 0.0);
+        fx.wheel_pixels(0.0, 8.0);
+        fx.wheel_pixels(0.0, 8.0);
+        fx.wheel(0.0, -2.0);
+        fx.set_modifiers(ModifiersState::SHIFT);
+        fx.wheel(0.0, 1.0);
+        fx.set_modifiers(ModifiersState::empty());
         // The former gutter now belongs to column one.
-        host.mouse.pos = (4.0, f64::from(tab_bar + 8));
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.mouse.pos = (12.0, 2.0);
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        host.begin_history_deletion_opening();
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.dismiss_history_deletion();
+        fx.host.mouse.pos = (4.0, f64::from(tab_bar + 8));
+        fx.wheel(0.0, 1.0);
+        fx.host.mouse.pos = (12.0, 2.0);
+        fx.wheel(0.0, 1.0);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        fx.host.begin_history_deletion_opening();
+        fx.wheel(0.0, 1.0);
+        fx.host.dismiss_history_deletion();
         process(b"\x1b[?1000h");
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.keyboard.modifiers = ModifiersState::SHIFT;
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.keyboard.modifiers = ModifiersState::empty();
+        fx.wheel(0.0, 1.0);
+        fx.set_modifiers(ModifiersState::SHIFT);
+        fx.wheel(0.0, 1.0);
+        fx.set_modifiers(ModifiersState::empty());
         process(b"\x1b[?1000l\x1b[?1h");
-        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        fx.wheel(0.0, -1.0);
         process(b"\x1b[?1049l");
-        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
+        fx.wheel(0.0, -1.0);
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            fx.capture_pty(),
             b"\x1b[A\x1b[B\x1b[B\x1b[A\x1b[<64;2;1M\x1bOB|"
         );
     }
@@ -2520,113 +2463,87 @@ mod tests {
     #[test]
     fn one_shot_locator_refreshes_the_window_cursor_without_motion() {
         use winit::window::CursorIcon;
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
+
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         let mut config = config41::Config::default();
         config.compatibility.default_pointer = CursorIcon::Text;
         config.compatibility.grabbed_pointer = CursorIcon::Crosshair;
         term.apply_settings((&config).into());
         term.process(b"\x1b[?1049h\x1b[2'z\x1b[1'{");
-        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
-        install_active_tab(&mut host, tab, endpoint, 0);
-        set_mouse_grid(&host, 1, Some(tab));
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (80, tab_bar + 48);
-        host.mouse.pos = (12.0, f64::from(tab_bar + 24));
-        update_pointer(&mut host);
-        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Crosshair));
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Text));
+        let mut fx = HostFixture::echo(term.inner);
+        let tab_bar = fx.configure_grid(10, 3, 0, true);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 24));
+        update_pointer(&mut fx.host);
+        assert_eq!(fx.host.mouse.last_cursor, Some(CursorIcon::Crosshair));
+        fx.press_mouse(MouseButton::Left);
+        assert_eq!(fx.host.mouse.last_cursor, Some(CursorIcon::Text));
     }
 
     #[cfg(unix)]
     #[test]
     fn pty_locator_forwards_release_only_events() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"\x1b[?1049h\x1b[1'z\x1b[3'{");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        install_active_tab(&mut host, tab, endpoint, 0);
-        set_mouse_grid(&host, 1, Some(tab));
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (80, tab_bar + 48);
-        host.mouse.pos = (12.0, f64::from(tab_bar + 24));
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert!(host.mouse.reported_presses.contains_key(&MouseButton::Left));
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        terminal41::TerminalProcessor::new().process_bytes(
-            &mut host.input.endpoints[&tab].terminal.lock(),
-            b"\x1b[?1000;1006h",
+        let mut fx = HostFixture::echo(term.inner);
+        let tab_bar = fx.configure_grid(10, 3, 0, true);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 24));
+        fx.wheel(0.0, 1.0);
+        fx.press_mouse(MouseButton::Left);
+        assert!(
+            fx.host
+                .mouse
+                .reported_presses
+                .contains_key(&MouseButton::Left)
         );
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(
-            read_pty_until(&mut reader, b"|", Duration::from_secs(5)),
-            b"\x1b[A\x1b[3;0;2;2;1&w|"
-        );
+        fx.release_mouse(MouseButton::Left);
+        fx.press_mouse(MouseButton::Left);
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut fx.terminal().lock(), b"\x1b[?1000;1006h");
+        fx.release_mouse(MouseButton::Left);
+        assert_eq!(fx.capture_pty(), b"\x1b[A\x1b[3;0;2;2;1&w|");
     }
 
     #[cfg(unix)]
     #[test]
     fn pty_mouse_reports_skip_history_and_encode_live_clicks_and_horizontal_wheels() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        install_active_tab(&mut host, tab, endpoint, 0);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo(term.inner);
+        let tab_bar = fx.configure_grid(10, 3, 0, false);
 
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (80, tab_bar + 48);
-        let click = |host: &mut WindowHost, y: u32| {
-            host.mouse.pos = (12.0, f64::from(y));
-            handle_mouse_input(host, true, MouseButton::Left, false);
-            handle_mouse_input(host, false, MouseButton::Left, false);
-        };
-        click(&mut host, tab_bar + 8);
-        click(&mut host, tab_bar + 24);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        fx.click(MouseButton::Left);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 24));
+        fx.click(MouseButton::Left);
         assert!(
             app_mouse_report_position_at(
-                &host,
-                layout_snapshot(&host.render),
+                &fx.host,
+                layout_snapshot(&fx.host.render),
                 12.0,
                 f64::from(tab_bar + 8)
             )
             .is_none()
         );
-        handle_mouse_wheel(&mut host, 1.0, 0.0, false);
-        handle_mouse_wheel(&mut host, -8.0, 0.0, true);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 12.0, f64::from(tab_bar + 40), false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        let offset =
-            |host: &WindowHost| host.input.endpoints[&tab].terminal.lock().viewport_offset();
-        assert_eq!(offset(&host), 1);
+        fx.wheel(1.0, 0.0);
+        fx.wheel_pixels(-8.0, 0.0);
+        fx.press_mouse(MouseButton::Left);
+        fx.move_to(12.0, f64::from(tab_bar + 40));
+        fx.release_mouse(MouseButton::Left);
+        let terminal = fx.terminal();
+        assert_eq!(terminal.lock().viewport_offset(), 1);
 
-        host.keyboard.modifiers = ModifiersState::SHIFT;
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        assert_eq!(offset(&host), 2);
-        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-        assert_eq!(offset(&host), 1);
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_cursor_moved(&mut host, 28.0, f64::from(tab_bar + 40), false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        fx.set_modifiers(ModifiersState::SHIFT);
+        fx.wheel(0.0, 1.0);
+        assert_eq!(terminal.lock().viewport_offset(), 2);
+        fx.wheel(0.0, -1.0);
+        assert_eq!(terminal.lock().viewport_offset(), 1);
+        fx.press_mouse(MouseButton::Left);
+        fx.move_to(28.0, f64::from(tab_bar + 40));
+        fx.release_mouse(MouseButton::Left);
         assert_eq!(
-            host.input.endpoints[&tab]
-                .terminal
+            terminal
                 .lock()
                 .pane()
                 .clipboard
@@ -2634,15 +2551,8 @@ mod tests {
                 .as_deref(),
             Some("our")
         );
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            fx.capture_pty(),
             b"\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<66;2;1M\x1b[<67;2;1M\x1b[<0;2;1M\x1b[<32;2;2M\x1b[<0;2;2m|"
         );
     }
