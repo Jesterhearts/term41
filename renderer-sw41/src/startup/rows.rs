@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use config41::CursorShape;
 use font41::FontSystem;
+use font41::GlyphRasterRequest;
+#[cfg(test)]
 use font41::attrs::CellAttrs;
+use palette::Srgba;
 use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::TextCursor;
@@ -10,20 +13,24 @@ use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_clip_bottom;
 use renderer41::layout::snapshot_row_y_edges;
 use renderer41::layout::text_cursor;
+use renderer41::paint::CachedGlyph;
+use renderer41::paint::GlyphLookup;
 use renderer41::paint::ImageCoverage;
-use renderer41::paint::block_cursor_columns;
-use renderer41::paint::cell_background_spans;
-use renderer41::paint::gutter_fill_bg_for_col0;
+use renderer41::paint::RowEmitContext;
+use renderer41::paint::RowGlyphSink;
+use renderer41::paint::emit_block_separator;
+use renderer41::paint::emit_row_backgrounds;
+use renderer41::paint::emit_row_decorations;
+use renderer41::paint::emit_row_glyphs;
 use renderer41::paint::pixel_edge;
-use renderer41::paint::resolve_painted_row_cell;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::GlyphRaster;
-use renderer41::text::drcs_context;
-use renderer41::text::place_terminal_glyph;
+use renderer41::text::TerminalGlyphPlacement;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::alpha::SurfaceAlpha;
+use super::glyph_cache::CachedGlyph as CachedRaster;
 use super::glyph_cache::GlyphCache;
 use super::raster::GlyphBlit;
 use super::raster::blit_tinted_glyph_region;
@@ -126,67 +133,81 @@ pub(super) fn paint_backgrounds(
         ..
     } = *paint;
     let bg_alpha = surface_alpha.bg_alpha();
-    let gutter_w = layout.gutter_px;
     for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
-        let DrawableRow {
-            row,
-            top,
-            bottom,
-            cell_w,
-            visible_cols,
-            block_cursor,
-            ..
-        } = drawable;
-        let index = row.screen_row;
-        let coverage = deep_image_coverage.for_row(top, bottom);
-        let cursor_columns = block_cursor_columns(row, index, block_cursor);
-        for col in 0..visible_cols {
-            let painted =
-                resolve_painted_row_cell(snap, row, col, cursor_columns.as_ref(), has_wallpaper);
-            if col == 0
-                && gutter_w > 0.0
-                && let Some(gutter_bg) =
-                    gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_wallpaper)
-            {
-                let fill = renderer41::paint::background_paint(gutter_bg, bg_alpha, has_wallpaper);
-                fill_rect_replace_rgba(
-                    buffer,
-                    width,
-                    height,
-                    rect_from_edges(0., top, gutter_w, bottom),
-                    fill.color,
-                    fill.alpha,
-                    surface_alpha,
-                );
-            }
-            for span in cell_background_spans(
-                snap,
-                row,
-                index,
-                col,
-                &painted,
-                has_wallpaper,
-                (layout.gutter_px, cell_w, width as f32),
-            ) {
-                span.paint_rects(
-                    (top, bottom),
-                    bg_alpha,
-                    has_wallpaper,
-                    coverage,
-                    |rect, fill| {
-                        fill_rect_replace_rgba(
-                            buffer,
-                            width,
-                            height,
-                            rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
-                            fill.color,
-                            fill.alpha,
-                            surface_alpha,
-                        );
-                    },
-                );
-            }
-        }
+        let coverage = deep_image_coverage.for_row(drawable.top, drawable.bottom);
+        let ctx = RowEmitContext {
+            snap,
+            row: drawable.row,
+            layout,
+            row_edges: (drawable.top, drawable.bottom),
+            effective_cell_w: drawable.cell_w,
+            visible_cols: drawable.visible_cols,
+            has_wallpaper,
+            block_cursor: drawable.block_cursor,
+        };
+        emit_row_backgrounds(&ctx, width as f32, bg_alpha, coverage, |rect, fill, _| {
+            fill_rect_replace_rgba(
+                buffer,
+                width,
+                height,
+                rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
+                fill.color,
+                fill.alpha,
+                surface_alpha,
+            );
+        });
+    }
+}
+
+struct SwRowGlyphSink<'a> {
+    buffer: &'a mut [u32],
+    width: usize,
+    blit_height: usize,
+    glyph_cache: &'a mut GlyphCache,
+    surface_alpha: SurfaceAlpha,
+}
+
+impl RowGlyphSink for SwRowGlyphSink<'_> {
+    type Glyph = Arc<CachedRaster>;
+
+    fn lookup_glyph(
+        &mut self,
+        fonts: &mut FontSystem,
+        request: GlyphRasterRequest<'_>,
+    ) -> GlyphLookup<Self::Glyph> {
+        let raster = self.glyph_cache.get_or_rasterize(fonts, request);
+        GlyphLookup::Ready(CachedGlyph {
+            raster: GlyphRaster {
+                size: [raster.width, raster.height],
+                bearing: [raster.bearing_x, raster.bearing_y],
+                ink_rows: raster.ink_rows,
+                is_color: raster.is_color,
+            },
+            glyph: raster,
+        })
+    }
+
+    fn push_glyph(
+        &mut self,
+        raster: &Self::Glyph,
+        placement: TerminalGlyphPlacement,
+        fg: Srgba<u8>,
+    ) {
+        blit_tinted_glyph_region(
+            self.buffer,
+            self.width,
+            self.blit_height,
+            GlyphBlit {
+                x: placement.x,
+                y: placement.y,
+                sample_bounds: placement.sample_bounds,
+                sampling: placement.sampling,
+                shear: placement.shear,
+            },
+            raster,
+            fg,
+            self.surface_alpha,
+        );
     }
 }
 
@@ -210,7 +231,6 @@ pub(super) fn paint_content(
         ..
     } = *paint;
     shaped.begin_frame(snap, font_system);
-    let drcs = Some(drcs_context(snap));
     for drawable in drawable_rows(paint, cursor) {
         let DrawableRow {
             row,
@@ -222,16 +242,17 @@ pub(super) fn paint_content(
             block_cursor,
         } = drawable;
         if row.block_separator {
-            let (x, y, w, h) = renderer41::decorations::block_separator_span(snap, top, layout);
-            fill_rect_rgba(
-                buffer,
-                width,
-                height,
-                rect_i32(x, y, w, h),
-                renderer41::paint::block_separator_foreground(snap, has_wallpaper),
-                72,
-                surface_alpha,
-            );
+            emit_block_separator(snap, top, layout, has_wallpaper, |(x, y, w, h), color| {
+                fill_rect_rgba(
+                    buffer,
+                    width,
+                    height,
+                    rect_i32(x, y, w, h),
+                    color.color,
+                    color.alpha,
+                    surface_alpha,
+                );
+            });
             continue;
         }
         paint_decorations(buffer, paint, &drawable, blink_off, rapid_blink_off);
@@ -245,42 +266,22 @@ pub(super) fn paint_content(
             rapid_blink_off,
         );
         let blit_height = height.min(pixel_edge(bottom).max(0) as usize);
-        for glyph in glyphs {
-            let request = glyph.raster_request(drcs);
-            let raster_scale = request.raster_scale;
-            let raster = glyph_cache.get_or_rasterize(font_system, request);
-            let Some(placement) = place_terminal_glyph(
-                glyph,
-                GlyphRaster {
-                    size: [raster.width, raster.height],
-                    bearing: [raster.bearing_x, raster.bearing_y],
-                    ink_rows: raster.ink_rows,
-                    is_color: raster.is_color,
-                },
-                raster_scale,
-                (top, nominal_bottom),
-                cell_w,
-                layout,
-                font_system.cell_height(),
-            ) else {
-                continue;
-            };
-            blit_tinted_glyph_region(
-                buffer,
-                width,
-                blit_height,
-                GlyphBlit {
-                    x: placement.x,
-                    y: placement.y,
-                    sample_bounds: placement.sample_bounds,
-                    sampling: placement.sampling,
-                    shear: placement.shear,
-                },
-                &raster,
-                glyph.fg,
-                surface_alpha,
-            );
-        }
+        let mut sink = SwRowGlyphSink {
+            buffer,
+            width,
+            blit_height,
+            glyph_cache,
+            surface_alpha,
+        };
+        emit_row_glyphs(
+            &mut sink,
+            font_system,
+            snap,
+            glyphs,
+            (top, nominal_bottom),
+            cell_w,
+            layout,
+        );
     }
 }
 
@@ -291,66 +292,27 @@ fn paint_decorations(
     blink_off: bool,
     rapid_blink_off: bool,
 ) {
-    let RowPaint {
-        snap,
-        layout,
-        width,
-        height,
-        has_wallpaper,
-        surface_alpha,
-        ..
-    } = *paint;
-    let DrawableRow {
-        row,
-        top,
-        bottom,
-        cell_w,
-        visible_cols,
-        block_cursor,
-        ..
-    } = *drawable;
-    let cursor_columns = block_cursor_columns(row, row.screen_row, block_cursor);
-    for col in 0..visible_cols {
-        let attrs = row.attrs[col as usize];
-        if attrs.contains(CellAttrs::HIDDEN)
-            || (!attrs.intersects(
-                CellAttrs::UNDERLINE_MASK | CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH,
-            ) && !row.has_link[col as usize])
-        {
-            continue;
-        }
-        if renderer41::decorations::decorations_hidden_by_blink(
-            snap,
-            attrs,
-            blink_off,
-            rapid_blink_off,
-        ) {
-            continue;
-        }
-        let cell_x = layout.gutter_px + col as f32 * cell_w;
-        let painted =
-            resolve_painted_row_cell(snap, row, col, cursor_columns.as_ref(), has_wallpaper);
-        renderer41::decorations::cell_decoration_spans(
-            snap,
-            row,
-            col as usize,
-            (cell_x, top, cell_w, layout.cell_h),
-            painted.fg.color,
-            |(x, y, w, h), color| {
-                // The decoration's nominal height can round past the shared row
-                // edge.
-                fill_rect_rgba(
-                    buffer,
-                    width,
-                    height,
-                    rect_from_edges(x, y.max(top), x + w, (y + h).min(bottom)),
-                    color,
-                    painted.fg.alpha,
-                    surface_alpha,
-                );
-            },
+    let ctx = RowEmitContext {
+        snap: paint.snap,
+        row: drawable.row,
+        layout: paint.layout,
+        row_edges: (drawable.top, drawable.bottom),
+        effective_cell_w: drawable.cell_w,
+        visible_cols: drawable.visible_cols,
+        has_wallpaper: paint.has_wallpaper,
+        block_cursor: drawable.block_cursor,
+    };
+    emit_row_decorations(&ctx, blink_off, rapid_blink_off, |rect, color| {
+        fill_rect_rgba(
+            buffer,
+            paint.width,
+            paint.height,
+            rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
+            color.color,
+            color.alpha,
+            paint.surface_alpha,
         );
-    }
+    });
 }
 
 pub(super) fn paint_cursor_overlay(

@@ -10,8 +10,7 @@ use renderer41::paint::CachedGlyph;
 use renderer41::paint::ChromePaintSink;
 use renderer41::paint::ChromeRectMode;
 use renderer41::paint::GlyphLookup;
-use renderer41::paint::gutter_marker_rect;
-use renderer41::paint::gutter_marker_rgb;
+use renderer41::paint::emit_gutter_marker;
 use renderer41::text::GlyphPlacement;
 use renderer41::text::GlyphRaster;
 use terminal41::RowSnapshot;
@@ -160,23 +159,20 @@ pub(super) fn paint_gutter_markers(
     surface_alpha: SurfaceAlpha,
 ) {
     for row in rows {
-        if !row.prompt_start {
-            continue;
-        }
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             continue;
         }
-        let [r, g, b] = gutter_marker_rgb(row.exit_status);
         let row_top = snapshot_row_y(row.screen_row, snap, layout);
-        let (x, y, w, h) = gutter_marker_rect(layout.gutter_px, layout.cell_h, row_top);
-        fill_rect_rgba(
-            buffer,
-            width,
-            height,
-            rect_i32(x, y, w, h),
-            Srgb::new(r, g, b),
-            255,
-            surface_alpha,
-        );
+        emit_gutter_marker(row, layout, row_top, |(x, y, w, h), rgb| {
+            fill_rect_rgba(
+                buffer,
+                width,
+                height,
+                rect_i32(x, y, w, h),
+                rgb,
+                255,
+                surface_alpha,
+            );
+        });
     }
 }

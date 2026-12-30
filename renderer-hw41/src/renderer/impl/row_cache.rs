@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use config41::CursorShape;
 use font41::FontSystem;
+use font41::GlyphRasterRequest;
 use font41::attrs::CellAttrs;
 use palette::Srgba;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
@@ -14,18 +15,23 @@ use renderer41::frame_state::terminal_cursor;
 use renderer41::layout::ClipRect;
 use renderer41::layout::snapshot_row_clip_bottom;
 use renderer41::layout::snapshot_row_y_edges;
+use renderer41::paint::CachedGlyph;
+use renderer41::paint::GlyphLookup;
 use renderer41::paint::ImageCoverage;
 use renderer41::paint::ImageCoverageBand;
 use renderer41::paint::RowColorInputs;
+use renderer41::paint::RowEmitContext;
+use renderer41::paint::RowGlyphSink;
 use renderer41::paint::blink_animation_enabled;
-use renderer41::paint::block_cursor_columns;
-use renderer41::paint::cell_background_spans;
+use renderer41::paint::emit_block_separator;
+use renderer41::paint::emit_gutter_marker;
+use renderer41::paint::emit_row_backgrounds;
+use renderer41::paint::emit_row_decorations;
+use renderer41::paint::emit_row_glyphs;
 use renderer41::paint::raw_blink_attrs;
-use renderer41::paint::resolve_painted_row_cell;
 use renderer41::row_cache::RowChanges;
 use renderer41::text::GlyphRaster;
-use renderer41::text::drcs_context;
-use renderer41::text::place_terminal_glyph;
+use renderer41::text::TerminalGlyphPlacement;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
@@ -42,13 +48,12 @@ use super::chrome::GlyphUploader;
 use super::collect_row_glyphs;
 use super::geometry::BgGeometry;
 use super::geometry::LayerRect;
-use super::gutter::append_gutter_marker;
-use super::gutter_fill_bg_for_col0;
 use super::pack_color;
 use super::push_fg_quad;
 use super::push_rect;
 use super::row_hidden_by_sticky_prompt;
 use super::visible_row_cols;
+use crate::renderer::glyph_atlas::GlyphSlot;
 
 pub(super) fn apply_terminal_snapshot_rows(
     cache: &mut TerminalCache,
@@ -487,75 +492,38 @@ fn append_row_geometry(
         append_block_separator_row(snap, y, layout, paint.has_wallpaper, geometry);
         return Vec::new();
     }
-    let effective_cell_w =
-        layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
-    let has_wallpaper = paint.has_wallpaper;
-    let visible_cols = visible_row_cols(snap, snap_row);
-    let mut cutouts: Vec<LayerRect> = Vec::new();
     let block_cursor = cursor_state.block_cursor();
-    let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
+    let row_ctx = RowEmitContext::new(
+        snap,
+        snap_row,
+        layout,
+        (y, nominal_bottom),
+        paint.has_wallpaper,
+        block_cursor,
+    );
+    let mut cutouts: Vec<LayerRect> = Vec::new();
+    emit_row_backgrounds(
+        &row_ctx,
+        paint.surface.0 as f32,
+        paint.bg_alpha,
+        deep_image_coverage,
+        |rect, fill, cutout| {
+            append_background_rect(rect, fill, cutout, geometry, &mut cutouts);
+        },
+    );
+    append_row_decorations(&row_ctx, blink_off, rapid_blink_off, geometry.decorations);
 
-    for col in 0..visible_cols {
-        let x = col as f32 * effective_cell_w + layout.gutter_px;
-        let painted =
-            resolve_painted_row_cell(snap, snap_row, col, cursor_columns.as_ref(), has_wallpaper);
-        if col == 0
-            && layout.gutter_px > 0.0
-            && let Some(gutter_bg) =
-                gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, has_wallpaper)
-        {
-            let gutter =
-                renderer41::paint::background_paint(gutter_bg, paint.bg_alpha, has_wallpaper);
-            append_background_rect(
-                ClipRect {
-                    left: 0.0,
-                    top: y,
-                    right: layout.gutter_px,
-                    bottom: nominal_bottom,
-                },
-                gutter,
-                paint.bg_alpha < 255,
-                geometry,
-                &mut cutouts,
-            );
-        }
-        for span in cell_background_spans(
-            snap,
-            snap_row,
-            row,
-            col,
-            &painted,
-            has_wallpaper,
-            (layout.gutter_px, effective_cell_w, paint.surface.0 as f32),
-        ) {
-            span.paint_rects(
-                (y, nominal_bottom),
-                paint.bg_alpha,
-                has_wallpaper,
-                deep_image_coverage,
-                |rect, fill| {
-                    // Default fills yield where images draw. Their opaque
-                    // fragments already replace the base in uncovered areas.
-                    let cutout =
-                        paint.bg_alpha < 255 || (fill.alpha == 255 && !span.yields_to_image);
-                    append_background_rect(rect, fill, cutout, geometry, &mut cutouts);
-                },
-            );
-        }
-
-        append_cell_decorations(
-            snap,
-            snap_row,
-            col as usize,
-            (x, y, effective_cell_w, layout.cell_h),
-            nominal_bottom,
-            painted.fg,
-            (blink_off, rapid_blink_off),
-            geometry.decorations,
+    emit_gutter_marker(snap_row, layout, y, |(x, y, w, h), rgb| {
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            pack_color(&rgb, 255),
+            &mut geometry.bg.vertices,
+            &mut geometry.bg.indices,
         );
-    }
-
-    append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
+    });
 
     let cursor_bottom = nominal_bottom.min(snapshot_row_clip_bottom(
         row,
@@ -579,8 +547,8 @@ fn append_row_geometry(
         snap_row,
         row,
         (y, nominal_bottom),
-        effective_cell_w,
-        visible_cols,
+        row_ctx.effective_cell_w,
+        row_ctx.visible_cols,
         cursor_state,
         blink_off,
         rapid_blink_off,
@@ -635,45 +603,23 @@ fn append_background_rect(
     );
 }
 
-fn append_cell_decorations(
-    snap: &TermSnapshot,
-    row: &RowSnapshot,
-    col: usize,
-    (x, row_top, w, cell_h): (f32, f32, f32, f32),
-    row_bottom: f32,
-    fg: Srgba<u8>,
-    (blink_off, rapid_blink_off): (bool, bool),
+fn append_row_decorations(
+    ctx: &RowEmitContext<'_>,
+    blink_off: bool,
+    rapid_blink_off: bool,
     geometry: &mut BgGeometry,
 ) {
-    let attrs = row.attrs[col];
-    if renderer41::decorations::decorations_hidden_by_blink(snap, attrs, blink_off, rapid_blink_off)
-    {
-        return;
-    }
-    renderer41::decorations::cell_decoration_spans(
-        snap,
-        row,
-        col,
-        (x, row_top, w, cell_h),
-        fg.color,
-        |(x, y, w, h), color| {
-            // Row updates only clear pixels inside this row's damage rect.
-            let top = y.max(row_top);
-            let bottom = (y + h).min(row_bottom);
-            if top >= bottom {
-                return;
-            }
-            push_rect(
-                x,
-                top,
-                w,
-                bottom - top,
-                pack_color(&color, fg.alpha),
-                &mut geometry.vertices,
-                &mut geometry.indices,
-            );
-        },
-    );
+    emit_row_decorations(ctx, blink_off, rapid_blink_off, |rect, color| {
+        push_rect(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            pack_color(&color.color, color.alpha),
+            &mut geometry.vertices,
+            &mut geometry.indices,
+        );
+    });
 }
 
 fn append_block_separator_row(
@@ -683,16 +629,22 @@ fn append_block_separator_row(
     has_background_image: bool,
     geometry: &mut RowGeometry<'_>,
 ) {
-    let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
-    let foreground = renderer41::paint::block_separator_foreground(snap, has_background_image);
-    push_rect(
-        x,
+    emit_block_separator(
+        snap,
         y,
-        width,
-        thickness,
-        pack_color(&foreground, 72),
-        &mut geometry.decorations.vertices,
-        &mut geometry.decorations.indices,
+        layout,
+        has_background_image,
+        |(x, y, w, h), color| {
+            push_rect(
+                x,
+                y,
+                w,
+                h,
+                pack_color(&color.color, color.alpha),
+                &mut geometry.decorations.vertices,
+                &mut geometry.decorations.indices,
+            );
+        },
     );
 }
 
@@ -737,6 +689,62 @@ fn append_bar_cursor(
     }
 }
 
+struct HwRowGlyphSink<'a, 'b, 'c> {
+    uploader: &'a mut GlyphUploader<'b>,
+    geometry: &'a mut RowGeometry<'c>,
+}
+
+impl RowGlyphSink for HwRowGlyphSink<'_, '_, '_> {
+    type Glyph = GlyphSlot;
+
+    fn lookup_glyph(
+        &mut self,
+        fonts: &mut FontSystem,
+        request: GlyphRasterRequest<'_>,
+    ) -> GlyphLookup<Self::Glyph> {
+        match self.uploader.atlas.ensure_cached(
+            self.uploader.device,
+            self.uploader.queue,
+            fonts,
+            request,
+        ) {
+            Ok(slot) => GlyphLookup::Ready(CachedGlyph {
+                raster: GlyphRaster {
+                    size: [slot.width(), slot.height()],
+                    bearing: [slot.bearing_x, slot.bearing_y],
+                    ink_rows: slot.ink_rows,
+                    is_color: slot.is_color,
+                },
+                glyph: slot,
+            }),
+            Err(AtlasMiss::TooLarge) => GlyphLookup::Missing,
+            Err(AtlasMiss::Pinned) => GlyphLookup::Pinned,
+        }
+    }
+
+    fn push_glyph(
+        &mut self,
+        slot: &Self::Glyph,
+        placement: TerminalGlyphPlacement,
+        fg: Srgba<u8>,
+    ) {
+        let quad = placement.atlas_quad([slot.x(), slot.y()]);
+        let fg_color = pack_color(&fg.color, fg.alpha);
+        push_fg_quad(
+            self.geometry.fg,
+            slot.page_index,
+            quad,
+            fg_color,
+            slot.is_color,
+            placement.sampling,
+        );
+    }
+
+    fn on_glyph_pinned(&mut self) {
+        self.geometry.retry_glyphs = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_row_glyphs(
     uploader: &mut GlyphUploader<'_>,
@@ -771,56 +779,22 @@ fn append_row_glyphs(
         blink_off,
         rapid_blink_off,
     );
-    let drcs = Some(drcs_context(snap));
-    for glyph in glyphs {
-        let request = glyph.raster_request(drcs);
-        let raster_scale = request.raster_scale;
-        let slot = match uploader.atlas.ensure_cached(
-            uploader.device,
-            uploader.queue,
-            font_system,
-            request,
-        ) {
-            Ok(slot) => slot,
-            Err(AtlasMiss::TooLarge) => continue,
-            Err(AtlasMiss::Pinned) => {
-                geometry.retry_glyphs = true;
-                continue;
-            }
-        };
-        let Some(placement) = place_terminal_glyph(
-            &glyph,
-            GlyphRaster {
-                size: [slot.width(), slot.height()],
-                bearing: [slot.bearing_x, slot.bearing_y],
-                ink_rows: slot.ink_rows,
-                is_color: slot.is_color,
-            },
-            raster_scale,
-            row_edges,
-            effective_cell_w,
-            layout,
-            font_system.cell_height(),
-        ) else {
-            continue;
-        };
-
-        let quad = placement.atlas_quad([slot.x(), slot.y()]);
-        let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);
-        push_fg_quad(
-            geometry.fg,
-            slot.page_index,
-            quad,
-            fg_color,
-            slot.is_color,
-            placement.sampling,
-        );
-    }
+    let mut sink = HwRowGlyphSink { uploader, geometry };
+    emit_row_glyphs(
+        &mut sink,
+        font_system,
+        snap,
+        &glyphs,
+        row_edges,
+        effective_cell_w,
+        layout,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use palette::Srgb;
+    use renderer41::paint::gutter_fill_bg_for_col0;
     use renderer41::text::GlyphLayout;
     use renderer41::text::glyph_y;
     use terminal41::LineAttr;
@@ -978,6 +952,15 @@ mod tests {
         let mut snap = snapshot(1, 1);
         let decorations =
             CellAttrs::SINGLE_UNDERLINE | CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH;
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
         for (attrs, slow_off, rapid_off, quads) in [
             (CellAttrs::BLINK, false, true, 3),
             (CellAttrs::BLINK, true, false, 0),
@@ -986,17 +969,9 @@ mod tests {
             (CellAttrs::empty(), true, true, 3),
         ] {
             Arc::make_mut(&mut snap.rows[0]).attrs[0] = attrs | decorations;
+            let ctx = RowEmitContext::new(&snap, &snap.rows[0], &layout, (0.0, 16.0), false, None);
             let mut geometry = BgGeometry::default();
-            append_cell_decorations(
-                &snap,
-                &snap.rows[0],
-                0,
-                (0.0, 0.0, 8.0, 16.0),
-                16.0,
-                Srgba::new(255, 255, 255, 255),
-                (slow_off, rapid_off),
-                &mut geometry,
-            );
+            append_row_decorations(&ctx, slow_off, rapid_off, &mut geometry);
             assert_eq!(geometry.vertices.len(), quads * 4, "{attrs:?}");
         }
     }
@@ -1018,18 +993,10 @@ mod tests {
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 8, 4);
         let clear = &geometry.terminal_dirty_rects[0];
         let (top, bottom) = snapshot_row_y_edges(1, &snap, &layout);
+        let ctx = RowEmitContext::new(&snap, &snap.rows[1], &layout, (top, bottom), false, None);
         let mut decorations = BgGeometry::default();
 
-        append_cell_decorations(
-            &snap,
-            &snap.rows[1],
-            0,
-            (0.0, top, layout.cell_w, layout.cell_h),
-            bottom,
-            Srgba::new(255, 255, 255, 255),
-            (false, false),
-            &mut decorations,
-        );
+        append_row_decorations(&ctx, false, false, &mut decorations);
 
         assert_eq!(decorations.vertices.len(), 4);
         let bottom = clear.y + clear.h;

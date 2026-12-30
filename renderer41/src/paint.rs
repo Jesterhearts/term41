@@ -26,6 +26,7 @@ use crate::text::resolve_cell_colors;
 
 mod chrome;
 mod image_coverage;
+mod rows;
 mod tab_bar;
 
 pub use chrome::CachedGlyph;
@@ -43,6 +44,13 @@ pub use chrome::paint_tab_bar_layer;
 pub use chrome::paint_tab_tooltip;
 pub use image_coverage::ImageCoverage;
 pub use image_coverage::ImageCoverageBand;
+pub use rows::RowEmitContext;
+pub use rows::RowGlyphSink;
+pub use rows::emit_block_separator;
+pub use rows::emit_gutter_marker;
+pub use rows::emit_row_backgrounds;
+pub use rows::emit_row_decorations;
+pub use rows::emit_row_glyphs;
 pub use tab_bar::ChromeRect;
 pub use tab_bar::TAB_SPARK_INTERVAL;
 pub use tab_bar::TabBarButtonVisual;
