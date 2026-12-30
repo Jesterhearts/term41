@@ -105,10 +105,11 @@ Inside a desktop `term41` process, work is divided across five thread groups:
 ┌───────────────┴─────────────────────────────────────────v───────────────┐
 │ Shared I/O Reactor (runtime41::io_runtime, 2 "term-io" threads)         │
 │  - Unix async PTY pump (Windows ConPTY uses dedicated OS pipe threads), │
-│    child exit watchers, instance IPC broker, HistoryWriter (SQLite),    │
-│    desktop notifications                                                │
+│    child exit watchers, instance IPC broker, desktop notifications      │
 │ Shared Blocking Pool (runtime41::spawn_blocking, bounded workers)       │
 │  - Finite blocking work (font/config I/O, shell history, file saves)    │
+│ Dedicated History Thread ("history-writer", started lazily on demand)   │
+│  - Owns the HistoryStore (SQLite) directly behind a bounded queue       │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -128,10 +129,15 @@ Inside a desktop `term41` process, work is divided across five thread groups:
   the consumer side, wrapping `TermSnapshotOutput` in `Arc<Mutex<TermSnapshotOutput>>` lets
   `StartupPresenter` on the UI thread read snapshots during software presentation and hand ownership
   of rendering cleanly to `RenderHost` in GPU mode.
-- **Shared I/O and blocking pools (`runtime41`):** Outlive individual windows so PTY exit drains,
-  IPC replies, and history writes finish cleanly even as windows open and close. On Unix, PTY read
-  and write pumps run asynchronously on `io_runtime` (`AsyncFd`); on Windows, ConPTY uses dedicated
-  OS threads for blocking pipe I/O.
+- **Shared I/O and blocking pools (`runtime41`):** Outlive individual windows so PTY exit drains and
+  IPC replies finish cleanly even as windows open and close. On Unix, PTY read and write pumps run
+  asynchronously on `io_runtime` (`AsyncFd`); on Windows, ConPTY uses dedicated OS threads for
+  blocking pipe I/O.
+- **Dedicated history thread (`src/history_runtime.rs`):** Started lazily on first persistent
+  history use, owns the SQLite `HistoryStore` directly behind a bounded queue and condvar wakeup,
+  and polls for external database changes while watching is enabled. On shutdown, `HistoryWriter`
+  drains queued jobs up to a bounded grace deadline and drops the SQLite connection on that thread
+  so WAL checkpoints stay off the UI thread.
 - **Bounded parser pool (`terminal41::thread`):** Keeps heavy terminal parsing off the 2-thread I/O
   reactor and limits parser concurrency to 2-4 worker threads so many streaming tabs cannot saturate
   the machine.
