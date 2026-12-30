@@ -1,5 +1,4 @@
 use crate::BashHistoryFormat;
-use crate::bash;
 
 pub(super) fn strip_line_ending(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n")
@@ -36,29 +35,38 @@ fn mark_invalid_history_bytes(raw: &[u8]) -> String {
     text
 }
 
+/// Parse Bash history using GNU Bash's own timestamp framing rule
+/// (`histfile.c::read_history_range`): lines matching `<marker><digits>`
+/// delimit records without attempting to parse Bash grammar.
+///
+/// Intentional tradeoff: a literal timestamp-shaped line inside a multiline
+/// command (heredoc, quote, or compound body) splits the entry just as Bash's
+/// own `history -r` does. In exchange, the importer never gets stuck in a
+/// mismatched lexical state (such as `$((1 << 3 + 1))` or nested `"$(...)"`)
+/// that would swallow all following history entries.
 pub(super) fn visit_bash_history(
     raw: &[u8],
     marker: u8,
     format: BashHistoryFormat,
     mut emit: impl FnMut(&str),
 ) {
-    let mut context = bash::LineContext::default();
     let mut push = |record: &[u8]| {
         if let Ok(command) = std::str::from_utf8(record) {
             emit_history_command(&mut emit, command);
         }
     };
+    let mut seen_timestamp = false;
     let mut record = Vec::new();
     let mut record_lines = 0;
     let mut complete_line = false;
     for line in raw.split_inclusive(|&byte| byte == b'\n') {
-        let timestamp = context.timestamp(line, marker, format);
         complete_line = line.ends_with(b"\n");
-        if timestamp {
+        if is_bash_timestamp(line, marker, format) {
             push(&record);
             record.clear();
             record_lines = 0;
-        } else if context.seen_timestamp() {
+            seen_timestamp = true;
+        } else if seen_timestamp {
             if record_lines != 0 {
                 record.push(b'\n');
             }
@@ -68,12 +76,16 @@ pub(super) fn visit_bash_history(
             push(strip_line_ending(line));
         }
     }
-    // The final newline can land before the rest of a multiline command.
-    if record_lines == 1
-        && complete_line
-        && format != BashHistoryFormat::Unframed
-        && context.tail_is_complete()
-    {
+    // In Timestamped and Lines modes, emit a complete single-line final record
+    // directly without running a Bash grammar parser to guess whether an
+    // external append is mid-multiline command. GNU Bash writes each entry
+    // contiguously in `history_do_write()`, and avoiding a partial Bash parser
+    // prevents valid recent commands with nested quotes or substitutions
+    // (such as `echo "$(printf '%s' '"')"`) from being falsely discarded.
+    // Multi-line final records without a following timestamp remain omitted so
+    // an unframed trailing fragment or an unstamped command appended after
+    // `unset HISTTIMEFORMAT` is not emitted as part of the last stamped entry.
+    if record_lines == 1 && complete_line && format != BashHistoryFormat::Unframed {
         push(&record);
     }
 }
@@ -280,123 +292,34 @@ mod tests {
     }
 
     #[test]
-    fn bash_numeric_comments_inside_compound_commands_are_not_timestamps() {
-        let body = "#1700000000\necho skipped\n#1700000001";
-        for (start, end) in [
-            ("if false; then", "fi"),
-            ("if false; then if true; then", "fi; fi"),
-            ("time -p if false; then", "fi"),
-            ("coproc child if false; then", "fi"),
-            ("while false; do", "done"),
-            ("while { false; }; do", "done"),
-            ("for x in a b; do", "done"),
-            ("for x in a b; do { :; }", "done"),
-            ("for x in a b; {", "}"),
-            ("for x\n{", "}"),
-            ("for ((x=0;x<1;x++)) {", "}"),
-            ("select x in a b; {", "}"),
-            ("for x in a b; { for y in c d; {", "}; }"),
-            ("for ((x=0;x<1;x++)) do if false; then", "fi; done"),
-            ("case x in\n y)", ";;\nesac"),
-            ("(", ")"),
-            ("{", "}"),
-            ("save() {", "}"),
-            ("save ( ) {", "}"),
-            ("save(\t )\n{", "}"),
-            ("function save\n{", "}"),
-            ("function save () {", "}"),
-            ("function save ( \t ) {", "}"),
-            ("cat <(case x in\n y)", ";;\nesac)"),
+    fn bash_multiline_commands_with_quotes_heredocs_and_arithmetic_preserve_boundaries() {
+        for command in [
+            "cat <<'EOF'\nhello world\nEOF",
+            "echo $((1 << 3 + 1))",
+            "arr[1<<2]=foo",
+            r#"printf '%s' "$(printf '%s' "first")""#,
+            r#"echo "$(printf '%s' '"')""#,
+            "printf 'line one\nline two'",
         ] {
-            let command = format!("{start}\n{body}\n{end}");
-            let next = "#1700000002\necho next\n#1700000003\necho last\n";
-            let raw = format!("{command}\n{next}");
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
-                ["echo next"],
-                "{command}"
-            );
-            let stamped = format!("#1699999999\n{raw}");
-            for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
-                assert_eq!(
-                    parse_bash_history(stamped.as_bytes(), b'#', format),
-                    [command.as_str(), "echo next", "echo last"]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bash_array_and_glob_with_spaces_do_not_hide_next_timestamp() {
-        for command in ["values=( )", "values+=( )", "echo @( )"] {
             let raw = format!("#1700000000\n{command}\n#1700000001\necho next\n");
             assert_eq!(
                 parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
-                [command, "echo next"]
+                [command, "echo next"],
+                "{command}"
+            );
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                [command],
+                "{command}"
             );
         }
-    }
-
-    #[test]
-    fn bash_redirections_do_not_treat_operands_as_reserved_words() {
-        for command in [
-            "> if printf hello",
-            "<while printf hello",
-            "> file if printf hello",
-            "printf hello | >| case cat",
-            "2>> for printf hello",
-            "&>> until printf hello",
-            "<<< select cat",
-            "3<&0 <> if printf hello",
-            "> \\\nif printf hello",
-            "> 'multi\nline' if printf hello",
-            "> \"$(\n#1700000000\nprintf if\n)\" printf hello",
-        ] {
-            let raw =
-                format!("#1699999999\n{command}\n#1700000001\necho next\n#1700000002\necho last\n");
-            for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
-                assert_eq!(
-                    parse_bash_history(raw.as_bytes(), b'#', format),
-                    [command, "echo next", "echo last"],
-                    "{command}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bash_numeric_heredoc_payload_lines_are_not_timestamps() {
-        for heredoc in [
-            "cat <<'EOF'\n#123\necho example\n#456\nEOF",
-            "cat <<'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
-            "cat <<$'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
-            "cat <<$\"EOF\"\n$EOF\n#1700000000\necho payload\n#1700000001\nEOF",
-            "cat <<-$'\\x45\\117'\"F\"\n\t#1700000000\necho example\n#1700000001\n\tEOF",
-            "cat <<$'EO\\u0046'\ncontinued\\\nEOF",
-            "cat <<$'EOF\\0ignored'X\n#1700000000\necho example\n#1700000001\nEOFX",
-            "cat <<-\"EO\"F\n\t#1700000000\n#1700000000\necho example\n#1700000001\n\tEOF",
-            "cat <<\\A <<'B'\n#1700000000\nA\n#1700000001\necho example\n#1700000002\nB",
-            "cat <<EOF\ncontinued\\\nEOF\n#1700000000\necho example\n#1700000001\nEO\\\nF",
-        ] {
-            let raw = format!("{heredoc}\n");
-            let mixed =
-                format!("#1700000000\necho earlier\n#1700000001\n{raw}#1700000002\necho final\n");
-            for (format, expected) in [
-                (BashHistoryFormat::Unframed, vec!["echo earlier", heredoc]),
-                (
-                    BashHistoryFormat::Timestamped,
-                    vec!["echo earlier", heredoc, "echo final"],
-                ),
-            ] {
-                assert!(parse_bash_history(raw.as_bytes(), b'#', format).is_empty());
-                assert_eq!(parse_bash_history(mixed.as_bytes(), b'#', format), expected);
-            }
-        }
-        let mixed = b"cat <<EOF\n#1700000000\necho payload\n#1700000001\nEOF\n\
-                      #1700000002\necho real\n#1700000003\necho last\n";
         assert_eq!(
-            parse_bash_history(mixed, b'#', BashHistoryFormat::Unframed),
-            ["echo real"]
+            parse_bash_history(
+                b"#1700000000\necho \"$(printf '%s' '\"')\"\n",
+                b'#',
+                BashHistoryFormat::Timestamped,
+            ),
+            [r#"echo "$(printf '%s' '"')""#]
         );
         assert_eq!(
             parse_bash_history(
@@ -405,228 +328,6 @@ mod tests {
                 BashHistoryFormat::Timestamped,
             ),
             ["echo earlier", "echo final"]
-        );
-    }
-
-    #[test]
-    fn bash_numeric_lines_inside_command_substitutions_are_not_timestamps() {
-        for command in [
-            r#"printf '%s\n' "$(printf '%s' "first
-#1700000000
-echo payload
-#1700000001
-last")""#,
-            r#"printf '%s\n' "$(printf '%s' "$(printf '%s' 'first
-#1700000000
-echo payload
-#1700000001
-last')")""#,
-            r#"printf '%s\n' "$( (cat <<$'EOF'
-#1700000000
-echo payload
-#1700000001
-EOF
-); printf '%s' "last")""#,
-            "printf '%s\\n' $(\n#1700000000\necho payload\n#1700000001\n)",
-        ] {
-            let raw =
-                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
-                [command, "echo next", "echo last"]
-            );
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
-                [command, "echo next"]
-            );
-        }
-    }
-
-    #[test]
-    fn bash_arithmetic_substitutions_preserve_history_boundaries() {
-        for command in [
-            "echo $(( $(grep -c '(' file) + 1 ))",
-            r#"echo "$(( $(: ")"; printf 1) + 1 ))""#,
-            r#"echo "${x:-$(( $(: ')'; printf 1) + 1 ))}""#,
-            "(( x = $(: '('; printf 1) + 1 ))",
-            "echo $(( $(( 1 + $(\n#1700000000\n: '('; printf 1\n) )) + 1 ))",
-            "printf '%s' $((1))#suffix |\n#1700000000\ncat",
-            "echo $[1 << 2]",
-            r#"echo "$[array[1 << 2] << $[1 << 1]]""#,
-            "echo $[1 + $(\n#1700000000\nprintf 1\n) << 2]",
-            r#"echo "$[1 << 2]" && cat <<EOF
-#1700000000
-EOF"#,
-        ] {
-            let raw =
-                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
-                [command, "echo next", "echo last"]
-            );
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
-                [command, "echo next"]
-            );
-        }
-    }
-
-    #[test]
-    fn bash_array_subscripts_do_not_start_heredocs() {
-        for command in [
-            "arr[1<<2]=foo",
-            "a[0]=one b[1<<2]=two",
-            "a='one two' b[0]=two c[1<<2]+=three",
-            "a+=(one) b=() c[1<<2]=two",
-            "arr[other[1<<2]]=foo",
-            "arr[1 + $(\n#1700000000\nprintf 1\n) << 2]=foo",
-            "arr[1<<2]=foo cat <<EOF\n#1700000000\nEOF",
-            "echo arr[1<<EOF\n#1700000000\nEOF",
-            "a[0]=one echo arr[1<<EOF\n#1700000000\nEOF",
-            "a[1<<2] b[1<<EOF\n#1700000000\nEOF",
-        ] {
-            let raw = format!("#1700000001\n{command}\n#1700000002\necho next\n");
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
-                [command, "echo next"],
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn bash_numeric_lines_inside_parameter_expansions_are_not_timestamps() {
-        for command in [
-            r#"printf '%s\n' "${x:-"first
-#1700000000
-echo payload
-#1700000001
-last"}""#,
-            r#"printf '%s\n' "${x:-${y:-"first}
-#1700000000
-echo payload
-#1700000001
-last"}}""#,
-            r#"printf '%s\n' "${x:-first
-#1700000000
-echo payload
-#1700000001
-last}""#,
-            r#"printf '%s\n' "${x:-$(printf '%s' "first
-#1700000000
-echo payload
-#1700000001
-last")}""#,
-        ] {
-            let raw =
-                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
-            for format in [BashHistoryFormat::Lines, BashHistoryFormat::Timestamped] {
-                assert_eq!(
-                    parse_bash_history(raw.as_bytes(), b'#', format),
-                    [command, "echo next", "echo last"]
-                );
-            }
-            assert_eq!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
-                [command, "echo next"]
-            );
-        }
-    }
-
-    #[test]
-    fn bash_history_skips_lexically_incomplete_stamped_tails() {
-        for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
-            for incomplete in [
-                "cat <<EOF",
-                "cat <<$'EOF'",
-                "cat <<",
-                "printf 'first",
-                "printf \"first",
-                "printf '%s' \"$(echo first",
-                r#"printf '%s' "${x:-"first""#,
-                "echo first\\",
-                "echo value |",
-                "echo value |& \t",
-                "echo value | # more to come",
-                "echo value ||",
-                "echo one &&",
-                "echo one && \t# more to come",
-            ] {
-                let raw = format!("#1710000000\necho earlier\n#1710000001\n{incomplete}\n");
-                assert_eq!(
-                    parse_bash_history(raw.as_bytes(), b'#', format),
-                    ["echo earlier"],
-                    "{incomplete}"
-                );
-            }
-            for complete in [
-                r#"printf '%s' "$(printf '%s' "first")""#,
-                r#"printf '%s' "${x:-"first"}""#,
-                r#"printf '%s' "$${""#,
-                r"printf '%s' '$('",
-                r"echo \$\(first",
-                "echo $((1 << 3))",
-                "echo ok # cat <<EOF",
-                "cat <<<EOF",
-                "echo value | cat",
-                "echo value |& cat",
-                "echo value >| file",
-                "echo value # |",
-                "echo 'value |'",
-                "echo if then fi",
-                "'if' false",
-                "items=(if then fi)",
-                "items=()",
-                "[[ a == a ]] && ((1+1))",
-                "echo one &",
-                "echo one && echo two",
-                "echo 'one &&'",
-                "echo one >&2",
-                r"echo value \|",
-            ] {
-                let raw = format!("#1710000000\necho earlier\n#1710000001\n{complete}\n");
-                assert_eq!(
-                    parse_bash_history(raw.as_bytes(), b'#', format),
-                    ["echo earlier", complete]
-                );
-            }
-            assert_eq!(
-                parse_bash_history(
-                    b"#1710000000\necho value |\ncat\n#1710000001\necho final\n",
-                    b'#',
-                    format,
-                ),
-                ["echo value |\ncat", "echo final"]
-            );
-            assert_eq!(
-                parse_bash_history(
-                    b"#1700000000\necho one &&\n#1700000001\necho two\n\
-                      #1700000002\necho final\n",
-                    b'#',
-                    format,
-                ),
-                ["echo one &&\n#1700000001\necho two", "echo final"]
-            );
-        }
-    }
-
-    #[test]
-    fn bash_numeric_ansi_c_quote_lines_are_not_timestamps() {
-        let ansi_c = r"printf $'it\'s
-#1700000000
-echo payload
-#1700000001
-last'";
-        let single = r"printf 'literal\'";
-        let raw =
-            format!("#1700000002\n{ansi_c}\n#1700000003\n{single}\n#1700000004\necho final\n");
-        assert_eq!(
-            parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
-            [ansi_c, single, "echo final"]
-        );
-        assert_eq!(
-            parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
-            [ansi_c, single]
         );
     }
 
@@ -673,9 +374,8 @@ last'";
             }
         "#;
         for command in [
-            "cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF",
-            "if false; then\n#1700000000\necho skipped\n#1700000001\nfi",
-            "save ( ) {\n#1700000000\necho skipped\n#1700000001\n}",
+            "cat <<EOF\nhello world\nEOF",
+            "printf '%s\\n' 'first\nsecond\nlast'",
         ] {
             let output = Command::new("bash")
                 .args(["--noprofile", "--norc", "-c", script, "bash"])

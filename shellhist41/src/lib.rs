@@ -1,11 +1,9 @@
 #![deny(unsafe_code)]
 
-mod bash;
 mod file_records;
 mod provider_process;
 
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -20,7 +18,6 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -29,7 +26,6 @@ use command_data41::replay_retention::RetentionCount;
 use command_data41::replay_retention::RetentionLimit;
 use file_records::strip_line_ending;
 use provider_process::run_command;
-use utils41::FileStamp;
 use utils41::executable_search_dirs;
 use utils41::lookup_env;
 
@@ -37,15 +33,6 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BASH_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
-static BASH_TAIL_STARTS: Mutex<VecDeque<BashTailStart>> = Mutex::new(VecDeque::new());
-
-struct BashTailStart {
-    path: PathBuf,
-    stamp: FileStamp,
-    marker: u8,
-    format: BashHistoryFormat,
-    tail_start: usize,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellHistorySource {
@@ -353,16 +340,13 @@ fn load_history_file(
     provider: ShellHistorySource,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let raw = read_history_tail(path, provider, options)?;
+    let (raw, bash_format) = read_history_tail(path, provider, options)?;
     let mut recent = RecentCommands::new(options);
     let emit = |command: &str| recent.push(command);
     match provider {
-        ShellHistorySource::Bash => file_records::visit_bash_history(
-            &raw,
-            options.bash_timestamp_marker,
-            options.bash_history_format,
-            emit,
-        ),
+        ShellHistorySource::Bash => {
+            file_records::visit_bash_history(&raw, options.bash_timestamp_marker, bash_format, emit)
+        }
         ShellHistorySource::Zsh => file_records::visit_zsh_history(&raw, emit),
         ShellHistorySource::PowerShell => file_records::visit_powershell_history(&raw, emit),
         _ => return Err(ShellHistoryError::UnsupportedShell(None)),
@@ -394,12 +378,12 @@ fn read_history_tail(
     path: &Path,
     provider: ShellHistorySource,
     options: &ShellHistoryOptions,
-) -> Result<Vec<u8>, ShellHistoryError> {
+) -> Result<(Vec<u8>, BashHistoryFormat), ShellHistoryError> {
     fn read(
         path: &Path,
         provider: ShellHistorySource,
         options: &ShellHistoryOptions,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<(Vec<u8>, BashHistoryFormat)> {
         #[cfg(unix)]
         let mut file = fs::File::from(rustix::fs::open(
             path,
@@ -416,11 +400,6 @@ fn read_history_tail(
             ));
         }
         let start = metadata.len().saturating_sub(MAX_HISTORY_BYTES - 1);
-        let bash_stamp = if start != 0 && provider == ShellHistorySource::Bash {
-            bash_tail_stamp(&file, &metadata)
-        } else {
-            None
-        };
         // Keep enough lookbehind to check for a continuation even when
         // the cutoff lands just after its newline.
         let continuation = match provider {
@@ -434,27 +413,27 @@ fn read_history_tail(
         (&mut file)
             .take(MAX_HISTORY_BYTES - 1 + start - read_from)
             .read_to_end(&mut bytes)?;
+        let mut bash_format = options.bash_history_format;
         if start != 0 {
-            let mut first_complete =
+            let first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
-            if provider == ShellHistorySource::Bash && first_complete < bytes.len() {
-                let complete_offset = read_from + first_complete as u64;
-                if complete_offset > MAX_BASH_PREFIX_SCAN_BYTES {
-                    first_complete = bytes.len();
-                } else {
-                    first_complete += cached_bash_tail_start(
-                        path,
-                        bash_stamp,
-                        &mut file,
-                        complete_offset,
-                        &bytes[first_complete..],
-                        options,
-                    )?;
-                }
+            // In Lines mode, once a timestamp appeared before the 4 MiB tail,
+            // downgrade the tail to Timestamped so visit_bash_history skips
+            // any partial multiline command cut by the window boundary.
+            if provider == ShellHistorySource::Bash
+                && bash_format == BashHistoryFormat::Lines
+                && first_complete < bytes.len()
+                && prefix_has_bash_timestamp(
+                    &mut file,
+                    read_from + first_complete as u64,
+                    options.bash_timestamp_marker,
+                )?
+            {
+                bash_format = BashHistoryFormat::Timestamped;
             }
             bytes.drain(..first_complete);
         }
-        Ok(bytes)
+        Ok((bytes, bash_format))
     }
     read(path, provider, options).map_err(|error| ShellHistoryError::HistoryFileRead {
         path: path.to_owned(),
@@ -462,63 +441,61 @@ fn read_history_tail(
     })
 }
 
-fn bash_tail_stamp(
-    file: &fs::File,
-    metadata: &fs::Metadata,
-) -> Option<FileStamp> {
-    // Windows reads the length again when stamping the handle. An append can
-    // make that length differ from the one used to choose the cutoff.
-    let stamp = FileStamp::from_file(file, metadata).ok()?;
-    (stamp.byte_len() == metadata.len()).then_some(stamp)
-}
-
-fn cached_bash_tail_start(
-    path: &Path,
-    stamp: Option<FileStamp>,
+/// Check whether a capped `Lines`-mode Bash history file already switched to
+/// timestamped entries before `offset`, so a multi-megabyte timestamped
+/// command spanning the 4 MiB cutoff is not misread as plain single-line
+/// commands. Returns `true` (require a timestamp in the tail) if `offset`
+/// exceeds the prefix scan budget or the file was truncated concurrently.
+fn prefix_has_bash_timestamp(
     file: &mut fs::File,
     offset: u64,
-    tail: &[u8],
-    options: &ShellHistoryOptions,
-) -> io::Result<usize> {
-    let marker = options.bash_timestamp_marker;
-    let format = options.bash_history_format;
-    let mut scan = || bash::timestamped_tail_start(file, offset, tail, marker, format);
-    let Some(stamp) = stamp else {
-        return scan();
-    };
-    if let Some(cached) = BASH_TAIL_STARTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|cached| {
-            cached.path == path
-                && cached.stamp == stamp
-                && cached.marker == marker
-                && cached.format == format
-        })
-    {
-        if cached.tail_start > tail.len() {
-            return Err(io::Error::other("Bash history file changed while reading"));
-        }
-        return Ok(cached.tail_start);
+    marker: u8,
+) -> io::Result<bool> {
+    #[derive(Clone, Copy)]
+    enum ScanState {
+        LineStart,
+        AfterMarker,
+        Digits,
+        AfterCr,
+        SkipLine,
     }
-    let tail_start = scan()?;
-    let mut cache = BASH_TAIL_STARTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|cached| {
-        cached.path != path
-            || (cached.stamp == stamp && (cached.marker != marker || cached.format != format))
-    });
-    cache.push_front(BashTailStart {
-        path: path.to_owned(),
-        stamp,
-        marker,
-        format,
-        tail_start,
-    });
-    cache.truncate(16);
-    Ok(tail_start)
+
+    if offset > MAX_BASH_PREFIX_SCAN_BYTES {
+        return Ok(true);
+    }
+    file.rewind()?;
+    let mut remaining = offset;
+    let mut buffer = [0u8; 8192];
+    let mut state = ScanState::LineStart;
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
+        let read = match file.read(&mut buffer[..to_read]) {
+            Ok(0) => return Ok(true),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        remaining -= read as u64;
+        for &byte in &buffer[..read] {
+            state = match state {
+                ScanState::LineStart if byte == b'\n' => ScanState::LineStart,
+                ScanState::LineStart if byte == marker => ScanState::AfterMarker,
+                ScanState::LineStart => ScanState::SkipLine,
+                ScanState::AfterMarker if byte.is_ascii_digit() => ScanState::Digits,
+                ScanState::AfterMarker if byte == b'\n' => ScanState::LineStart,
+                ScanState::AfterMarker => ScanState::SkipLine,
+                ScanState::Digits if byte.is_ascii_digit() => ScanState::Digits,
+                ScanState::Digits if byte == b'\r' => ScanState::AfterCr,
+                ScanState::Digits if byte == b'\n' => return Ok(true),
+                ScanState::Digits => ScanState::SkipLine,
+                ScanState::AfterCr if byte == b'\n' => return Ok(true),
+                ScanState::AfterCr => ScanState::SkipLine,
+                ScanState::SkipLine if byte == b'\n' => ScanState::LineStart,
+                ScanState::SkipLine => ScanState::SkipLine,
+            };
+        }
+    }
+    Ok(false)
 }
 
 fn complete_history_start(
@@ -1048,54 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn cached_bash_tail_offset_rejects_a_shortened_tail() {
-        let path =
-            env::temp_dir().join(format!("term41-bash-shortened-tail-{}", std::process::id()));
-        let prefix = b"#1700000000\n";
-        let tail = b"fragment\n#1700000001\nnext\n";
-        fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
-        let mut file = fs::File::open(&path).unwrap();
-        let stamp = Some(FileStamp::from_file(&file, &file.metadata().unwrap()).unwrap());
-        let options = ShellHistoryOptions::default();
-        let offset = prefix.len() as u64;
-        assert_eq!(
-            cached_bash_tail_start(&path, stamp, &mut file, offset, tail, &options).unwrap(),
-            b"fragment\n".len()
-        );
-        assert!(cached_bash_tail_start(&path, stamp, &mut file, offset, b"x", &options).is_err());
-        drop(file);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn bash_tail_bypasses_cache_when_an_append_changes_the_stamped_length() {
-        use std::io::Write as _;
-
-        let path = env::temp_dir().join(format!("term41-bash-growing-tail-{}", std::process::id()));
-        fs::File::create(&path)
-            .unwrap()
-            .set_len(MAX_HISTORY_BYTES)
-            .unwrap();
-        let file = fs::File::open(&path).unwrap();
-        let before_append = file.metadata().unwrap();
-
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(b"next\n")
-            .unwrap();
-        let stale_stamp = bash_tail_stamp(&file, &before_append);
-        let current_stamp = bash_tail_stamp(&file, &file.metadata().unwrap());
-        drop(file);
-        fs::remove_file(path).unwrap();
-
-        assert!(stale_stamp.is_none());
-        assert_eq!(current_stamp.unwrap().byte_len(), MAX_HISTORY_BYTES + 5);
-    }
-
-    #[test]
     fn capped_history_drops_multiline_fragments_but_keeps_plain_bash_lines() {
         let path = env::temp_dir().join(format!("term41-history-tail-{}", std::process::id()));
         for (provider, head, tail, expected) in [
@@ -1103,26 +1032,26 @@ mod tests {
                 ShellHistorySource::Bash,
                 "#1700000000\nif ",
                 "\nfi\n#1700000001\nnext\n",
-                "#1700000001\nnext\n",
+                &["next"][..],
             ),
-            (ShellHistorySource::Bash, "echo ", "\nnext\n", "next\n"),
+            (ShellHistorySource::Bash, "echo ", "\nnext\n", &["next"][..]),
             (
                 ShellHistorySource::Bash,
                 "echo ",
                 "\nplain one\nplain two\n#1700000001\nnext\n",
-                "plain one\nplain two\n#1700000001\nnext\n",
+                &["plain one", "plain two", "next"][..],
             ),
             (
                 ShellHistorySource::Bash,
                 "plain prefix\n#1700000000\nif ",
                 "\nfi\n",
-                "",
+                &[][..],
             ),
             (
                 ShellHistorySource::PowerShell,
                 "echo ",
                 "`\r\n  continued`\r\nlast\r\nnext\r\n",
-                "next\r\n",
+                &["next"][..],
             ),
         ] {
             let mut raw = String::from(head);
@@ -1133,10 +1062,12 @@ mod tests {
                 bash_history_format: BashHistoryFormat::Lines,
                 ..Default::default()
             };
-            assert_eq!(
-                read_history_tail(&path, provider, &options).unwrap(),
-                expected.as_bytes()
-            );
+            let commands: Vec<_> = load_history_file(&path, provider, &options)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.command)
+                .collect();
+            assert_eq!(commands, expected);
         }
         let mut raw = "plain history\n".repeat(400);
         raw.push_str("#1700000000\nif ");
@@ -1152,59 +1083,6 @@ mod tests {
             .unwrap()
             .is_empty()
         );
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn capped_bash_history_recovers_lexical_context_before_accepting_timestamps() {
-        let path = env::temp_dir().join(format!("term41-unframed-history-{}", std::process::id()));
-        let commands = |format| {
-            load_history_file(
-                &path,
-                ShellHistorySource::Bash,
-                &ShellHistoryOptions {
-                    bash_history_format: format,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.command)
-            .collect::<Vec<_>>()
-        };
-        for (start, end) in [
-            ("printf '%s\\n' '", "last'"),
-            (r"printf $'it\'s", "last'"),
-            ("cat <<'EOF'\n", "EOF"),
-            ("cat <<$'EOF'\n", "EOF"),
-            ("if false; then\n", "fi"),
-            ("for x in a b; {\n", "}"),
-            (r#"printf '%s\n' "$(printf '%s' "first"#, r#"last")""#),
-            (r#"printf '%s\n' "${x:-"first"#, r#"last"}""#),
-        ] {
-            let mut raw = b"#1699999999\n".to_vec();
-            raw.extend_from_slice(start.as_bytes());
-            raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
-            raw.extend_from_slice(b"\n#1700000000\necho payload\n#1700000001\n");
-            raw.extend_from_slice(end.as_bytes());
-            raw.push(b'\n');
-            fs::write(&path, &raw).unwrap();
-            assert!(commands(BashHistoryFormat::Unframed).is_empty());
-            assert!(commands(BashHistoryFormat::Timestamped).is_empty());
-            assert!(commands(BashHistoryFormat::Lines).is_empty());
-
-            raw.extend_from_slice(b"#1700000002\necho real\n#1700000003\necho last\n");
-            fs::write(&path, raw).unwrap();
-            assert_eq!(commands(BashHistoryFormat::Unframed), ["echo real"]);
-            assert_eq!(
-                commands(BashHistoryFormat::Timestamped),
-                ["echo real", "echo last"]
-            );
-            assert_eq!(
-                commands(BashHistoryFormat::Lines),
-                ["echo real", "echo last"]
-            );
-        }
         fs::remove_file(path).unwrap();
     }
 
@@ -1235,77 +1113,6 @@ mod tests {
             ["printf 'unfinished", "echo old #", "echo next", "echo last"]
         );
         assert_eq!(capped, uncapped[2..]);
-    }
-
-    #[test]
-    fn capped_bash_history_does_not_recover_context_beyond_scan_limits() {
-        let path =
-            env::temp_dir().join(format!("term41-history-scan-limit-{}", std::process::id()));
-        // A sparse prefix makes the first line exceed 8 MiB or puts the
-        // first complete line of the tail beyond the 64 MiB prefix budget.
-        for prefix_len in [2 * MAX_HISTORY_BYTES, MAX_BASH_PREFIX_SCAN_BYTES] {
-            let mut file = fs::File::create(&path).unwrap();
-            file.seek(SeekFrom::Start(prefix_len)).unwrap();
-            io::Write::write_all(
-                &mut file,
-                b"\n#1700000000\necho real\n#1700000001\necho last\n",
-            )
-            .unwrap();
-            drop(file);
-            for format in [BashHistoryFormat::Unframed, BashHistoryFormat::Timestamped] {
-                assert!(
-                    read_history_tail(
-                        &path,
-                        ShellHistorySource::Bash,
-                        &ShellHistoryOptions {
-                            bash_history_format: format,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap()
-                    .is_empty()
-                );
-            }
-        }
-        assert!(
-            read_history_tail(
-                &path,
-                ShellHistorySource::Bash,
-                &ShellHistoryOptions {
-                    bash_history_format: BashHistoryFormat::Lines,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .is_empty()
-        );
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn capped_bash_history_recovers_after_an_array_subscript_in_the_prefix() {
-        let path = env::temp_dir().join(format!("term41-array-history-{}", std::process::id()));
-        let mut raw = b"#1700000001\narr[1<<2]=foo\n#1700000002\n# ".to_vec();
-        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
-        raw.extend_from_slice(b"\n#1700000003\necho next\n#1700000004\necho last\n");
-        fs::write(&path, raw).unwrap();
-        let commands = load_history_file(
-            &path,
-            ShellHistorySource::Bash,
-            &ShellHistoryOptions {
-                bash_history_format: BashHistoryFormat::Timestamped,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        fs::remove_file(path).unwrap();
-        assert_eq!(
-            commands
-                .iter()
-                .map(|entry| entry.command.as_str())
-                .collect::<Vec<_>>(),
-            ["echo next", "echo last"]
-        );
     }
 
     #[test]
