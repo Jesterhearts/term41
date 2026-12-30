@@ -7,7 +7,6 @@ use crate::Viewport;
 use crate::charset;
 use crate::conformance;
 use crate::control::ControlState;
-use crate::parser::DsrParameters;
 use crate::parser::QueryReport;
 use crate::report::write_color_scheme_report;
 use crate::report::write_visibility_report;
@@ -38,15 +37,11 @@ pub(super) fn apply(
         }
         QueryReport::DeviceStatusReport { selector } => {
             let viewport = screen::screen_viewport(screen, viewport);
-            let Ok(selector) = DsrParameters::try_from(selector) else {
-                return;
-            };
-
             match selector {
-                DsrParameters::Ok => {
+                5 => {
                     conformance::write_csi(pending_output, modes.c1_mode, format_args!("0n"));
                 }
-                DsrParameters::Cpr => {
+                6 => {
                     let (row, col) = cursor_report_position(screen, &viewport);
                     conformance::write_csi(
                         pending_output,
@@ -54,6 +49,7 @@ pub(super) fn apply(
                         format_args!("{row};{col}R"),
                     );
                 }
+                _ => {}
             }
         }
         QueryReport::ReportPixelSize => {

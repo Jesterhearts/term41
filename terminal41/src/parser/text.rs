@@ -1,4 +1,3 @@
-use super::AsciiControlBytes;
 use super::clamp_cursor_to_row_width;
 use super::cursor_tab_columns;
 use super::next_tab_stop;
@@ -27,14 +26,8 @@ pub(crate) fn execute_with_scrollback_policy(
     newline_mode: bool,
     preserve_top_origin_scrollback: bool,
 ) {
-    let Ok(byte) = AsciiControlBytes::try_from(byte) else {
-        return;
-    };
-
     match byte {
-        AsciiControlBytes::LineFeed
-        | AsciiControlBytes::VerticalTab
-        | AsciiControlBytes::FormFeed => {
+        b'\n' | 0x0B | 0x0C => {
             advance_line(
                 screen,
                 viewport,
@@ -42,26 +35,20 @@ pub(crate) fn execute_with_scrollback_policy(
                 preserve_top_origin_scrollback,
             );
         }
-        AsciiControlBytes::CarriageReturn => {
+        b'\r' => {
             screen.cursor.col = carriage_return_column(screen);
             screen.last_char = None;
         }
-        AsciiControlBytes::Backspace => super::move_backward(screen, viewport, 1),
-        AsciiControlBytes::HorizontalTab => {
+        0x08 => super::move_backward(screen, viewport, 1),
+        b'\t' => {
             let (_, cols) = cursor_tab_columns(screen, viewport);
             screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
             screen.last_char = None;
         }
-        AsciiControlBytes::ShiftOut => {
-            screen.charset.set_gl(GraphicSetSlot::G1);
-        }
-        AsciiControlBytes::ShiftIn => {
-            screen.charset.set_gl(GraphicSetSlot::G0);
-        }
-        AsciiControlBytes::Bell => {
-            *bell_pending = true;
-        }
-        AsciiControlBytes::Nul => {}
+        0x0E => screen.charset.set_gl(GraphicSetSlot::G1),
+        0x0F => screen.charset.set_gl(GraphicSetSlot::G0),
+        0x07 => *bell_pending = true,
+        _ => {}
     }
 }
 
@@ -158,35 +145,11 @@ mod tests {
     fn execute_bs_saturates_at_zero() {
         let (mut screen, viewport) = setup();
         set_cursor_col(&mut screen, 2);
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Backspace as u8,
-            &mut false,
-            false,
-        );
+        execute(&mut screen, &viewport, 0x08, &mut false, false);
         assert_eq!(screen.cursor.col, 1);
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Backspace as u8,
-            &mut false,
-            false,
-        );
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Backspace as u8,
-            &mut false,
-            false,
-        );
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Backspace as u8,
-            &mut false,
-            false,
-        );
+        execute(&mut screen, &viewport, 0x08, &mut false, false);
+        execute(&mut screen, &viewport, 0x08, &mut false, false);
+        execute(&mut screen, &viewport, 0x08, &mut false, false);
         assert_eq!(screen.cursor.col, 0);
     }
 
@@ -215,13 +178,7 @@ mod tests {
         let mut bell = false;
         set_cursor_col(&mut screen, 3);
         screen.cursor.row = 2;
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Bell as u8,
-            &mut bell,
-            false,
-        );
+        execute(&mut screen, &viewport, 0x07, &mut bell, false);
         assert!(bell);
         assert_eq!(screen.cursor.col, 3);
         assert_eq!(screen.cursor.row, 2);
@@ -232,13 +189,7 @@ mod tests {
         let (mut screen, viewport) = setup();
         set_cursor_col(&mut screen, 3);
         screen.cursor.row = 2;
-        execute(
-            &mut screen,
-            &viewport,
-            AsciiControlBytes::Nul as u8,
-            &mut false,
-            false,
-        );
+        execute(&mut screen, &viewport, 0x00, &mut false, false);
         assert_eq!(screen.cursor.col, 3);
         assert_eq!(screen.cursor.row, 2);
     }

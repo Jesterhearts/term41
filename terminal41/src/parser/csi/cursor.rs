@@ -4,7 +4,6 @@ use crate::control::ControlState;
 use crate::cursor::DecCusr;
 use crate::parser::CursorAction;
 use crate::parser::CursorMove;
-use crate::parser::TabClearMode;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
@@ -42,21 +41,16 @@ pub(super) fn apply(
         CursorAction::PrevPageHome { count } => {
             navigate_page_and_home(screen, &viewport, PageNavigation::Previous(count));
         }
-        CursorAction::TabClear { mode } => {
-            let Ok(mode) = TabClearMode::try_from(mode) else {
-                return;
-            };
-
-            match mode {
-                TabClearMode::Current => {
-                    let col = visible_cursor_column(screen, &viewport) as usize;
-                    if col < screen.tab_stops.len() {
-                        screen.tab_stops[col] = false;
-                    }
+        CursorAction::TabClear { mode } => match mode {
+            0 => {
+                let col = visible_cursor_column(screen, &viewport) as usize;
+                if col < screen.tab_stops.len() {
+                    screen.tab_stops[col] = false;
                 }
-                TabClearMode::All => screen.tab_stops.fill(false),
             }
-        }
+            3 => screen.tab_stops.fill(false),
+            _ => {}
+        },
         CursorAction::SetCursorStyle { style } => {
             if style == 0 {
                 *cursor_style = default_cursor_style;

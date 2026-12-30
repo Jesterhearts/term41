@@ -113,12 +113,7 @@ fn reflow_row(
     // column can now be in a reserved row, even after a hard line break.
     if let Some(index) = first.unwrap_or(dest.row).checked_sub(dest.first_row()) {
         let target = &mut dest.grid.rows[index];
-        target.marks.bookmark |= source.marks.bookmark;
-        if source.marks.prompt_start {
-            target.marks.prompt_start = true;
-            target.marks.authenticated_prompt = source.marks.authenticated_prompt;
-            target.marks.exit_status = source.marks.exit_status;
-        }
+        source.marks.move_line_anchors(&mut target.marks);
     }
     let row_index = dest.row_index();
     let end = &mut dest.grid.rows[row_index];

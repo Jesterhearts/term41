@@ -47,16 +47,19 @@ pub(crate) fn requested_columns(
     }
 }
 
+pub(crate) use self::csi::CsiPlan;
 pub(crate) use self::csi::CsiPreparation;
 pub(crate) use self::csi::apply_repeat;
+pub(crate) use self::csi::apply_sgr;
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
-pub(crate) use self::csi::csi_preparation;
+pub(crate) use self::csi::csi_plan;
 pub(crate) use self::csi::private_modes::set_left_right_margin_mode;
 pub(crate) use self::csi::private_modes::set_national_replacement_mode;
 pub(crate) use self::csi::resize::ResizeAction;
 pub(crate) use self::esc::esc_apply;
 pub(crate) use self::esc::esc_parse;
+pub(crate) use self::esc::esc_search_scope;
 pub(crate) use self::status::execute_status;
 pub(crate) use self::text::execute_with_scrollback_policy;
 
@@ -351,109 +354,6 @@ pub(super) enum ParsedEscAction {
     LockingShiftG3ToGr,
     BackIndex,
     ForwardIndex,
-}
-
-// C0 control bytes (ECMA-48 / ASCII).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum AsciiControlBytes {
-    Nul = 0x00,
-    Bell = 0x07,
-    Backspace = 0x08,
-    HorizontalTab = 0x09,
-    LineFeed = 0x0A,
-    VerticalTab = 0x0B,
-    FormFeed = 0x0C,
-    CarriageReturn = 0x0D,
-    ShiftOut = 0x0E,
-    ShiftIn = 0x0F,
-}
-
-impl TryFrom<u8> for AsciiControlBytes {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0x00 => Ok(Self::Nul),
-            0x07 => Ok(Self::Bell),
-            0x08 => Ok(Self::Backspace),
-            0x09 => Ok(Self::HorizontalTab),
-            0x0A => Ok(Self::LineFeed),
-            0x0B => Ok(Self::VerticalTab),
-            0x0C => Ok(Self::FormFeed),
-            0x0D => Ok(Self::CarriageReturn),
-            0x0E => Ok(Self::ShiftOut),
-            0x0F => Ok(Self::ShiftIn),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-pub enum DsrParameters {
-    Ok = 5,
-    Cpr = 6,
-}
-
-impl TryFrom<u16> for DsrParameters {
-    type Error = ();
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            5 => Ok(Self::Ok),
-            6 => Ok(Self::Cpr),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-pub enum WinManipulationAction {
-    RequestGrid = 8,
-    ReportScreenSize = 19,
-    TitlePush = 22,
-    TitlePop = 23,
-    ReportPixels = 14,
-    ReportCellSize = 16,
-    ReportTextSize = 18,
-}
-
-impl TryFrom<u16> for WinManipulationAction {
-    type Error = ();
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            22 => Ok(Self::TitlePush),
-            23 => Ok(Self::TitlePop),
-            14 => Ok(Self::ReportPixels),
-            16 => Ok(Self::ReportCellSize),
-            18 => Ok(Self::ReportTextSize),
-            8 => Ok(Self::RequestGrid),
-            19 => Ok(Self::ReportScreenSize),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u16)]
-pub enum TabClearMode {
-    Current = 0,
-    All = 3,
-}
-
-impl TryFrom<u16> for TabClearMode {
-    type Error = ();
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Current),
-            3 => Ok(Self::All),
-            _ => Err(()),
-        }
-    }
 }
 
 fn can_negotiate_c1(modes: &TerminalModes) -> bool {

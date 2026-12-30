@@ -23,6 +23,7 @@ use crate::screen::row_display_cols;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 use crate::screen::visible_cursor_column;
+use crate::snapshot_dirty::SearchDirtyScope;
 
 fn parse_vt52_esc(byte: u8) -> Option<ParsedEscAction> {
     let action = match byte {
@@ -99,6 +100,31 @@ fn parse_charset_esc(
         .map_or(ParsedEscAction::Unsupported, |(slot, charset)| {
             ParsedEscAction::DesignateCharset { slot, charset }
         })
+}
+
+pub(crate) fn esc_search_scope(
+    action: &ParsedEscAction,
+    search_rows: SearchDirtyScope,
+) -> SearchDirtyScope {
+    match action {
+        ParsedEscAction::Index | ParsedEscAction::NextLine => search_rows,
+        ParsedEscAction::SaveCursor
+        | ParsedEscAction::RestoreCursor
+        | ParsedEscAction::SetTabStop
+        | ParsedEscAction::EnableApplicationKeypad
+        | ParsedEscAction::DisableApplicationKeypad
+        | ParsedEscAction::DesignateCharset { .. }
+        | ParsedEscAction::UseSevenBitC1Controls
+        | ParsedEscAction::UseEightBitC1Controls
+        | ParsedEscAction::SingleShiftG2
+        | ParsedEscAction::SingleShiftG3
+        | ParsedEscAction::LockingShiftG2ToGl
+        | ParsedEscAction::LockingShiftG3ToGl
+        | ParsedEscAction::LockingShiftG1ToGr
+        | ParsedEscAction::LockingShiftG2ToGr
+        | ParsedEscAction::LockingShiftG3ToGr => SearchDirtyScope::None,
+        _ => SearchDirtyScope::Snapshot,
+    }
 }
 
 pub(crate) fn esc_parse(

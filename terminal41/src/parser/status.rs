@@ -2,7 +2,6 @@ use crate::Screen;
 use crate::charset;
 use crate::color::apply_sgr_groups_with_defaults;
 use crate::control::ControlState;
-use crate::parser::AsciiControlBytes;
 use crate::parser::CursorAction;
 use crate::parser::CursorMove;
 use crate::parser::DecExtension;
@@ -77,21 +76,16 @@ pub(crate) fn execute_status(
     bell_pending: &mut bool,
     newline_mode: bool,
 ) {
-    let Ok(byte) = AsciiControlBytes::try_from(byte) else {
-        return;
-    };
-
     match byte {
-        AsciiControlBytes::Nul => {}
-        AsciiControlBytes::Bell => *bell_pending = true,
-        AsciiControlBytes::Backspace => {
+        0x07 => *bell_pending = true,
+        0x08 => {
             if let Some(status) = status_line_mut(screen) {
                 let last_col = status.row.len().saturating_sub(1);
                 status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
                 status.last_char = None;
             }
         }
-        AsciiControlBytes::HorizontalTab => {
+        b'\t' => {
             if crate::screen::status_line_selected(screen)
                 && let Some(status) = screen.status_line.as_mut()
             {
@@ -100,22 +94,21 @@ pub(crate) fn execute_status(
                 status.last_char = None;
             }
         }
-        AsciiControlBytes::LineFeed
-        | AsciiControlBytes::VerticalTab
-        | AsciiControlBytes::FormFeed => {
+        b'\n' | 0x0B | 0x0C => {
             if newline_mode && let Some(status) = status_line_mut(screen) {
                 status.cursor.col = 0;
                 status.last_char = None;
             }
         }
-        AsciiControlBytes::CarriageReturn => {
+        b'\r' => {
             if let Some(status) = status_line_mut(screen) {
                 status.cursor.col = 0;
                 status.last_char = None;
             }
         }
-        AsciiControlBytes::ShiftOut => screen.charset.set_gl(charset::GraphicSetSlot::G1),
-        AsciiControlBytes::ShiftIn => screen.charset.set_gl(charset::GraphicSetSlot::G0),
+        0x0E => screen.charset.set_gl(charset::GraphicSetSlot::G1),
+        0x0F => screen.charset.set_gl(charset::GraphicSetSlot::G0),
+        _ => {}
     }
 }
 
@@ -155,9 +148,10 @@ pub(crate) fn targets_status(action: &ParsedCsiAction<'_>) -> bool {
 pub(super) fn route_csi(
     state: &mut ControlState<'_>,
     action: &ParsedCsiAction<'_>,
+    targets_status: bool,
 ) -> bool {
     let screen = &mut *state.screens.active;
-    if !crate::screen::status_line_selected(screen) || !targets_status(action) {
+    if !crate::screen::status_line_selected(screen) || !targets_status {
         return false;
     }
     let Some(status) = status_line_mut(screen) else {

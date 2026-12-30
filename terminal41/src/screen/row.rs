@@ -172,6 +172,18 @@ impl RowMarks {
         }
     }
 
+    pub(super) fn move_line_anchors(
+        &mut self,
+        destination: &mut Self,
+    ) {
+        destination.bookmark |= std::mem::take(&mut self.bookmark);
+        if std::mem::take(&mut self.prompt_start) {
+            destination.prompt_start = true;
+            destination.authenticated_prompt = self.authenticated_prompt.take();
+            destination.exit_status = self.exit_status.take();
+        }
+    }
+
     pub(super) fn move_range(
         &mut self,
         destination: &mut Self,
@@ -180,12 +192,7 @@ impl RowMarks {
         consumed: bool,
     ) {
         if source.start == 0 && (!source.is_empty() || consumed) {
-            destination.bookmark |= std::mem::take(&mut self.bookmark);
-            if std::mem::take(&mut self.prompt_start) {
-                destination.prompt_start = true;
-                destination.authenticated_prompt = self.authenticated_prompt.take();
-                destination.exit_status = self.exit_status.take();
-            }
+            self.move_line_anchors(destination);
         }
         let map = |col: u32| {
             let col = col as usize;

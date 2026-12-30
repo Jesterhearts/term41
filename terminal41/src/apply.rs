@@ -13,12 +13,12 @@ use crate::osc::SplitOscRevisions;
 use crate::osc::shell_integration;
 use crate::osc::shell_integration::VscodeMetadataRevision;
 use crate::parser::BorrowedParams;
+use crate::parser::CsiPlan;
 use crate::parser::CsiPreparation;
-use crate::parser::DecExtension;
 use crate::parser::ModeAction;
 use crate::parser::ParsedCsiAction;
-use crate::parser::ScreenEdit;
-use crate::parser::csi_preparation;
+use crate::parser::csi_plan;
+use crate::parser::esc_search_scope;
 use crate::processing::TerminalAccess;
 use crate::screen;
 use crate::snapshot_dirty;
@@ -83,7 +83,7 @@ enum ScrollbackPreparation {
 }
 
 struct ActionPlan {
-    csi: CsiPreparation,
+    csi: CsiPlan,
     scrollback: ScrollbackPreparation,
     snapshot: SnapshotDirtyScope,
     search: SearchDirtyScope,
@@ -91,40 +91,6 @@ struct ActionPlan {
     clear_history: bool,
     preserve_grapheme: bool,
     check_directory: bool,
-}
-
-fn private_modes_preserve_search(params: &crate::parser::BorrowedParams<'_>) -> bool {
-    params.iter().all(|group| {
-        group
-            .first()
-            .and_then(|&value| PrivateMode::try_from(value).ok())
-            .is_none_or(|mode| {
-                matches!(
-                    mode,
-                    PrivateMode::Dectcem
-                        | PrivateMode::Att610Blink
-                        | PrivateMode::SaveCursor
-                        | PrivateMode::SynchronizedUpdate
-                        | PrivateMode::Decawm
-                        | PrivateMode::Decckm
-                        | PrivateMode::Decom
-                        | PrivateMode::Decnkm
-                        | PrivateMode::Decarm
-                        | PrivateMode::Decscnm
-                        | PrivateMode::Decsclm
-                        | PrivateMode::BracketedPaste
-                        | PrivateMode::FocusReporting
-                        | PrivateMode::X10Mouse
-                        | PrivateMode::NormalMouse
-                        | PrivateMode::ButtonEventMouse
-                        | PrivateMode::AnyEventMouse
-                        | PrivateMode::Utf8Mouse
-                        | PrivateMode::SgrMouse
-                        | PrivateMode::UrxvtMouse
-                        | PrivateMode::SgrPixelsMouse
-                )
-            })
-    })
 }
 
 fn action_plan(
@@ -138,7 +104,7 @@ fn action_plan(
     use dispatch::OscAction;
     use dispatch::TerminalAction;
     let mut plan = ActionPlan {
-        csi: CsiPreparation::None,
+        csi: CsiPlan::default(),
         scrollback: ScrollbackPreparation::Preserve,
         snapshot: All,
         search: SearchDirtyScope::Snapshot,
@@ -203,89 +169,20 @@ fn action_plan(
         }
         TerminalAction::Csi(action) => {
             plan.check_geometry = true;
-            plan.csi = csi_preparation(action);
-            if plan.csi == CsiPreparation::Resize {
+            let can_clear_history = !screen.is_alternate() && !screen::page_memory_active(screen);
+            let csi = csi_plan(action, status, search_rows, can_clear_history);
+            plan.csi = csi;
+            if csi.preparation == CsiPreparation::Resize {
                 plan.scrollback = ScrollbackPreparation::Resize;
             }
-            match action {
-                ParsedCsiAction::Screen(ScreenEdit::SetGraphicsRendition { .. }) => {
-                    plan.preserve_grapheme = true;
-                    plan.snapshot = SnapshotDirtyScope::None;
-                    plan.search = SearchDirtyScope::None;
-                }
-                ParsedCsiAction::Unsupported
-                | ParsedCsiAction::Query(_)
-                | ParsedCsiAction::Extension(DecExtension::ColorStack(
-                    crate::dynamic_color::StackAction::Report,
-                )) => {
-                    plan.snapshot = SnapshotDirtyScope::None;
-                    plan.search = SearchDirtyScope::None;
-                }
-                action if status && crate::parser::status::targets_status(action) => {
-                    plan.snapshot = CursorRows;
-                    plan.search = SearchDirtyScope::None;
-                }
-                ParsedCsiAction::Screen(ScreenEdit::EraseInDisplay { mode: 3 }) => {
-                    plan.clear_history =
-                        !screen.is_alternate() && !screen::page_memory_active(screen);
-                }
-                ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { .. }) => {
-                    plan.search = search_rows
-                }
-                ParsedCsiAction::Screen(
-                    ScreenEdit::EraseInLine { .. }
-                    | ScreenEdit::SelectiveEraseLine { .. }
-                    | ScreenEdit::EraseChars { .. }
-                    | ScreenEdit::DeleteChars { .. }
-                    | ScreenEdit::InsertChars { .. },
-                ) => {
-                    plan.search = SearchDirtyScope::CursorRows;
-                }
-                ParsedCsiAction::Cursor(
-                    crate::parser::CursorAction::MoveCursor(_)
-                    | crate::parser::CursorAction::SaveCursor
-                    | crate::parser::CursorAction::RestoreCursor
-                    | crate::parser::CursorAction::TabClear { .. }
-                    | crate::parser::CursorAction::SetCursorStyle { .. },
-                ) => {
-                    plan.search = SearchDirtyScope::None;
-                }
-                ParsedCsiAction::Mode(
-                    crate::parser::ModeAction::SetPrivateModes { modes, .. }
-                    | crate::parser::ModeAction::SavePrivateModes { modes }
-                    | crate::parser::ModeAction::RestorePrivateModes { modes },
-                ) if private_modes_preserve_search(modes) => {
-                    plan.search = SearchDirtyScope::None;
-                }
-                _ => {}
-            }
+            plan.snapshot = csi.snapshot;
+            plan.search = csi.search;
+            plan.clear_history = csi.clear_history;
+            plan.preserve_grapheme = csi.preserve_grapheme;
         }
-        TerminalAction::Esc(dispatch::EscAction::Parsed(action)) => {
+        TerminalAction::Esc(action) => {
             plan.check_geometry = true;
-            match action {
-                crate::parser::ParsedEscAction::Index
-                | crate::parser::ParsedEscAction::NextLine => {
-                    plan.search = search_rows;
-                }
-                crate::parser::ParsedEscAction::SaveCursor
-                | crate::parser::ParsedEscAction::RestoreCursor
-                | crate::parser::ParsedEscAction::SetTabStop
-                | crate::parser::ParsedEscAction::EnableApplicationKeypad
-                | crate::parser::ParsedEscAction::DisableApplicationKeypad
-                | crate::parser::ParsedEscAction::DesignateCharset { .. }
-                | crate::parser::ParsedEscAction::UseSevenBitC1Controls
-                | crate::parser::ParsedEscAction::UseEightBitC1Controls
-                | crate::parser::ParsedEscAction::SingleShiftG2
-                | crate::parser::ParsedEscAction::SingleShiftG3
-                | crate::parser::ParsedEscAction::LockingShiftG2ToGl
-                | crate::parser::ParsedEscAction::LockingShiftG3ToGl
-                | crate::parser::ParsedEscAction::LockingShiftG1ToGr
-                | crate::parser::ParsedEscAction::LockingShiftG2ToGr
-                | crate::parser::ParsedEscAction::LockingShiftG3ToGr => {
-                    plan.search = SearchDirtyScope::None;
-                }
-                _ => {}
-            }
+            plan.search = esc_search_scope(action, search_rows);
         }
         TerminalAction::Osc(action) => {
             plan.check_directory = true;
@@ -391,6 +288,26 @@ fn apply_action(
     split: Option<&SplitOscRevisions>,
 ) -> dispatch::PendingApplication {
     let (pane, views) = access.parts();
+    // Plain SGR only mutates the active pen and erase defaults without
+    // touching rows, cursor, modes, or dirty baselines.
+    if let Action::CsiDispatch {
+        params,
+        intermediates,
+        action: 'm',
+    } = &action
+        && intermediates.as_slice().is_empty()
+        && !pane.modes.vt52_mode
+        && pane.vt52_cursor_addr == crate::Vt52CursorAddr::Idle
+    {
+        trace!("Classified action: SetGraphicsRendition");
+        crate::parser::apply_sgr(
+            &mut pane.active,
+            &pane.colors.palette,
+            &pane.colors.dec_color,
+            BorrowedParams::from_vte(params),
+        );
+        return dispatch::PendingApplication::None;
+    }
     let trusted_prompt_before = pane.trusted_shell_prompt();
     let action = dispatch::classify_action(
         &pane.modes,
@@ -668,10 +585,6 @@ fn apply_classified(
         }
         dispatch::TerminalAction::Csi(action) => {
             let (pane, views) = access.parts();
-            let assigning_color = matches!(
-                action,
-                ParsedCsiAction::Extension(DecExtension::AssignDecColor { .. })
-            );
             let text_before = pane.colors.dec_color.text;
             let frame_before = pane.colors.dec_color.window_frame;
             let pending = crate::parser::csi_apply(
@@ -680,18 +593,15 @@ fn apply_classified(
                 csi_prep,
                 effects,
             );
-            if assigning_color {
-                baseline.search_scope = SearchDirtyScope::None;
-                if pane.colors.dec_color.text == text_before
-                    && pane.colors.dec_color.window_frame == frame_before
-                {
-                    baseline.dirty_scope = SnapshotDirtyScope::None;
-                }
+            if csi_prep.checks_dec_color_change
+                && pane.colors.dec_color.text == text_before
+                && pane.colors.dec_color.window_frame == frame_before
+            {
+                baseline.dirty_scope = SnapshotDirtyScope::None;
             }
             pending
         }
         dispatch::TerminalAction::Esc(action) => {
-            let dispatch::EscAction::Parsed(action) = action;
             let (pane, views) = access.parts();
             crate::control::apply_esc(pane, views, action, effects)
         }
@@ -763,7 +673,7 @@ fn apply_shell_action(
         pane.settle_scrollback_with_views(views);
     }
     let mut plan = ActionPlan {
-        csi: CsiPreparation::None,
+        csi: CsiPlan::default(),
         scrollback: match marker {
             _ if archive => ScrollbackPreparation::Archive,
             ShellMarker::Lifecycle { .. } => ScrollbackPreparation::Preserve,

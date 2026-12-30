@@ -16,7 +16,6 @@ use crate::parser::ParsedCsiAction;
 use crate::parser::QueryReport;
 use crate::parser::ResetAction;
 use crate::parser::ScreenEdit;
-use crate::parser::WinManipulationAction;
 use crate::parser::status;
 use crate::parser::write::repeat_main_cell;
 use crate::parser::write::repeat_status_cell;
@@ -25,6 +24,8 @@ use crate::screen::visible_cursor_column;
 use crate::screen::{
     self,
 };
+use crate::snapshot_dirty::SearchDirtyScope;
+use crate::snapshot_dirty::SnapshotDirtyScope;
 #[cfg(test)]
 use crate::test_support::TestTerm;
 
@@ -69,48 +70,33 @@ fn parse_main_plain_csi<'a>(
         'n' => ParsedCsiAction::Query(QueryReport::DeviceStatusReport { selector: mode() }),
         't' => {
             let ps = mode();
-            if params.iter().count() <= 1 && valid_page_lines(ps).is_some() {
+            if params.len() <= 1 && valid_page_lines(ps).is_some() {
                 ParsedCsiAction::Resize(ResizeAction::WindowLines(ps))
             } else {
-                let Ok(ps) = WinManipulationAction::try_from(ps) else {
-                    return ParsedCsiAction::Unsupported;
-                };
-
                 match ps {
-                    WinManipulationAction::RequestGrid if params.len() == 3 => {
-                        ParsedCsiAction::Resize(ResizeAction::RequestGrid {
-                            rows: params.group_first(1).unwrap_or(0),
-                            cols: params.group_first(2).unwrap_or(0),
-                        })
-                    }
-                    WinManipulationAction::ReportScreenSize if params.len() == 1 => {
+                    8 if params.len() == 3 => ParsedCsiAction::Resize(ResizeAction::RequestGrid {
+                        rows: params.group_first(1).unwrap_or(0),
+                        cols: params.group_first(2).unwrap_or(0),
+                    }),
+                    14 => ParsedCsiAction::Query(QueryReport::ReportPixelSize),
+                    16 => ParsedCsiAction::Query(QueryReport::ReportCellSize),
+                    18 => ParsedCsiAction::Query(QueryReport::ReportTextSize),
+                    19 if params.len() == 1 => {
                         ParsedCsiAction::Query(QueryReport::ReportScreenSize)
                     }
-                    WinManipulationAction::RequestGrid
-                    | WinManipulationAction::ReportScreenSize => ParsedCsiAction::Unsupported,
-                    WinManipulationAction::TitlePush | WinManipulationAction::TitlePop => {
+                    22 | 23 => {
                         let Some(target) = TitleTarget::parse(params.group_first(1).unwrap_or(0))
                             .filter(|_| params.len() <= 2)
                         else {
                             return ParsedCsiAction::Unsupported;
                         };
-                        ParsedCsiAction::Extension(
-                            if matches!(ps, WinManipulationAction::TitlePush) {
-                                DecExtension::PushTitle(target)
-                            } else {
-                                DecExtension::PopTitle(target)
-                            },
-                        )
+                        ParsedCsiAction::Extension(if ps == 22 {
+                            DecExtension::PushTitle(target)
+                        } else {
+                            DecExtension::PopTitle(target)
+                        })
                     }
-                    WinManipulationAction::ReportPixels => {
-                        ParsedCsiAction::Query(QueryReport::ReportPixelSize)
-                    }
-                    WinManipulationAction::ReportCellSize => {
-                        ParsedCsiAction::Query(QueryReport::ReportCellSize)
-                    }
-                    WinManipulationAction::ReportTextSize => {
-                        ParsedCsiAction::Query(QueryReport::ReportTextSize)
-                    }
+                    _ => ParsedCsiAction::Unsupported,
                 }
             }
         }
@@ -422,11 +408,77 @@ pub(crate) enum CsiPreparation {
     Resize,
 }
 
-pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
+#[derive(Clone, Copy)]
+pub(crate) struct CsiPlan {
+    pub(crate) preparation: CsiPreparation,
+    pub(crate) targets_status: bool,
+    pub(crate) snapshot: SnapshotDirtyScope,
+    pub(crate) search: SearchDirtyScope,
+    pub(crate) clear_history: bool,
+    pub(crate) preserve_grapheme: bool,
+    pub(crate) checks_dec_color_change: bool,
+}
+
+impl Default for CsiPlan {
+    fn default() -> Self {
+        Self {
+            preparation: CsiPreparation::None,
+            targets_status: false,
+            snapshot: SnapshotDirtyScope::All,
+            search: SearchDirtyScope::Snapshot,
+            clear_history: false,
+            preserve_grapheme: false,
+            checks_dec_color_change: false,
+        }
+    }
+}
+
+fn private_modes_preserve_search(params: &BorrowedParams<'_>) -> bool {
+    use mode::PrivateMode;
+    params.iter().all(|group| {
+        group
+            .first()
+            .and_then(|&value| PrivateMode::try_from(value).ok())
+            .is_none_or(|mode| {
+                matches!(
+                    mode,
+                    PrivateMode::Dectcem
+                        | PrivateMode::Att610Blink
+                        | PrivateMode::SaveCursor
+                        | PrivateMode::SynchronizedUpdate
+                        | PrivateMode::Decawm
+                        | PrivateMode::Decckm
+                        | PrivateMode::Decom
+                        | PrivateMode::Decnkm
+                        | PrivateMode::Decarm
+                        | PrivateMode::Decscnm
+                        | PrivateMode::Decsclm
+                        | PrivateMode::BracketedPaste
+                        | PrivateMode::FocusReporting
+                        | PrivateMode::X10Mouse
+                        | PrivateMode::NormalMouse
+                        | PrivateMode::ButtonEventMouse
+                        | PrivateMode::AnyEventMouse
+                        | PrivateMode::Utf8Mouse
+                        | PrivateMode::SgrMouse
+                        | PrivateMode::UrxvtMouse
+                        | PrivateMode::SgrPixelsMouse
+                )
+            })
+    })
+}
+
+pub(crate) fn csi_plan(
+    action: &ParsedCsiAction<'_>,
+    status_selected: bool,
+    search_rows: SearchDirtyScope,
+    can_clear_history: bool,
+) -> CsiPlan {
     use CsiPreparation::CancelWrap;
     use CsiPreparation::None;
     use CsiPreparation::Resize;
-    match action {
+
+    let preparation = match action {
         ParsedCsiAction::Cursor(CursorAction::MoveCursor(CursorMove::Backward(_))) => None,
         ParsedCsiAction::Cursor(CursorAction::MoveCursor(_)) => CancelWrap,
         ParsedCsiAction::Screen(edit) if screen_edit::cancels_wrap(edit) => CancelWrap,
@@ -441,6 +493,90 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
             Resize
         }
         _ => None,
+    };
+    let targets_status = status::targets_status(action);
+    let mut plan = CsiPlan {
+        preparation,
+        targets_status,
+        ..CsiPlan::default()
+    };
+    match action {
+        ParsedCsiAction::Screen(ScreenEdit::SetGraphicsRendition { .. }) => {
+            plan.preserve_grapheme = true;
+            plan.snapshot = SnapshotDirtyScope::None;
+            plan.search = SearchDirtyScope::None;
+        }
+        ParsedCsiAction::Unsupported
+        | ParsedCsiAction::Query(_)
+        | ParsedCsiAction::Extension(DecExtension::ColorStack(
+            crate::dynamic_color::StackAction::Report,
+        )) => {
+            plan.snapshot = SnapshotDirtyScope::None;
+            plan.search = SearchDirtyScope::None;
+        }
+        _ if status_selected && targets_status => {
+            plan.snapshot = SnapshotDirtyScope::CursorRows;
+            plan.search = SearchDirtyScope::None;
+        }
+        ParsedCsiAction::Screen(ScreenEdit::EraseInDisplay { mode: 3 }) => {
+            plan.clear_history = can_clear_history;
+        }
+        ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { .. }) => {
+            plan.search = search_rows;
+        }
+        ParsedCsiAction::Screen(
+            ScreenEdit::EraseInLine { .. }
+            | ScreenEdit::SelectiveEraseLine { .. }
+            | ScreenEdit::EraseChars { .. }
+            | ScreenEdit::DeleteChars { .. }
+            | ScreenEdit::InsertChars { .. },
+        ) => {
+            plan.search = SearchDirtyScope::CursorRows;
+        }
+        ParsedCsiAction::Cursor(
+            CursorAction::MoveCursor(_)
+            | CursorAction::SaveCursor
+            | CursorAction::RestoreCursor
+            | CursorAction::TabClear { .. }
+            | CursorAction::SetCursorStyle { .. },
+        ) => {
+            plan.search = SearchDirtyScope::None;
+        }
+        ParsedCsiAction::Mode(
+            ModeAction::SetPrivateModes { modes, .. }
+            | ModeAction::SavePrivateModes { modes }
+            | ModeAction::RestorePrivateModes { modes },
+        ) if private_modes_preserve_search(modes) => {
+            plan.search = SearchDirtyScope::None;
+        }
+        ParsedCsiAction::Extension(DecExtension::AssignDecColor { .. }) => {
+            plan.search = SearchDirtyScope::None;
+            plan.checks_dec_color_change = true;
+        }
+        _ => {}
+    }
+    plan
+}
+
+pub(crate) fn apply_sgr(
+    screen: &mut crate::Screen,
+    palette: &config41::ColorPalette,
+    dec_color: &crate::DecColorState,
+    params: BorrowedParams<'_>,
+) {
+    if screen::status_line_selected(screen) {
+        if let Some(status) = status::status_line_mut(screen) {
+            let defaults = (palette.status_line_fg(), palette.status_line_bg());
+            crate::color::apply_sgr_groups_with_defaults(
+                &mut status.pen,
+                params,
+                palette,
+                defaults,
+            );
+        }
+    } else {
+        crate::color::apply_sgr_groups(&mut screen.pen, params, palette);
+        crate::screen::palette_sync::sync_screen_erase_defaults(screen, dec_color);
     }
 }
 
@@ -476,7 +612,7 @@ pub(crate) fn apply_repeat(
 pub(crate) fn csi_apply(
     mut state: ControlState<'_>,
     action: ParsedCsiAction<'_>,
-    preparation: CsiPreparation,
+    plan: CsiPlan,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
     if let ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar { count }) = action {
@@ -485,10 +621,10 @@ pub(crate) fn csi_apply(
             remaining: count.max(1),
         };
     }
-    if status::route_csi(&mut state, &action) {
+    if status::route_csi(&mut state, &action, plan.targets_status) {
         return PendingApplication::None;
     }
-    if preparation == CsiPreparation::CancelWrap {
+    if plan.preparation == CsiPreparation::CancelWrap {
         let screen = &mut *state.screens.active;
         screen.cursor.col = visible_cursor_column(screen, state.screens.viewport);
         screen.last_char = None;

@@ -51,29 +51,6 @@ impl PenState {
 /// Offset from a standard ANSI color (0..=7) to its bright variant (8..=15).
 const BRIGHT_OFFSET: u8 = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
-enum SgrExt {
-    /// SGR 38/48 subtype: indexed color (`;5;N`).
-    Indexed = 5,
-    /// SGR 38/48 subtype: direct RGB color (`;2;R;G;B`).
-    Rgb = 2,
-}
-
-impl TryFrom<u16> for SgrExt {
-    type Error = ();
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            5 => Ok(Self::Indexed),
-            2 => Ok(Self::Rgb),
-            _ => Err(()),
-        }
-    }
-}
-
-// -- SGR attribute selectors (CSI Ps m) ---------------------------------------
-
 const SGR_FG_START: u16 = 30;
 const SGR_FG_END: u16 = 37;
 const SGR_BG_START: u16 = 40;
@@ -82,82 +59,6 @@ const SGR_BRIGHT_FG_START: u16 = 90;
 const SGR_BRIGHT_FG_END: u16 = 97;
 const SGR_BRIGHT_BG_START: u16 = 100;
 const SGR_BRIGHT_BG_END: u16 = 107;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
-enum SgrAction {
-    Reset = 0,
-    Bold = 1,
-    Dim = 2,
-    Italic = 3,
-    Underline = 4,
-    Blink = 5,
-    RapidBlink = 6,
-    Reverse = 7,
-    Hidden = 8,
-    Strikethrough = 9,
-    DoubleUnderline = 21,
-    /// SGR 22 resets both bold and faint per ECMA-48.
-    ResetIntensity = 22,
-    ResetItalic = 23,
-    ResetUnderline = 24,
-    ResetBlink = 25,
-    ResetReverse = 27,
-    ResetHidden = 28,
-    ResetStrikethrough = 29,
-    FgRange(u16) = SGR_FG_START,
-    FgExtended = 38,
-    FgDefault = 39,
-    BgRange(u16) = SGR_BG_START,
-    BgExtended = 48,
-    BgDefault = 49,
-    Overline = 53,
-    ResetOverline = 55,
-    UnderlineColor = 58,
-    ResetUnderlineColor = 59,
-    BrightFgRange(u16) = SGR_BRIGHT_FG_START,
-    BrightBgRange(u16) = SGR_BRIGHT_BG_START,
-}
-
-impl TryFrom<u16> for SgrAction {
-    type Error = ();
-
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Reset),
-            1 => Ok(Self::Bold),
-            2 => Ok(Self::Dim),
-            3 => Ok(Self::Italic),
-            4 => Ok(Self::Underline),
-            5 => Ok(Self::Blink),
-            6 => Ok(Self::RapidBlink),
-            7 => Ok(Self::Reverse),
-            8 => Ok(Self::Hidden),
-            9 => Ok(Self::Strikethrough),
-            21 => Ok(Self::DoubleUnderline),
-            22 => Ok(Self::ResetIntensity),
-            23 => Ok(Self::ResetItalic),
-            24 => Ok(Self::ResetUnderline),
-            25 => Ok(Self::ResetBlink),
-            27 => Ok(Self::ResetReverse),
-            28 => Ok(Self::ResetHidden),
-            29 => Ok(Self::ResetStrikethrough),
-            n @ SGR_FG_START..=SGR_FG_END => Ok(Self::FgRange(n)),
-            38 => Ok(Self::FgExtended),
-            39 => Ok(Self::FgDefault),
-            n @ SGR_BG_START..=SGR_BG_END => Ok(Self::BgRange(n)),
-            48 => Ok(Self::BgExtended),
-            49 => Ok(Self::BgDefault),
-            53 => Ok(Self::Overline),
-            55 => Ok(Self::ResetOverline),
-            58 => Ok(Self::UnderlineColor),
-            59 => Ok(Self::ResetUnderlineColor),
-            n @ SGR_BRIGHT_FG_START..=SGR_BRIGHT_FG_END => Ok(Self::BrightFgRange(n)),
-            n @ SGR_BRIGHT_BG_START..=SGR_BRIGHT_BG_END => Ok(Self::BrightBgRange(n)),
-            _ => Err(()),
-        }
-    }
-}
 
 /// Look up a 256-color palette index.
 pub(super) fn palette_color(
@@ -215,15 +116,13 @@ pub(super) fn apply_sgr_groups_with_defaults(
     let mut i = 0;
     while i < groups.len() {
         let g = &groups[i];
-        if let Some(&code) = g.first()
-            && let Ok(action) = SgrAction::try_from(code)
-        {
-            match action {
-                SgrAction::Reset => reset_all(pen, defaults),
-                SgrAction::Bold => pen.attrs.insert(CellAttrs::BOLD),
-                SgrAction::Dim => pen.attrs.insert(CellAttrs::DIM),
-                SgrAction::Italic => pen.attrs.insert(CellAttrs::ITALIC),
-                SgrAction::Underline => {
+        if let Some(&code) = g.first() {
+            match code {
+                0 => reset_all(pen, defaults),
+                1 => pen.attrs.insert(CellAttrs::BOLD),
+                2 => pen.attrs.insert(CellAttrs::DIM),
+                3 => pen.attrs.insert(CellAttrs::ITALIC),
+                4 => {
                     // Sub-parameter determines style: bare `4` or `4:1` =
                     // single, `4:0` = none, `4:2` = double,
                     // `4:3` = curly, etc.
@@ -231,78 +130,75 @@ pub(super) fn apply_sgr_groups_with_defaults(
                     pen.attrs &= !CellAttrs::UNDERLINE_MASK;
                     pen.attrs.insert(CellAttrs::underline_from_sgr(sub));
                 }
-                SgrAction::Blink => pen.attrs.insert(CellAttrs::BLINK),
-                SgrAction::RapidBlink => pen.attrs.insert(CellAttrs::RAPID_BLINK),
-                SgrAction::Reverse => pen.attrs.insert(CellAttrs::REVERSE),
-                SgrAction::Hidden => pen.attrs.insert(CellAttrs::HIDDEN),
-                SgrAction::Strikethrough => pen.attrs.insert(CellAttrs::STRIKETHROUGH),
-                SgrAction::DoubleUnderline => {
+                5 => pen.attrs.insert(CellAttrs::BLINK),
+                6 => pen.attrs.insert(CellAttrs::RAPID_BLINK),
+                7 => pen.attrs.insert(CellAttrs::REVERSE),
+                8 => pen.attrs.insert(CellAttrs::HIDDEN),
+                9 => pen.attrs.insert(CellAttrs::STRIKETHROUGH),
+                21 => {
                     pen.attrs &= !CellAttrs::UNDERLINE_MASK;
                     pen.attrs.insert(CellAttrs::DOUBLE_UNDERLINE);
                 }
-                SgrAction::ResetIntensity => pen.attrs.remove(CellAttrs::BOLD | CellAttrs::DIM),
-                SgrAction::ResetItalic => pen.attrs.remove(CellAttrs::ITALIC),
-                SgrAction::ResetUnderline => {
-                    pen.attrs &= !CellAttrs::UNDERLINE_MASK;
-                }
-                SgrAction::ResetBlink => {
-                    pen.attrs.remove(CellAttrs::BLINK | CellAttrs::RAPID_BLINK)
-                }
-                SgrAction::ResetReverse => pen.attrs.remove(CellAttrs::REVERSE),
-                SgrAction::ResetHidden => pen.attrs.remove(CellAttrs::HIDDEN),
-                SgrAction::ResetStrikethrough => pen.attrs.remove(CellAttrs::STRIKETHROUGH),
-                SgrAction::Overline => pen.attrs.insert(CellAttrs::OVERLINE),
-                SgrAction::ResetOverline => pen.attrs.remove(CellAttrs::OVERLINE),
-                SgrAction::FgRange(n) => {
+                22 => pen.attrs.remove(CellAttrs::BOLD | CellAttrs::DIM),
+                23 => pen.attrs.remove(CellAttrs::ITALIC),
+                24 => pen.attrs &= !CellAttrs::UNDERLINE_MASK,
+                25 => pen.attrs.remove(CellAttrs::BLINK | CellAttrs::RAPID_BLINK),
+                27 => pen.attrs.remove(CellAttrs::REVERSE),
+                28 => pen.attrs.remove(CellAttrs::HIDDEN),
+                29 => pen.attrs.remove(CellAttrs::STRIKETHROUGH),
+                53 => pen.attrs.insert(CellAttrs::OVERLINE),
+                55 => pen.attrs.remove(CellAttrs::OVERLINE),
+                n @ SGR_FG_START..=SGR_FG_END => {
                     let index = (n - SGR_FG_START) as u8;
                     pen.fg = palette_color(palette, index);
                     pen.fg_index = ColorSource::Indexed(index);
                 }
-                SgrAction::FgExtended => {
+                38 => {
                     if let Some(color) = parse_extended_color(groups, g, &mut i, palette) {
                         pen.fg = color.value;
                         pen.fg_index = color.index;
                     }
                 }
-                SgrAction::FgDefault => {
+                39 => {
                     pen.fg = defaults.0;
                     pen.fg_index = ColorSource::Default;
                 }
-                SgrAction::BgRange(n) => {
+                n @ SGR_BG_START..=SGR_BG_END => {
                     let index = (n - SGR_BG_START) as u8;
                     pen.bg = palette_color(palette, index);
                     pen.bg_index = ColorSource::Indexed(index);
                 }
-                SgrAction::BgExtended => {
+                48 => {
                     if let Some(color) = parse_extended_color(groups, g, &mut i, palette) {
                         pen.bg = color.value;
                         pen.bg_index = color.index;
                     }
                 }
-                SgrAction::BgDefault => {
+                49 => {
                     pen.bg = defaults.1;
                     pen.bg_index = ColorSource::Default;
                 }
-                SgrAction::UnderlineColor => {
+                58 => {
                     if let Some(color) = parse_extended_color(groups, g, &mut i, palette) {
                         pen.underline_color = Some(color.value);
                         pen.underline_index = color.index;
                     }
                 }
-                SgrAction::ResetUnderlineColor => {
+                59 => {
                     pen.underline_color = None;
                     pen.underline_index = ColorSource::Direct;
                 }
-                SgrAction::BrightFgRange(n) => {
+                n @ SGR_BRIGHT_FG_START..=SGR_BRIGHT_FG_END => {
                     let index = (n - SGR_BRIGHT_FG_START) as u8 + BRIGHT_OFFSET;
                     pen.fg = palette_color(palette, index);
                     pen.fg_index = ColorSource::Indexed(index);
                 }
-                SgrAction::BrightBgRange(n) => {
+                n @ SGR_BRIGHT_BG_START..=SGR_BRIGHT_BG_END => {
                     let index = (n - SGR_BRIGHT_BG_START) as u8 + BRIGHT_OFFSET;
                     pen.bg = palette_color(palette, index);
                     pen.bg_index = ColorSource::Indexed(index);
                 }
+                _ => {}
             }
         }
         i += 1;
@@ -337,24 +233,24 @@ fn parse_extended_color(
     palette: &ColorPalette,
 ) -> Option<ParsedColor> {
     if let [_, mode, values @ ..] = group {
-        let ext = SgrExt::try_from(*mode).ok()?;
         // The full form is `2:CS:R:G:B`; the shorter form omits CS.
-        let values = if ext == SgrExt::Rgb && values.len() >= 4 {
+        let values = if *mode == 2 && values.len() >= 4 {
             &values[1..]
         } else {
             values
         };
-        return decode_extended_color(ext, values, palette);
+        return decode_extended_color(*mode, values, palette);
     }
 
     let start = *i + 1;
     if start >= groups.len() {
         return None;
     }
-    let ext = SgrExt::try_from(*groups[start].first()?).ok()?;
-    let count = match ext {
-        SgrExt::Indexed => 1,
-        SgrExt::Rgb => 3,
+    let mode = *groups[start].first()?;
+    let count = match mode {
+        5 => 1,
+        2 => 3,
+        _ => return None,
     };
     let end = start + count;
     // Consume recognized parameters even when the color is incomplete.
@@ -367,27 +263,28 @@ fn parse_extended_color(
     for (offset, value) in values[..count].iter_mut().enumerate() {
         *value = *groups[start + 1 + offset].first()?;
     }
-    decode_extended_color(ext, &values[..count], palette)
+    decode_extended_color(mode, &values[..count], palette)
 }
 
 fn decode_extended_color(
-    ext: SgrExt,
+    mode: u16,
     values: &[u16],
     palette: &ColorPalette,
 ) -> Option<ParsedColor> {
     let byte = |i| u8::try_from(*values.get(i)?).ok();
-    match ext {
-        SgrExt::Indexed => {
+    match mode {
+        5 => {
             let index = byte(0)?;
             Some(ParsedColor {
                 value: palette_color(palette, index),
                 index: ColorSource::Indexed(index),
             })
         }
-        SgrExt::Rgb => Some(ParsedColor {
+        2 => Some(ParsedColor {
             value: Srgb::new(byte(0)?, byte(1)?, byte(2)?),
             index: ColorSource::Direct,
         }),
+        _ => None,
     }
 }
 

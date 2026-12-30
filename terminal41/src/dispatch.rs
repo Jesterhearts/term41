@@ -29,7 +29,7 @@ pub(super) enum TerminalAction<'a> {
     Basic(BasicAction<'a>),
     Vt52(Vt52Action<'a>),
     Csi(ParsedCsiAction<'a>),
-    Esc(EscAction),
+    Esc(ParsedEscAction),
     Osc(OscAction<'a>),
     Apc(ApcAction),
 }
@@ -52,11 +52,6 @@ pub(super) enum Vt52Action<'a> {
         trailing_ascii: &'a [u8],
         grapheme_mode: bool,
     },
-}
-
-#[derive(Debug)]
-pub(super) enum EscAction {
-    Parsed(ParsedEscAction),
 }
 
 pub(super) enum OscAction<'a> {
@@ -164,7 +159,7 @@ where
         Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text.clone())),
         Action::Print8Bit(byte) => TerminalAction::Basic(BasicAction::Print8Bit(*byte)),
         Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D | 0x8E | 0x8F)) if !modes.vt52_mode => {
-            TerminalAction::Esc(EscAction::Parsed(esc_parse(modes, drcs, &[], *byte - 0x40)))
+            TerminalAction::Esc(esc_parse(modes, drcs, &[], *byte - 0x40))
         }
         Action::Execute(byte) => TerminalAction::Basic(BasicAction::Execute(*byte)),
         Action::CsiDispatch {
@@ -175,12 +170,7 @@ where
         Action::EscDispatch {
             intermediates,
             byte,
-        } => TerminalAction::Esc(EscAction::Parsed(esc_parse(
-            modes,
-            drcs,
-            intermediates.as_slice(),
-            *byte,
-        ))),
+        } => TerminalAction::Esc(esc_parse(modes, drcs, intermediates.as_slice(), *byte)),
         Action::OscDispatch(data, terminator) => {
             TerminalAction::Osc(classify_osc_action(data, *terminator))
         }
@@ -620,7 +610,7 @@ mod tests {
         let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &mut action);
         assert!(matches!(
             classified,
-            TerminalAction::Esc(EscAction::Parsed(ParsedEscAction::HardReset))
+            TerminalAction::Esc(ParsedEscAction::HardReset)
         ));
     }
 }
