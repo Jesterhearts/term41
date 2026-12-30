@@ -11,6 +11,15 @@
 //! the watched directories, rather than through the watched config, script, or
 //! catalog path itself) are not observed automatically, and Linux startup or
 //! rescan reads do not take a kernel read lease against concurrent writers.
+//!
+//! Design note (single watcher): External script and completion catalog
+//! directories share the single `RecommendedWatcher` on the `config-watcher`
+//! thread with external config symlink directories, rather than running a
+//! dedicated second watcher thread with asynchronous watch-handoff state.
+//! This removes a second OS thread, a second `notify` backend, and
+//! cross-watcher handoff races; as an accepted tradeoff, watching a directory
+//! on a stalled remote filesystem can delay config watch events until the OS
+//! watch call returns (matching external config symlink directories).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -38,7 +47,6 @@ use crate::schema::ParsedConfig;
 
 mod catalog_events;
 mod catalog_loads;
-mod external_watches;
 mod installation;
 pub(super) mod publication;
 mod script_events;
@@ -54,8 +62,6 @@ use catalog_loads::CatalogResult;
 use catalog_loads::CatalogSink;
 use catalog_loads::has_work;
 use catalog_loads::next_direct_result;
-use external_watches::DirectoryUpdateResult;
-use external_watches::ExternalWatches;
 pub use installation::ConfigChange;
 use installation::ConfigLoadError;
 use installation::ConfigObservation;
@@ -64,7 +70,6 @@ use installation::install_config;
 use installation::load_startup_config;
 use publication::ConfigPublication;
 use script_events::ScriptEvents;
-use watch_event::WatchEventImpact;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 use watch_paths::ScriptWatchPaths;
@@ -492,8 +497,6 @@ fn watch_config_dir(
 #[derive(Debug)]
 enum WatchMessage {
     Event(notify::Result<Event>),
-    ExternalDirectoryEvent(notify::Result<Event>),
-    ExternalDirectoriesUpdated(DirectoryUpdateResult),
     Flush(Instant),
     ScriptPaths(ScriptWatchPaths),
     CatalogLoaded(CatalogResult),
@@ -609,13 +612,13 @@ fn refresh_watches(
     watcher: &mut RecommendedWatcher,
     config_path: &Path,
     current: &ConfigRuntime,
-) {
+) -> BTreeSet<PathBuf> {
     let config = current.published.load();
     paths.refresh(
         watcher,
         config_path,
         Some(&config.command_editor.completion_files),
-    );
+    )
 }
 
 fn restore_dir_watch(
@@ -667,7 +670,6 @@ struct WatcherState {
     watcher: RecommendedWatcher,
     events: WatchEvents,
     paths: WatchPaths,
-    external_watches: ExternalWatches,
     loads: CatalogLoads,
     publication: ConfigPublication,
     catalogs: CompletionCatalogs,
@@ -692,7 +694,6 @@ fn initialize_watcher(
         watcher,
         events,
         paths,
-        external_watches: ExternalWatches::default(),
         loads,
         publication: ConfigPublication::new(startup_retry),
         catalogs: CompletionCatalogs::default(),
@@ -722,7 +723,6 @@ fn watch_config_events(
     let startup_retry = startup.as_ref().is_some_and(|startup| startup.retry);
     let mut state = initialize_watcher(watcher, events, paths, current, startup_retry);
     refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
-    update_external_watches(&mut state, config_path, current);
     if let Some(startup) = &startup {
         if startup.file_changed(config_path) {
             state.publication.catch_up(Instant::now() + WATCH_DEBOUNCE);
@@ -732,22 +732,7 @@ fn watch_config_events(
         on_change(ConfigChange::SCRIPTS);
     }
     loop {
-        state.external_watches.start_pending(&state.events);
-        state.loads.set_awaiting_directories(
-            state
-                .paths
-                .completions
-                .iter()
-                .filter(|(_, watched)| state.external_watches.awaiting(&watched.directories))
-                .map(|(path, _)| path.clone())
-                .collect(),
-        );
-        if state.script_scan.catch_up
-            && !state.script_scan.requested
-            && !state.script_scan.running
-            && !state
-                .external_watches
-                .awaiting(&state.paths.scripts.directories)
+        if state.script_scan.catch_up && !state.script_scan.requested && !state.script_scan.running
         {
             state.script_scan.catch_up = false;
             on_change(ConfigChange::SCRIPTS);
@@ -776,20 +761,10 @@ fn watch_config_events(
                 handle_fs_event(&mut state, config_path, base, &scripts_dir, current, event)
             }
             Ok(WatchMessage::Event(Err(error))) => warn!("config watcher error: {error}"),
-            Ok(WatchMessage::ExternalDirectoryEvent(Ok(event))) => {
-                handle_external_directory_event(&mut state, config_path, base, &scripts_dir, event);
-            }
-            Ok(WatchMessage::ExternalDirectoryEvent(Err(error))) => {
-                warn!("external directory watcher error: {error}");
-            }
-            Ok(WatchMessage::ExternalDirectoriesUpdated(result)) => {
-                finish_external_directory_update(&mut state, current, result);
-            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(WatchMessage::ScriptPaths(resolved)) => {
-                state.script_scan.catch_up |=
-                    apply_script_paths(&mut state, config_path, &scripts_dir, current, resolved);
+                apply_script_paths(&mut state, config_path, &scripts_dir, current, resolved);
             }
             Ok(WatchMessage::CatalogLoaded(result)) => {
                 if handle_catalog_result(&mut state, config_path, current, result) {
@@ -805,53 +780,36 @@ fn watch_config_events(
     }
 }
 
-fn update_external_watches(
-    state: &mut WatcherState,
-    config_path: &Path,
-    current: &ConfigRuntime,
-) {
-    let handoffs = state
-        .external_watches
-        .update(state.paths.external_file_directories(config_path));
-    // The receiving watch may miss a save that the retiring watch queued.
-    reload_catalogs_in_directories(state, current, &handoffs);
-}
-
-fn finish_external_directory_update(
+fn catch_up_newly_watched_dirs(
     state: &mut WatcherState,
     current: &ConfigRuntime,
-    result: DirectoryUpdateResult,
+    added: &BTreeSet<PathBuf>,
+    skip_catalog: Option<&Path>,
 ) {
-    let added = state.external_watches.finish(result);
-    // Re-resolve after attachment so replacements before registration are
-    // visible even if the original read or scan has already finished.
+    if added.is_empty() {
+        return;
+    }
+    // Re-resolve scripts after attaching a newly watched external directory so
+    // any symlink retargeted between resolve and watch attachment is picked up.
     if !added.is_disjoint(&state.paths.scripts.directories) {
         state.script_scan.requested = true;
         state.script_scan.catch_up = true;
     }
-    reload_catalogs_in_directories(state, current, &added);
-}
-
-fn reload_catalogs_in_directories(
-    state: &mut WatcherState,
-    current: &ConfigRuntime,
-    directories: &BTreeSet<PathBuf>,
-) {
-    if directories.is_empty() {
-        return;
-    }
     let deadline = Instant::now() + WATCH_DEBOUNCE;
     let config = current.published.load();
     for path in &config.command_editor.completion_files {
+        if skip_catalog.is_some_and(|skip| skip == path.as_path()) {
+            continue;
+        }
         if state
             .paths
             .completions
             .get(path)
-            .is_some_and(|watched| !directories.is_disjoint(&watched.directories))
+            .is_some_and(|watched| !added.is_disjoint(&watched.directories))
         {
             state
                 .catalog_events
-                .handoff(&mut state.loads, path, deadline);
+                .schedule_reload(&mut state.loads, path, deadline);
         }
     }
 }
@@ -862,15 +820,19 @@ fn apply_script_paths(
     scripts_dir: &Path,
     current: &ConfigRuntime,
     resolved: ScriptWatchPaths,
-) -> bool {
+) {
     state.script_scan.running = false;
     if state.script_scan.requested {
-        return false;
+        return;
     }
-    let catch_up = resolved.adds_external_paths(&state.paths.scripts, scripts_dir);
+    if resolved.adds_external_paths(&state.paths.scripts, scripts_dir) {
+        state.script_scan.catch_up = true;
+    }
     state.paths.scripts = resolved;
-    update_external_watches(state, config_path, current);
-    catch_up
+    let added = state
+        .paths
+        .sync_external_dirs(&mut state.watcher, config_path);
+    catch_up_newly_watched_dirs(state, current, &added, None);
 }
 
 fn handle_catalog_result(
@@ -881,8 +843,14 @@ fn handle_catalog_result(
 ) -> bool {
     match state.loads.apply_result(result) {
         CatalogOutcome::Resolved(path, watched) => {
-            state.paths.completions.insert(path, watched);
-            update_external_watches(state, config_path, current);
+            state.paths.completions.insert(path.clone(), watched);
+            let added = state
+                .paths
+                .sync_external_dirs(&mut state.watcher, config_path);
+            // `path` itself transitions immediately to `CatalogWork::Read`;
+            // only schedule catch-up reloads for other catalogs whose watches
+            // just attached (for example, after a transient watch failure).
+            catch_up_newly_watched_dirs(state, current, &added, Some(&path));
         }
         CatalogOutcome::Loaded(path, entries) => {
             state.catalogs.apply(path, entries);
@@ -916,8 +884,8 @@ fn handle_flush(
     let config_changed = change.is_some();
     let scripts_changed = state.script_events.flush(queued_at);
     if config_changed {
-        refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
-        update_external_watches(state, config_path, current);
+        let added = refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
+        catch_up_newly_watched_dirs(state, current, &added, None);
     }
     let config = current.published.load();
     state.catalog_events.flush(
@@ -938,27 +906,14 @@ fn handle_rescan(
     base: &Path,
     current: &ConfigRuntime,
 ) {
-    discard_directory_watches(
-        &mut state.watcher,
-        &mut state.paths.external_config_dirs,
-        |_| true,
-    );
+    discard_directory_watches(&mut state.watcher, &mut state.paths.external_dirs, |_| true);
     if let Some(parent) = base.parent() {
         restore_dir_watch(&mut state.watcher, parent, RecursiveMode::NonRecursive);
     }
     restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
     refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
-    update_external_watches(state, config_path, current);
     let deadline = Instant::now() + WATCH_DEBOUNCE;
     state.publication.rescan(deadline);
-    rescan_scripts_and_catalogs(state, deadline);
-}
-
-fn rescan_scripts_and_catalogs(
-    state: &mut WatcherState,
-    deadline: Instant,
-) {
-    state.external_watches.invalidate(|_| true);
     state.catalog_events.rescan(&mut state.loads, deadline);
     state.script_events.rescan(deadline);
     state.script_scan.requested = true;
@@ -980,14 +935,20 @@ fn handle_fs_event(
     // A replacement can remove paths from the next watch set. Classify
     // relevance and moves against the paths that were already watched.
     let impact = classify_watch_event(&event, &state.paths, config_path, base, scripts_dir);
-    if impact.path_tree_changed {
-        discard_directory_watches(
-            &mut state.watcher,
-            &mut state.paths.external_config_dirs,
-            |dir| event.paths.iter().any(|path| dir.starts_with(path)),
-        );
-    }
-    record_script_and_catalog_events(state, &event, &impact, deadline);
+    let discarded = impact.path_tree_changed
+        && discard_directory_watches(&mut state.watcher, &mut state.paths.external_dirs, |dir| {
+            event.paths.iter().any(|path| dir.starts_with(path))
+        });
+    state.script_scan.requested |= impact.refresh_script_paths;
+    state.catalog_events.record(
+        &mut state.loads,
+        &event,
+        &state.paths.completions,
+        impact.path_tree_changed,
+        impact.data_write,
+        deadline,
+    );
+    state.script_events.record(&event, &impact, deadline);
     // A watch can remain attached to a renamed inode. Restore the parent
     // first so it can report another replacement of the config directory.
     if impact.base_ancestor_changed
@@ -998,49 +959,16 @@ fn handle_fs_event(
     if impact.base_changed {
         restore_dir_watch(&mut state.watcher, base, RecursiveMode::Recursive);
     }
-    if impact.refresh_config_paths {
-        refresh_watches(&mut state.paths, &mut state.watcher, config_path, current);
-        update_external_watches(state, config_path, current);
-    }
+    let added = if impact.refresh_config_paths {
+        refresh_watches(&mut state.paths, &mut state.watcher, config_path, current)
+    } else if discarded {
+        state
+            .paths
+            .sync_external_dirs(&mut state.watcher, config_path)
+    } else {
+        BTreeSet::new()
+    };
+    catch_up_newly_watched_dirs(state, current, &added, None);
 
     record_config_publication(&mut state.publication, deadline, &event, &impact);
-}
-
-fn handle_external_directory_event(
-    state: &mut WatcherState,
-    config_path: &Path,
-    base: &Path,
-    scripts_dir: &Path,
-    event: Event,
-) {
-    let deadline = Instant::now() + WATCH_DEBOUNCE;
-    if event.need_rescan() {
-        rescan_scripts_and_catalogs(state, deadline);
-    } else if state.external_watches.covers_event(&event) {
-        let impact = classify_watch_event(&event, &state.paths, config_path, base, scripts_dir);
-        record_script_and_catalog_events(state, &event, &impact, deadline);
-    }
-}
-
-fn record_script_and_catalog_events(
-    state: &mut WatcherState,
-    event: &Event,
-    impact: &WatchEventImpact,
-    deadline: Instant,
-) {
-    state.script_scan.requested |= impact.refresh_script_paths;
-    if impact.path_tree_changed {
-        state
-            .external_watches
-            .invalidate(|dir| event.paths.iter().any(|path| dir.starts_with(path)));
-    }
-    state.catalog_events.record(
-        &mut state.loads,
-        event,
-        &state.paths.completions,
-        impact.path_tree_changed,
-        impact.data_write,
-        deadline,
-    );
-    state.script_events.record(event, impact, deadline);
 }

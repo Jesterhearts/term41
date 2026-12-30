@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -97,7 +96,6 @@ pub(super) struct CatalogLoads {
     configured: BTreeMap<PathBuf, u64>,
     next_revision: u64,
     running: BTreeMap<PathBuf, PendingCatalog>,
-    awaiting_directories: BTreeSet<PathBuf>,
 }
 
 impl CatalogLoads {
@@ -110,7 +108,6 @@ impl CatalogLoads {
             configured: BTreeMap::new(),
             next_revision: 0,
             running: BTreeMap::new(),
-            awaiting_directories: BTreeSet::new(),
         }
     }
 
@@ -169,13 +166,6 @@ impl CatalogLoads {
         self.retry_deadline()
     }
 
-    pub(super) fn set_awaiting_directories(
-        &mut self,
-        paths: BTreeSet<PathBuf>,
-    ) {
-        self.awaiting_directories = paths;
-    }
-
     #[cfg(test)]
     pub(super) fn take_pending_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.pending).into_keys().collect()
@@ -187,7 +177,7 @@ impl CatalogLoads {
         }
         self.pending
             .iter()
-            .filter(|(path, pending)| self.can_start(path, pending))
+            .filter(|(path, _)| !self.running.contains_key(*path))
             .map(|(_, pending)| pending.ready_at)
             .min()
     }
@@ -197,20 +187,8 @@ impl CatalogLoads {
         now: Instant,
     ) -> Option<PathBuf> {
         self.pending.iter().find_map(|(path, pending)| {
-            (self.can_start(path, pending) && pending.ready_at <= now).then(|| path.clone())
+            (!self.running.contains_key(path) && pending.ready_at <= now).then(|| path.clone())
         })
-    }
-
-    fn can_start(
-        &self,
-        path: &Path,
-        pending: &PendingCatalog,
-    ) -> bool {
-        // Resolve paths independently. Once resolved, wait for their watch
-        // attempts before reading so the first read covers earlier edits.
-        !self.running.contains_key(path)
-            && (matches!(pending.work, CatalogWork::Resolve)
-                || !self.awaiting_directories.contains(path))
     }
 
     pub(super) fn start_pending(
@@ -560,9 +538,8 @@ mod tests {
             (true, false)
         );
         paths.refresh(&mut watcher, &config_path, Some(&files));
-        let directories = paths.external_file_directories(&config_path);
-        assert!(directories.contains(&old.canonicalize().unwrap()));
-        assert!(!directories.contains(&new.canonicalize().unwrap()));
+        assert!(paths.external_dirs.contains(&old.canonicalize().unwrap()));
+        assert!(!paths.external_dirs.contains(&new.canonicalize().unwrap()));
 
         loads.start_pending(&paths.completions, Instant::now(), |_| {
             panic!("must watch the new target before reading")
@@ -572,11 +549,7 @@ mod tests {
             (true, false)
         );
         paths.refresh(&mut watcher, &config_path, Some(&files));
-        assert!(
-            paths
-                .external_file_directories(&config_path)
-                .contains(&new.canonicalize().unwrap())
-        );
+        assert!(paths.external_dirs.contains(&new.canonicalize().unwrap()));
         assert!(catalogs.merge(&files).is_empty());
 
         let new_target = new_target.canonicalize().unwrap();

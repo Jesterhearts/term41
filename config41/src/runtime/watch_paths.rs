@@ -16,7 +16,7 @@ pub(super) struct WatchPaths {
     pub(super) config_links: BTreeSet<PathBuf>,
     pub(super) completions: BTreeMap<PathBuf, CompletionWatchPaths>,
     pub(super) scripts: ScriptWatchPaths,
-    pub(super) external_config_dirs: BTreeSet<PathBuf>,
+    pub(super) external_dirs: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -222,7 +222,7 @@ impl WatchPaths {
         watcher: &mut RecommendedWatcher,
         config_path: &Path,
         files: Option<&[PathBuf]>,
-    ) {
+    ) -> BTreeSet<PathBuf> {
         self.base_target = config_path
             .parent()
             .and_then(|base| base.canonicalize().ok());
@@ -245,28 +245,41 @@ impl WatchPaths {
                     ..Default::default()
                 });
         }
-        self.refresh_config_dirs(watcher, config_path);
+        self.sync_external_dirs(watcher, config_path)
     }
 
-    fn refresh_config_dirs(
+    pub(super) fn sync_external_dirs(
         &mut self,
         watcher: &mut RecommendedWatcher,
         config_path: &Path,
-    ) {
+    ) -> BTreeSet<PathBuf> {
+        let desired = self.desired_external_dirs(config_path);
+        sync_directory_watches(watcher, &mut self.external_dirs, &desired)
+    }
+
+    fn desired_external_dirs(
+        &self,
+        config_path: &Path,
+    ) -> BTreeSet<PathBuf> {
         // Watch directories so atomic replacements still produce events after
         // the original inode is gone. The config directory is already watched
         // recursively.
         let base = config_path.parent();
-        let dirs = watch_directories(
+        watch_directories(
             self.config_target
                 .iter()
                 .chain(&self.config_links)
                 .filter_map(|path| path.parent())
                 .chain(base),
         )
+        .chain(self.scripts.directories.iter().cloned())
+        .chain(
+            self.completions
+                .values()
+                .flat_map(|watched| watched.directories.iter().cloned()),
+        )
         .filter(|dir| !self.config_tree_covers(dir, config_path))
-        .collect();
-        sync_directory_watches(watcher, &mut self.external_config_dirs, &dirs);
+        .collect()
     }
 
     fn config_tree_covers(
@@ -278,26 +291,6 @@ impl WatchPaths {
             .as_ref()
             .is_some_and(|base| dir.starts_with(base))
             || config_path.parent().and_then(Path::parent) == Some(dir)
-    }
-
-    pub(super) fn external_file_directories(
-        &self,
-        config_path: &Path,
-    ) -> BTreeSet<PathBuf> {
-        self.scripts
-            .directories
-            .iter()
-            .chain(
-                self.completions
-                    .values()
-                    .flat_map(|watched| &watched.directories),
-            )
-            .filter(|dir| {
-                !self.config_tree_covers(dir, config_path)
-                    && !self.external_config_dirs.contains(*dir)
-            })
-            .cloned()
-            .collect()
     }
 }
 
@@ -327,7 +320,8 @@ pub(super) fn discard_directory_watches(
     watcher: &mut RecommendedWatcher,
     watched: &mut BTreeSet<PathBuf>,
     discard: impl Fn(&Path) -> bool,
-) {
+) -> bool {
+    let before = watched.len();
     watched.retain(|dir| {
         if discard(dir) {
             let _ = watcher.unwatch(dir);
@@ -336,6 +330,7 @@ pub(super) fn discard_directory_watches(
             true
         }
     });
+    watched.len() != before
 }
 
 pub(super) fn touches_strict_ancestor<'a>(

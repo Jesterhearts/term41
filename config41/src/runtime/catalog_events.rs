@@ -35,12 +35,8 @@ impl CatalogEvents {
     }
 
     /// Schedule a debounced reload for a catalog whose directory watch just
-    /// changed owners or finished attaching. A handoff can drop a retiring
-    /// watcher's `Close(Write)`, so clear `Writing` and let the new watcher's
-    /// debounce window catch either a completed save or further writes.
-    /// Without Linux read leases, a writer paused across a handoff for longer
-    /// than the debounce window matches macOS debounced behavior.
-    pub(super) fn handoff(
+    /// attached (for example, recovering after an earlier watch error).
+    pub(super) fn schedule_reload(
         &mut self,
         loads: &mut CatalogLoads,
         catalog: &Path,

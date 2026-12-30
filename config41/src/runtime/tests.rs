@@ -11,8 +11,6 @@ use notify::EventKind;
 use notify::event::AccessKind;
 #[cfg(target_os = "linux")]
 use notify::event::AccessMode;
-#[cfg(target_os = "linux")]
-use notify::event::CreateKind;
 use notify::event::DataChange;
 use notify::event::ModifyKind;
 use notify::event::RemoveKind;
@@ -527,102 +525,23 @@ fn script_edits_and_deletions_notify_while_watch_path_resolution_is_stalled() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-fn config_reloads_while_an_external_directory_update_is_pending() {
+fn attaching_external_watches_requests_script_rescan_and_catalog_reload() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let base = root.join("config");
     let path = base.join("config.toml");
     let scripts = base.join("scripts");
     let external = root.join("external");
-    let catalog = external.join("commands.json");
     let script = external.join("example.lua");
+    let catalog = external.join("commands.json");
     fs::create_dir_all(&scripts).unwrap();
     fs::create_dir(&external).unwrap();
     fs::write(&script, "return true").unwrap();
-    symlink(&script, scripts.join("example.lua")).unwrap();
-    let original = format!(
-        "opacity = 0.5\n[command_editor]\ncompletion_files = ['{}']",
-        catalog.display(),
-    );
-    fs::write(&path, original).unwrap();
-    let current = ConfigRuntime::with_snapshot(load_startup_config(&path).config);
-    let watcher = watch_config_dir(&path, |_| {}).unwrap();
-    let (_sender, events) = watch_event_channel();
-    let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
-    refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
-    state
-        .paths
-        .completions
-        .insert(catalog.clone(), completion_watch_paths(&catalog));
-    state.script_scan.requested = false;
-    assert!(apply_script_paths(
-        &mut state,
-        &path,
-        &scripts,
-        &current,
-        ScriptWatchPaths::resolve(&scripts)
-    ));
-
-    let receive_update = |events: &WatchEvents| loop {
-        if let WatchMessage::ExternalDirectoriesUpdated(result) = receive(&events.receiver) {
-            break result;
-        }
-    };
-    state.external_watches.start_pending(&state.events);
-    let directories = BTreeSet::from([external.clone()]);
-    assert!(state.external_watches.awaiting(&directories));
-
-    fs::write(&path, "opacity = 0.7").unwrap();
-    let saved =
-        Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write))).add_path(path.clone());
-    handle_fs_event(&mut state, &path, &base, &scripts, &current, saved);
-    let due = state.publication.deadline().unwrap();
-    assert_eq!(
-        handle_flush(&mut state, &path, &current, due),
-        Some(ConfigChange::SETTINGS)
-    );
-    assert_eq!(current.published.load().opacity, 0.7);
-    assert!(!state.paths.completions.contains_key(&catalog));
-
-    let pending = receive_update(&state.events);
-    fs::rename(&external, root.join("retired")).unwrap();
-    fs::create_dir(&external).unwrap();
-    let replaced = Event::new(EventKind::Create(CreateKind::Folder)).add_path(external);
-    handle_fs_event(&mut state, &path, &base, &scripts, &current, replaced);
-    finish_external_directory_update(&mut state, &current, pending);
-    assert!(state.external_watches.awaiting(&directories));
-
-    state.external_watches.start_pending(&state.events);
-    let replacement = receive_update(&state.events);
-    finish_external_directory_update(&mut state, &current, replacement);
-    assert!(!state.external_watches.awaiting(&directories));
-    fs::write(&script, "return false").unwrap();
-    loop {
-        if let WatchMessage::ExternalDirectoryEvent(Ok(event)) = receive(&state.events.receiver)
-            && event.paths == [script.clone()]
-        {
-            break;
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn catalog_saves_reload_across_directory_watch_handoffs() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let base = root.join("config");
-    let path = base.join("config.toml");
-    let scripts = base.join("scripts");
-    let external = root.join("external");
-    let target = external.join("config.toml");
-    let catalog = external.join("commands.json");
-    let staged = base.join("staged.toml");
-    fs::create_dir(&external).unwrap();
-    fs::write(&target, "").unwrap();
     fs::write(&catalog, r#"{"command":"initial"}"#).unwrap();
+    symlink(&script, scripts.join("example.lua")).unwrap();
+    fs::write(&path, "").unwrap();
 
     let current = ConfigRuntime::with_config(Config {
         command_editor: crate::CommandEditorConfig {
@@ -632,98 +551,49 @@ fn catalog_saves_reload_across_directory_watch_handoffs() {
         ..Config::default()
     });
     let watcher = watch_config_dir(&path, |_| {}).unwrap();
-    fs::write(&path, "").unwrap();
     let (_sender, events) = watch_event_channel();
     let mut state = initialize_watcher(watcher, events, WatchPaths::default(), &current, false);
-    refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
+    state.script_scan.requested = false;
     state
         .paths
         .completions
         .insert(catalog.clone(), completion_watch_paths(&catalog));
-    update_external_watches(&mut state, &path, &current);
+    state.loads.take_pending_paths();
 
-    let update_directories = |state: &mut WatcherState| {
-        state.external_watches.start_pending(&state.events);
-        loop {
-            if let WatchMessage::ExternalDirectoriesUpdated(result) =
-                receive(&state.events.receiver)
-            {
-                finish_external_directory_update(state, &current, result);
-                break;
-            }
-        }
-    };
-    let check_catalog = |state: &mut WatcherState, command: &str| {
-        let config = current.published.load();
-        state.catalog_events.flush(
-            &mut state.loads,
-            Some(&config.command_editor.completion_files),
-            Instant::now() + TEST_TIMEOUT,
-            false,
-        );
-        while has_work(&state.loads) {
-            state.loads.start_pending(
-                &state.paths.completions,
-                Instant::now() + TEST_TIMEOUT,
-                read_catalog,
-            );
-            loop {
-                if let WatchMessage::CatalogLoaded(result) = receive(&state.events.receiver) {
-                    handle_catalog_result(state, &path, &current, result);
-                    break;
-                }
-            }
-        }
-        assert_eq!(
-            current.published.load().command_editor.command_completions[0].command,
-            command
-        );
-    };
-    let report_config_rename = |state: &mut WatcherState| {
-        let renamed =
-            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(path.clone());
-        handle_fs_event(state, &path, &base, &scripts, &current, renamed);
-    };
-    update_directories(&mut state);
-    check_catalog(&mut state, "initial");
+    // Newly attaching an external directory containing both a symlinked script
+    // and a completion catalog must request another script scan (so any
+    // retargeting before attachment is observed) and schedule a catalog reload.
+    apply_script_paths(
+        &mut state,
+        &path,
+        &scripts,
+        &current,
+        ScriptWatchPaths::resolve(&scripts),
+    );
+    assert!(state.paths.external_dirs.contains(&external));
+    assert!(state.script_scan.requested);
+    assert!(state.script_scan.catch_up);
+    assert!(state.catalog_events.deadline().is_some());
 
-    // Deliver the data write before the handoff, then hold the external close
-    // notification until the config watch takes over.
-    symlink(&target, &staged).unwrap();
-    fs::rename(&staged, &path).unwrap();
-    fs::write(&catalog, r#"{"command":"main"}"#).unwrap();
-    let mut saw_data_write = false;
-    let queued_save = loop {
-        if let WatchMessage::ExternalDirectoryEvent(Ok(event)) = receive(&state.events.receiver)
-            && event.paths == [catalog.clone()]
-        {
-            if matches!(event.kind, EventKind::Modify(ModifyKind::Data(_))) {
-                handle_external_directory_event(&mut state, &path, &base, &scripts, event);
-                saw_data_write = true;
-            } else if event.kind == EventKind::Access(AccessKind::Close(AccessMode::Write)) {
-                break event;
-            }
-        }
-    };
-    assert!(saw_data_write);
+    // Simulate a previously failed watch recovering on a later refresh.
+    state.script_scan.requested = false;
+    state.catalog_events.flush(
+        &mut state.loads,
+        Some(std::slice::from_ref(&catalog)),
+        Instant::now() + TEST_TIMEOUT,
+        false,
+    );
+    state.loads.take_pending_paths();
     assert_eq!(state.catalog_events.deadline(), None);
-    report_config_rename(&mut state);
-    assert!(state.paths.external_config_dirs.contains(&external));
-    let handoff_deadline = state.catalog_events.deadline();
-    assert!(handoff_deadline.is_some());
-    handle_external_directory_event(&mut state, &path, &base, &scripts, queued_save);
-    assert_eq!(state.catalog_events.deadline(), handoff_deadline);
-    update_directories(&mut state);
-    check_catalog(&mut state, "main");
+    discard_directory_watches(&mut state.watcher, &mut state.paths.external_dirs, |dir| {
+        dir == external
+    });
 
-    // Save after the config watch detaches and before the worker attaches.
-    fs::write(&staged, "").unwrap();
-    fs::rename(&staged, &path).unwrap();
-    report_config_rename(&mut state);
-    assert!(!state.paths.external_config_dirs.contains(&external));
-    fs::write(&catalog, r#"{"command":"worker"}"#).unwrap();
-    update_directories(&mut state);
-    check_catalog(&mut state, "worker");
+    let added = refresh_watches(&mut state.paths, &mut state.watcher, &path, &current);
+    catch_up_newly_watched_dirs(&mut state, &current, &added, None);
+    assert!(added.contains(&external));
+    assert!(state.script_scan.requested);
+    assert!(state.catalog_events.deadline().is_some());
 }
 
 #[test]
@@ -1483,7 +1353,9 @@ fn reloads_config_after_an_intermediate_symlink_is_replaced() {
     with_native_watcher(
         &path,
         &current,
-        |paths, watcher| refresh_watches(paths, watcher, &path, &current),
+        |paths, watcher| {
+            refresh_watches(paths, watcher, &path, &current);
+        },
         |changes, _| {
             let replacement = routing.join("replacement");
             std::os::unix::fs::symlink(external.join("new"), &replacement).unwrap();
@@ -1588,7 +1460,7 @@ fn check_dangling_config_link(replace: bool) {
             assert_eq!(
                 replace,
                 !paths
-                    .external_config_dirs
+                    .external_dirs
                     .contains(&external.canonicalize().unwrap())
             );
         },
@@ -1771,7 +1643,7 @@ fn check_completion_file_creation(dangling_symlink: bool) {
             refresh_watches(paths, watcher, &path, &current);
             assert!(
                 paths
-                    .external_file_directories(&path)
+                    .external_dirs
                     .contains(&parent.canonicalize().unwrap())
             );
         },
