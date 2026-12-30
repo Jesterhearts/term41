@@ -881,120 +881,181 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_letter_without_text_flag() {
-        let key = char_key("a");
-        let bytes = encode(
-            key,
-            key,
-            PhysicalKey::KeyA,
-            Modifiers::CONTROL,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
-            KittyKeyEventType::Press,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1b[97;5u");
-    }
+    fn kitty_basic_disambiguation_text_events_and_alternates() {
+        use KittyFlags as F;
+        use KittyKeyEventType as E;
+        use Modifiers as M;
 
-    #[test]
-    fn ctrl_letter_with_text_flag_omits_control_text() {
-        let key = char_key("a");
-        let bytes = encode(
-            key,
-            key,
-            PhysicalKey::KeyA,
-            Modifiers::CONTROL,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-                | KittyFlags::REPORT_ASSOCIATED_TEXT,
-            KittyKeyEventType::Press,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1b[97;5u");
-    }
+        let dis = F::DISAMBIGUATE_ESCAPE_CODES;
+        let all = F::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+        let text = F::REPORT_ASSOCIATED_TEXT;
+        let events = F::REPORT_EVENT_TYPES;
+        let alt = F::REPORT_ALTERNATE_KEYS;
 
-    #[test]
-    fn shift_a_with_all_as_escape_and_text() {
-        // Plain "A" (shift+a) normally emits no CSI u. With REPORT_ALL_KEYS
-        // the key code is the unmodified base ("a" = 97), modifier param is
-        // 2 (shift = bit 0 + 1), text param carries the actual produced
-        // character so apps can distinguish a true "A" from a synth one.
-        let key = char_key("A");
-        let unmodified = char_key("a");
-        let bytes = encode(
-            key,
-            unmodified,
-            PhysicalKey::KeyA,
-            Modifiers::SHIFT,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-                | KittyFlags::REPORT_ASSOCIATED_TEXT,
-            KittyKeyEventType::Press,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1b[97;2;65u");
-    }
-
-    #[test]
-    fn plain_text_without_all_as_escape_is_not_encoded() {
-        // Just REPORT_ASSOCIATED_TEXT shouldn't force plain text into CSI u;
-        // the raw byte path still handles it.
-        assert!(
-            encode(
+        type KittyCase<'a> = (Key<'a>, Key<'a>, PhysicalKey, M, F, E, Option<&'a [u8]>);
+        let cases: &[KittyCase<'_>] = &[
+            (
                 char_key("a"),
                 char_key("a"),
                 PhysicalKey::KeyA,
-                Modifiers::empty(),
-                KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
-                KittyKeyEventType::Press,
-            )
-            .is_none()
-        );
+                M::CONTROL,
+                dis,
+                E::Press,
+                Some(b"\x1b[97;5u"),
+            ),
+            (
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::CONTROL,
+                dis | all | text,
+                E::Press,
+                Some(b"\x1b[97;5u"),
+            ),
+            (
+                char_key("A"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::SHIFT,
+                dis | all | text,
+                E::Press,
+                Some(b"\x1b[97;2;65u"),
+            ),
+            (
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::empty(),
+                dis | text,
+                E::Press,
+                None,
+            ),
+            (
+                Key::Named(NamedKey::Enter),
+                Key::Named(NamedKey::Enter),
+                PhysicalKey::Enter,
+                M::empty(),
+                all | text,
+                E::Press,
+                Some(b"\x1b[13;1u"),
+            ),
+            (
+                Key::Named(NamedKey::Escape),
+                Key::Named(NamedKey::Escape),
+                PhysicalKey::Escape,
+                M::CONTROL,
+                dis | text,
+                E::Press,
+                Some(b"\x1b[27;5u"),
+            ),
+            (
+                Key::Named(NamedKey::ArrowUp),
+                Key::Named(NamedKey::ArrowUp),
+                PhysicalKey::ArrowUp,
+                M::empty(),
+                events,
+                E::Repeat,
+                Some(b"\x1b[1;1:2A"),
+            ),
+            (
+                Key::Named(NamedKey::ArrowUp),
+                Key::Named(NamedKey::ArrowUp),
+                PhysicalKey::ArrowUp,
+                M::empty(),
+                events,
+                E::Release,
+                Some(b"\x1b[1;1:3A"),
+            ),
+            (
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::CONTROL,
+                events,
+                E::Repeat,
+                Some(b"\x1b[97;5:2u"),
+            ),
+            (
+                char_key("A"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::SHIFT,
+                all | alt,
+                E::Press,
+                Some(b"\x1b[97:65;2u"),
+            ),
+            (
+                char_key("?"),
+                char_key("ß"),
+                PhysicalKey::Minus,
+                M::SHIFT,
+                all | alt,
+                E::Press,
+                Some(b"\x1b[223:63:45;2u"),
+            ),
+            (
+                char_key("с"),
+                char_key("с"),
+                PhysicalKey::KeyC,
+                M::CONTROL,
+                dis | alt,
+                E::Press,
+                Some(b"\x1b[1089::99;5u"),
+            ),
+            (
+                char_key("?"),
+                char_key("ß"),
+                PhysicalKey::Minus,
+                M::ALT | M::SHIFT,
+                dis | alt,
+                E::Press,
+                Some(b"\x1b[223:63:45;4u"),
+            ),
+            (
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::empty(),
+                events,
+                E::Release,
+                None,
+            ),
+            (
+                char_key("a"),
+                char_key("a"),
+                PhysicalKey::KeyA,
+                M::empty(),
+                events | all,
+                E::Release,
+                Some(b"\x1b[97;1:3u"),
+            ),
+            (
+                Key::Named(NamedKey::F3),
+                Key::Named(NamedKey::F3),
+                PhysicalKey::F3,
+                M::SHIFT,
+                dis,
+                E::Press,
+                Some(b"\x1b[13;2~"),
+            ),
+        ];
+        for &(key, unmodified, physical, mods, flags, event_type, expected) in cases {
+            assert_eq!(
+                encode(key, unmodified, physical, mods, flags, event_type).as_deref(),
+                expected,
+                "{key:?} {mods:?} {flags:?} {event_type:?}"
+            );
+        }
     }
 
     #[test]
-    fn enter_associated_text_omits_control_code() {
-        let bytes = encode(
-            Key::Named(NamedKey::Enter),
-            Key::Named(NamedKey::Enter),
-            PhysicalKey::Enter,
-            Modifiers::empty(),
-            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
-            KittyKeyEventType::Press,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1b[13;1u");
-    }
-
-    #[test]
-    fn escape_with_text_flag_has_no_text_param() {
-        // Escape is a control action, not a text-producing key.
-        let bytes = encode(
-            Key::Named(NamedKey::Escape),
-            Key::Named(NamedKey::Escape),
-            PhysicalKey::Escape,
-            Modifiers::CONTROL,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
-            KittyKeyEventType::Press,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1b[27;5u");
-    }
-
-    #[test]
-    fn ime_commit_uses_zero_key_and_no_modifiers() {
-        // Spec sentinel: key code 0 means "not a physical key". The modifier
-        // parameter is offset by one, so no modifiers is 1. Codepoints join
-        // with ':'. U+554A is 21834,
-        // and U+4E0D is 19981.
-        let bytes = kitty_encode_ime_commit("啊不", C1Mode::SevenBit);
-        assert_eq!(bytes, b"\x1b[0;1;21834:19981u");
-    }
-
-    #[test]
-    fn ime_commit_single_codepoint() {
-        let bytes = kitty_encode_ime_commit("é", C1Mode::SevenBit);
-        // U+00E9 is 233.
-        assert_eq!(bytes, b"\x1b[0;1;233u");
+    fn ime_commit_encodes_codepoints_with_zero_key() {
+        for (text, expected) in [
+            ("啊不", b"\x1b[0;1;21834:19981u".as_slice()),
+            ("é", b"\x1b[0;1;233u"),
+        ] {
+            assert_eq!(kitty_encode_ime_commit(text, C1Mode::SevenBit), expected);
+        }
     }
 
     #[test]
@@ -1068,47 +1129,6 @@ mod tests {
         let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
         assert_eq!(encode(flags, Modifiers::empty()).unwrap(), b"\x1b[1;65A");
         assert_eq!(encode(flags, Modifiers::SHIFT).unwrap(), b"\x1b[1;66A");
-    }
-
-    #[test]
-    fn repeat_and_release_events_are_encoded() {
-        let key = Key::Named(NamedKey::ArrowUp);
-        let flags = KittyFlags::REPORT_EVENT_TYPES;
-        let repeat = encode(
-            key,
-            key,
-            PhysicalKey::ArrowUp,
-            Modifiers::empty(),
-            flags,
-            KittyKeyEventType::Repeat,
-        )
-        .expect("repeat encoded");
-        let release = encode(
-            key,
-            key,
-            PhysicalKey::ArrowUp,
-            Modifiers::empty(),
-            flags,
-            KittyKeyEventType::Release,
-        )
-        .expect("release encoded");
-        assert_eq!(repeat, b"\x1b[1;1:2A");
-        assert_eq!(release, b"\x1b[1;1:3A");
-    }
-
-    #[test]
-    fn report_events_encodes_non_text_control_character_keys() {
-        let key = char_key("a");
-        let bytes = encode(
-            key,
-            key,
-            PhysicalKey::KeyA,
-            Modifiers::CONTROL,
-            KittyFlags::REPORT_EVENT_TYPES,
-            KittyKeyEventType::Repeat,
-        )
-        .expect("repeat encoded");
-        assert_eq!(bytes, b"\x1b[97;5:2u");
     }
 
     #[test]
@@ -1455,87 +1475,6 @@ mod tests {
     }
 
     #[test]
-    fn shifted_and_base_layout_alternates_are_encoded() {
-        let shifted = char_key("A");
-        let unmodified = char_key("a");
-        let bytes = encode(
-            shifted,
-            unmodified,
-            PhysicalKey::KeyA,
-            Modifiers::SHIFT,
-            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
-            KittyKeyEventType::Press,
-        )
-        .expect("shifted alternate encoded");
-        assert_eq!(bytes, b"\x1b[97:65;2u");
-
-        let shifted = char_key("?");
-        let unmodified = char_key("ß");
-        let bytes = encode(
-            shifted,
-            unmodified,
-            PhysicalKey::Minus,
-            Modifiers::SHIFT,
-            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
-            KittyKeyEventType::Press,
-        )
-        .expect("layout shift-level alternate encoded");
-        assert_eq!(bytes, b"\x1b[223:63:45;2u");
-
-        let cyrillic = char_key("с");
-        let bytes = encode(
-            cyrillic,
-            cyrillic,
-            PhysicalKey::KeyC,
-            Modifiers::CONTROL,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
-            KittyKeyEventType::Press,
-        )
-        .expect("base-layout alternate encoded");
-        assert_eq!(bytes, b"\x1b[1089::99;5u");
-    }
-
-    #[test]
-    fn alt_shift_reports_the_shifted_layout_character() {
-        let bytes = encode(
-            char_key("?"),
-            char_key("ß"),
-            PhysicalKey::Minus,
-            Modifiers::ALT | Modifiers::SHIFT,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
-            KittyKeyEventType::Press,
-        )
-        .expect("Alt+Shift encoded");
-        assert_eq!(bytes, b"\x1b[223:63:45;4u");
-    }
-
-    #[test]
-    fn text_key_release_requires_all_keys_mode() {
-        let key = char_key("a");
-        assert!(
-            encode(
-                key,
-                key,
-                PhysicalKey::KeyA,
-                Modifiers::empty(),
-                KittyFlags::REPORT_EVENT_TYPES,
-                KittyKeyEventType::Release,
-            )
-            .is_none()
-        );
-        let bytes = encode(
-            key,
-            key,
-            PhysicalKey::KeyA,
-            Modifiers::empty(),
-            KittyFlags::REPORT_EVENT_TYPES | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
-            KittyKeyEventType::Release,
-        )
-        .expect("release encoded");
-        assert_eq!(bytes, b"\x1b[97;1:3u");
-    }
-
-    #[test]
     fn reported_control_key_release_survives_modifier_release_order() {
         let key = char_key("a");
         let bytes = kitty_encode_input(
@@ -1643,17 +1582,6 @@ mod tests {
             );
             assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "{key:?}");
         }
-    }
-
-    #[test]
-    fn enhanced_f3_keeps_the_kitty_cursor_report_disambiguation() {
-        let bytes = encode_named_press(
-            NamedKey::F3,
-            PhysicalKey::F3,
-            Modifiers::SHIFT,
-            KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
-        );
-        assert_eq!(bytes.unwrap(), b"\x1b[13;2~");
     }
 
     #[test]

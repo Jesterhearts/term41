@@ -315,19 +315,19 @@ mod tests {
     fn fish_history_policy_respects_effective_private_mode_and_latches_changes() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = create_temp_dir().unwrap();
-        let atuin = root.join("atuin");
+        let root = crate::tests::TempHookDir::new();
+        let atuin = root.path().join("atuin");
         fs::write(&atuin, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut path = vec![root.clone()];
+        let mut path = vec![root.path().to_path_buf()];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         fs::write(
-            root.join("fish_should_add_to_history.fish"),
+            root.path().join("fish_should_add_to_history.fish"),
             "echo filter-must-not-run-from-hooks\nfunction fish_should_add_to_history; return 1; \
              end\n",
         )
         .unwrap();
-        let hook = write_hook(&root, "term41.fish", FISH_HOOK, "test-token").unwrap();
+        let hook = write_hook(root.path(), "term41.fish", FISH_HOOK, "test-token").unwrap();
         let script = format!(
             r#"
             set -e __TERM41_SHELL_INTEGRATION_INSTALLED
@@ -378,27 +378,22 @@ mod tests {
             emit fish_postexec 'synthetic test command'
             "#,
             fish_quote(&hook),
-            fish_quote(&root),
+            fish_quote(root.path()),
         );
         let output = std::process::Command::new("fish")
             .args(["--no-config", "--private", "-c", &script])
             .env_remove("ATUIN_HISTORY_ID")
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env("XDG_DATA_HOME", &root)
+            .env("XDG_DATA_HOME", root.path())
             .output()
             .unwrap();
-        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(!stdout.contains("synthetic test command"));
         assert!(!stdout.contains("fake-session"));
         assert!(!stdout.contains("filter-must-not-run-from-hooks"));
-        let reports: Vec<_> = stdout
-            .split('\x1b')
-            .filter_map(|part| part.strip_prefix("]133;H;term41=test-token;"))
-            .filter_map(|part| part.split_once('\x07').map(|(report, _)| report))
-            .collect();
+        let reports = crate::tests::osc133_history_markers(&stdout, "test-token");
         assert_eq!(reports.len(), 8);
         assert_eq!(reports[0], "disabled");
         assert!(reports[1].starts_with("atuin;file://localhost/"));

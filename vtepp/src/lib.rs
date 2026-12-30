@@ -2081,52 +2081,110 @@ mod tests {
 
     #[test]
     fn osc_preserves_utf8_with_c1_continuation_bytes() {
-        // U+2733 encodes to \xe2\x9c\xb3. The \x9c byte is also the 8-bit
-        // encoding of ST (String Terminator). A VT500-accurate parser with
-        // anywhere-transitions on 0x9C would truncate the payload at the
-        // \x9c and dispatch a half-codepoint - which is exactly what Claude
-        // Code, tmux status lines, and any shell with emoji in PS1 hit.
-        // The payload must survive intact.
-        assert_eq!(
-            collect(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07"),
-            [Owned::Osc(
-                b"0;\xe2\x9c\xb3 Claude Code".to_vec(),
-                OscTerminator::Bell
-            )]
-        );
+        // UTF-8 continuation bytes in 0x80..=0x9F (such as 0x9C ST or 0x90 DCS)
+        // must not trigger 8-bit control transitions inside OSC payloads.
+        for (input, payload) in [
+            (
+                b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07".as_slice(),
+                b"0;\xe2\x9c\xb3 Claude Code".as_slice(),
+            ),
+            (
+                b"\x1b]2;\xd0\x90\xd0\xbb\xd0\xb0\x07",
+                b"2;\xd0\x90\xd0\xbb\xd0\xb0",
+            ),
+        ] {
+            assert_eq!(
+                collect(input),
+                [Owned::Osc(payload.to_vec(), OscTerminator::Bell)],
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
-    fn osc_preserves_cyrillic_payload() {
-        // U+0410 encodes to \xd0\x90. \x90 is 8-bit DCS. A legacy anywhere
-        // transition would switch to DcsEntry mid-OSC and lose the rest of
-        // the title to a phantom DCS.
-        assert_eq!(
-            collect(b"\x1b]2;\xd0\x90\xd0\xbb\xd0\xb0\x07"),
-            [Owned::Osc(
-                b"2;\xd0\x90\xd0\xbb\xd0\xb0".to_vec(),
-                OscTerminator::Bell
-            )]
-        );
-    }
-
-    #[test]
-    fn print_ascii_run_batches_full_buffer() {
-        let out = collect(b"hello world");
-        assert_eq!(out, vec![Owned::PrintAscii(b"hello world".to_vec())]);
-    }
-
-    #[test]
-    fn print_ascii_run_ends_at_control() {
-        let out = collect(b"hello\nworld");
-        assert_eq!(
-            out,
-            vec![
-                Owned::PrintAscii(b"hello".to_vec()),
-                Owned::Execute(0x0A),
-                Owned::PrintAscii(b"world".to_vec()),
-            ]
-        );
+    fn ground_text_and_encoding_mode_sequences() {
+        let cases: &[(&[u8], Vec<Owned>)] = &[
+            (
+                b"hello world",
+                vec![Owned::PrintAscii(b"hello world".to_vec())],
+            ),
+            (
+                b"hello\nworld",
+                vec![
+                    Owned::PrintAscii(b"hello".to_vec()),
+                    Owned::Execute(0x0A),
+                    Owned::PrintAscii(b"world".to_vec()),
+                ],
+            ),
+            (
+                b"hi\x1b[31mred",
+                vec![
+                    Owned::PrintAscii(b"hi".to_vec()),
+                    Owned::Csi(vec![], 'm'),
+                    Owned::PrintAscii(b"red".to_vec()),
+                ],
+            ),
+            (
+                b"hi\xc3\xa9",
+                vec![
+                    Owned::PrintAscii(b"hi".to_vec()),
+                    Owned::PrintText("é".to_owned()),
+                ],
+            ),
+            (
+                "你好世界".as_bytes(),
+                vec![Owned::PrintText("你好世界".to_owned())],
+            ),
+            (
+                "é world".as_bytes(),
+                vec![Owned::PrintText("é world".to_owned())],
+            ),
+            (
+                b"\xe4\xbd\xa0\x0a\xe5\xa5\xbd",
+                vec![
+                    Owned::PrintText("你".to_owned()),
+                    Owned::Execute(0x0A),
+                    Owned::PrintText("好".to_owned()),
+                ],
+            ),
+            (
+                b"\xe4\xbd\xa0\x9b0J",
+                vec![Owned::PrintText("你".to_owned()), Owned::Csi(vec![], 'J')],
+            ),
+            (
+                b"\xe1A",
+                vec![Owned::Print8Bit(0xE1), Owned::Print("A".to_owned())],
+            ),
+            (
+                b"\xa1\xa2",
+                vec![Owned::Print8Bit(0xA1), Owned::Print8Bit(0xA2)],
+            ),
+            ("áA".as_bytes(), vec![Owned::PrintText("áA".to_owned())]),
+            (
+                b"\x1b%@\xe1A",
+                vec![
+                    Owned::Esc(b"%".to_vec(), b'@'),
+                    Owned::Print8Bit(0xE1),
+                    Owned::PrintAscii(b"A".to_vec()),
+                ],
+            ),
+            (
+                b"\x1b%@\xe1\x1b%G\xc3\xa1",
+                vec![
+                    Owned::Esc(b"%".to_vec(), b'@'),
+                    Owned::Print8Bit(0xE1),
+                    Owned::Esc(b"%".to_vec(), b'G'),
+                    Owned::PrintText("á".to_owned()),
+                ],
+            ),
+            (
+                b"\x1b]0;title\x1a",
+                vec![Owned::CancelOsc, Owned::Execute(0x1A)],
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(collect(input), *expected, "{input:?}");
+        }
     }
 
     #[test]
@@ -2144,79 +2202,6 @@ mod tests {
                 ]
             );
         }
-    }
-
-    #[test]
-    fn print_ascii_run_ends_at_esc() {
-        let out = collect(b"hi\x1b[31mred");
-        assert_eq!(out[0], Owned::PrintAscii(b"hi".to_vec()));
-        assert!(matches!(out[1], Owned::Csi(_, 'm')));
-        assert_eq!(out[2], Owned::PrintAscii(b"red".to_vec()));
-    }
-
-    #[test]
-    fn print_ascii_run_ends_at_utf8_lead() {
-        // "hi" then "é" (0xc3 0xa9): the ASCII scanner stops at the 0xc3
-        // lead byte, then the text scanner batches the two UTF-8 bytes into
-        // a single PrintText action.
-        let out = collect(b"hi\xc3\xa9");
-        assert_eq!(
-            out,
-            vec![
-                Owned::PrintAscii(b"hi".to_vec()),
-                Owned::PrintText("é".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn print_text_batches_cjk_run() {
-        // 3-byte CJK characters: the text fast path should batch all of
-        // them into a single PrintText action instead of one Print per char.
-        let input = "你好世界";
-        let out = collect(input.as_bytes());
-        assert_eq!(out.len(), 1, "expected one PrintText, got: {out:?}");
-        assert_eq!(out[0], Owned::PrintText(input.to_owned()));
-    }
-
-    #[test]
-    fn print_text_mixed_ascii_and_utf8() {
-        // A run that starts with a UTF-8 sequence but also contains ASCII:
-        // the whole thing arrives as one PrintText because the scan continues
-        // through printable ASCII bytes too.
-        let input = "é world"; // \xc3\xa9 + b" world"
-        let out = collect(input.as_bytes());
-        assert_eq!(out.len(), 1, "expected one PrintText, got: {out:?}");
-        assert_eq!(out[0], Owned::PrintText(input.to_owned()));
-    }
-
-    #[test]
-    fn print_text_terminates_at_c0_control() {
-        // A C0 control in the middle of a UTF-8 run stops the text scan.
-        let input = b"\xe4\xbd\xa0\x0a\xe5\xa5\xbd"; // 你 LF 好
-        let out = collect(input);
-        // PrintText("你"), Execute(LF), PrintText("好")
-        assert_eq!(out.len(), 3, "got: {out:?}");
-        assert_eq!(out[0], Owned::PrintText("你".to_owned()));
-        assert_eq!(out[1], Owned::Execute(0x0A));
-        assert_eq!(out[2], Owned::PrintText("好".to_owned()));
-    }
-
-    #[test]
-    fn print_text_terminates_at_c1_control() {
-        // A C1 control (0x9B = 8-bit CSI) interrupts the text scan so
-        // the C1 anywhere-transition fires correctly.
-        let out = collect(b"\xe4\xbd\xa0\x9b0J");
-        // PrintText("你"), then the 8-bit CSI is processed as a state
-        // transition -> CsiDispatch 'J' with param 0.
-        assert!(
-            out.iter().any(|a| matches!(a, Owned::PrintText(_))),
-            "expected PrintText: {out:?}"
-        );
-        assert!(
-            out.iter().any(|a| matches!(a, Owned::Csi(_, 'J'))),
-            "expected CSI J: {out:?}"
-        );
     }
 
     #[test]
@@ -2264,15 +2249,6 @@ mod tests {
             }
         }
         assert_eq!(second, vec![b"world".to_vec()]);
-    }
-
-    #[test]
-    fn invalid_utf8_lead_surfaces_raw_8bit_byte() {
-        let out = collect(b"\xe1A");
-        assert_eq!(
-            out,
-            vec![Owned::Print8Bit(0xE1), Owned::Print("A".to_owned())]
-        );
     }
 
     #[test]
@@ -2457,45 +2433,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_8bit_graphic_bytes_in_ground_are_not_dropped() {
-        let out = collect(b"\xa1\xa2");
-        assert_eq!(out, vec![Owned::Print8Bit(0xA1), Owned::Print8Bit(0xA2)]);
-    }
-
-    #[test]
-    fn valid_utf8_still_beats_raw_8bit_fallback() {
-        let out = collect("áA".as_bytes());
-        assert_eq!(out, vec![Owned::PrintText("áA".to_owned())]);
-    }
-
-    #[test]
-    fn docs_switch_to_8bit_mode_surfaces_raw_high_bytes() {
-        let out = collect(b"\x1b%@\xe1A");
-        assert_eq!(
-            out,
-            vec![
-                Owned::Esc(b"%".to_vec(), b'@'),
-                Owned::Print8Bit(0xE1),
-                Owned::PrintAscii(b"A".to_vec()),
-            ]
-        );
-    }
-
-    #[test]
-    fn docs_switch_back_to_utf8_mode_restores_text_batching() {
-        let out = collect(b"\x1b%@\xe1\x1b%G\xc3\xa1");
-        assert_eq!(
-            out,
-            vec![
-                Owned::Esc(b"%".to_vec(), b'@'),
-                Owned::Print8Bit(0xE1),
-                Owned::Esc(b"%".to_vec(), b'G'),
-                Owned::PrintText("á".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
     fn dcs_passthrough_batches_put_slices() {
         // DCS hook + payload + ST
         let out = collect(b"\x1bPq#0;2;0;0;0#1!14~-\x1b\\");
@@ -2563,12 +2500,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn sub_discards_an_unterminated_osc() {
-        let out = collect(b"\x1b]0;title\x1a");
-        assert_eq!(out, [Owned::CancelOsc, Owned::Execute(0x1A)]);
     }
 
     #[test]

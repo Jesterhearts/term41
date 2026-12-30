@@ -154,35 +154,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_app_keypad_encodes_numpad_named_keys_as_ss3() {
-        let bytes = legacy_encode_keypad(
-            Key::Named(NamedKey::Enter),
-            KeyLocation::Numpad,
-            PhysicalKey::NumpadEnter,
-            Modifiers::empty(),
-            true,
-            true,
-            C1Mode::SevenBit,
-            false,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1bOM");
-    }
-
-    #[test]
-    fn legacy_app_keypad_encodes_numpad_digits_as_ss3() {
-        let bytes = legacy_encode_keypad(
-            Key::Character("7"),
-            KeyLocation::Numpad,
-            PhysicalKey::Numpad7,
-            Modifiers::empty(),
-            true,
-            false,
-            C1Mode::SevenBit,
-            false,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"\x1bOw");
+    fn legacy_keypad_encodes_application_and_numeric_modes() {
+        for (key, physical, app_keypad, num_lock, expected) in [
+            (
+                Key::Named(NamedKey::Enter),
+                PhysicalKey::NumpadEnter,
+                true,
+                true,
+                b"\x1bOM".as_slice(),
+            ),
+            (
+                Key::Character("7"),
+                PhysicalKey::Numpad7,
+                true,
+                false,
+                b"\x1bOw",
+            ),
+            (
+                Key::Character("Home"),
+                PhysicalKey::Numpad7,
+                true,
+                true,
+                b"7",
+            ),
+        ] {
+            let bytes = legacy_encode_keypad(
+                key,
+                KeyLocation::Numpad,
+                physical,
+                Modifiers::empty(),
+                app_keypad,
+                num_lock,
+                C1Mode::SevenBit,
+                false,
+            );
+            assert_eq!(
+                bytes.as_deref(),
+                Some(expected),
+                "{key:?} {physical:?} app={app_keypad} num={num_lock}"
+            );
+        }
     }
 
     #[test]
@@ -211,21 +222,5 @@ mod tests {
                 "{code:?} {text:?}"
             );
         }
-    }
-
-    #[test]
-    fn legacy_numeric_keypad_uses_physical_numpad_digit_even_if_logical_key_varies() {
-        let bytes = legacy_encode_keypad(
-            Key::Character("Home"),
-            KeyLocation::Numpad,
-            PhysicalKey::Numpad7,
-            Modifiers::empty(),
-            true,
-            true,
-            C1Mode::SevenBit,
-            false,
-        )
-        .expect("encoded");
-        assert_eq!(bytes, b"7");
     }
 }

@@ -204,14 +204,14 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::create_temp_dir;
+    use crate::tests::TempHookDir;
     use crate::tests::osc133_markers;
 
     #[test]
     #[ignore = "requires pwsh on PATH"]
     fn powershell_hook_loads_from_a_path_with_a_typographic_apostrophe() {
-        let root = create_temp_dir().unwrap();
-        let parent = root.join("O\u{2019}Neil");
+        let root = TempHookDir::new();
+        let parent = root.path().join("O\u{2019}Neil");
         fs::create_dir(&parent).unwrap();
         let hook = install(&parent, OsString::from("pwsh"), "test").unwrap();
         let output = std::process::Command::new(hook.program)
@@ -220,7 +220,6 @@ mod tests {
             .envs(hook.env)
             .output()
             .unwrap();
-        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
@@ -233,10 +232,10 @@ mod tests {
         use std::process::Command;
         use std::process::Stdio;
 
-        let root = create_temp_dir().unwrap();
-        let hook = install(&root, OsString::from("pwsh"), "test").unwrap();
+        let root = TempHookDir::new();
+        let hook = install(root.path(), OsString::from("pwsh"), "test").unwrap();
         fs::write(
-            root.join("term41.ps1"),
+            root.path().join("term41.ps1"),
             "throw [System.Management.Automation.PSSecurityException]::new('simulated hook ' + \
              'denial')",
         )
@@ -259,7 +258,6 @@ mod tests {
             )
             .unwrap();
         let output = child.wait_with_output().unwrap();
-        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -395,8 +393,8 @@ mod tests {
     #[test]
     #[ignore = "requires pwsh and PSReadLine on PATH"]
     fn powershell_hook_reports_the_effective_psreadline_path() {
-        let root = create_temp_dir().unwrap();
-        let history = root.join("profile history.txt");
+        let root = TempHookDir::new();
+        let history = root.path().join("profile history.txt");
         let script = format!(
             r#"
             $ErrorActionPreference = 'Stop'
@@ -445,6 +443,5 @@ mod tests {
             "file://localhost/a%5Cb"
         };
         assert!(stdout.ends_with(expected), "{stdout:?}");
-        fs::remove_dir_all(root).unwrap();
     }
 }

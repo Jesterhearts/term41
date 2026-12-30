@@ -486,9 +486,9 @@ exit $?
     fn zsh_null_history_paths_disable_recording_even_with_atuin() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = crate::create_temp_dir().unwrap();
-        std::os::unix::fs::symlink("/dev/null", root.join("null-alias")).unwrap();
-        let atuin = root.join("atuin");
+        let root = crate::tests::TempHookDir::new();
+        std::os::unix::fs::symlink("/dev/null", root.path().join("null-alias")).unwrap();
+        let atuin = root.path().join("atuin");
         fs::write(&atuin, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
         let script = format!(
@@ -508,17 +508,12 @@ exit $?
         );
         let output = std::process::Command::new(zsh_program())
             .args(["-fc", &script])
-            .current_dir(&root)
+            .current_dir(root.path())
             .output()
             .unwrap();
-        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        let markers: Vec<_> = stdout
-            .split("\x1b]133;H;term41=test-token;")
-            .skip(1)
-            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
-            .collect();
+        let markers = crate::tests::osc133_history_markers(&stdout, "test-token");
         assert_eq!(markers.len(), 8, "{markers:?}");
         assert_eq!(&markers[..3], ["disabled"; 3]);
         assert!(markers[3].starts_with("zsh;file://localhost"));
@@ -533,8 +528,8 @@ exit $?
     fn zsh_history_policy_without_a_physical_directory() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = crate::create_temp_dir().unwrap();
-        let atuin = root.join("atuin");
+        let root = crate::tests::TempHookDir::new();
+        let atuin = root.path().join("atuin");
         fs::write(&atuin, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
         let script = format!(
@@ -565,18 +560,13 @@ exit $?
         );
         let output = std::process::Command::new(zsh_program())
             .args(["-fc", &script])
-            .current_dir(&root)
+            .current_dir(root.path())
             .output()
             .unwrap();
-        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(!stdout.contains("\x1b]133;P;"));
-        let history: Vec<_> = stdout
-            .split("\x1b]133;H;term41=test-token;")
-            .skip(1)
-            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
-            .collect();
+        let history = crate::tests::osc133_history_markers(&stdout, "test-token");
         assert_eq!(history.len(), 5, "{history:?}");
         assert_eq!(&history[..3], ["disabled"; 3]);
         assert!(history[3].starts_with("zsh;file://localhost/"));

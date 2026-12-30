@@ -524,28 +524,48 @@ mod tests {
     }
 
     #[test]
-    fn detects_supported_shells_from_paths() {
-        assert_eq!(
-            detect_shell_path(Some(OsStr::new("/bin/bash"))),
-            ShellDetection::Supported {
-                shell: Shell::Bash,
-                path: OsString::from("/bin/bash")
-            }
-        );
-        assert_eq!(
-            detect_shell_path(Some(OsStr::new("pwsh.exe"))),
-            ShellDetection::Supported {
-                shell: Shell::PowerShell,
-                path: OsString::from("pwsh.exe")
-            }
-        );
-        for path in ["/usr/bin/nu", "nu.exe"] {
-            assert_eq!(
-                detect_shell_path(Some(OsStr::new(path))),
+    fn detects_supported_and_unsupported_shells_from_paths() {
+        for (path, expected) in [
+            (
+                "/bin/bash",
+                ShellDetection::Supported {
+                    shell: Shell::Bash,
+                    path: OsString::from("/bin/bash"),
+                },
+            ),
+            (
+                "pwsh.exe",
+                ShellDetection::Supported {
+                    shell: Shell::PowerShell,
+                    path: OsString::from("pwsh.exe"),
+                },
+            ),
+            (
+                "/usr/bin/nu",
                 ShellDetection::Supported {
                     shell: Shell::Nushell,
-                    path: OsString::from(path),
-                }
+                    path: OsString::from("/usr/bin/nu"),
+                },
+            ),
+            (
+                "nu.exe",
+                ShellDetection::Supported {
+                    shell: Shell::Nushell,
+                    path: OsString::from("nu.exe"),
+                },
+            ),
+            (
+                "/bin/dash",
+                ShellDetection::Unsupported {
+                    name: "dash".to_owned(),
+                    path: OsString::from("/bin/dash"),
+                },
+            ),
+        ] {
+            assert_eq!(
+                detect_shell_path(Some(OsStr::new(path))),
+                expected,
+                "{path}"
             );
         }
     }
@@ -566,17 +586,6 @@ mod tests {
             assert_eq!(hooks.shell(), shell);
             assert_eq!(hooks.command().program, path);
         }
-    }
-
-    #[test]
-    fn reports_named_unsupported_shell() {
-        assert_eq!(
-            detect_shell_path(Some(OsStr::new("/bin/dash"))),
-            ShellDetection::Unsupported {
-                name: "dash".to_owned(),
-                path: OsString::from("/bin/dash")
-            }
-        );
     }
 
     #[cfg(unix)]
@@ -631,12 +640,42 @@ mod tests {
         }
     }
 
+    pub(super) struct TempHookDir(PathBuf);
+
+    impl TempHookDir {
+        pub(super) fn new() -> Self {
+            Self(create_temp_dir().unwrap())
+        }
+
+        pub(super) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempHookDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     pub(super) fn osc133_markers(stdout: &str) -> Vec<&str> {
         stdout
             .split('\x1b')
             .filter_map(|part| part.strip_prefix("]133;"))
             .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
             .filter(|marker| !marker.starts_with("P;") && !marker.starts_with("H;"))
+            .collect()
+    }
+
+    pub(super) fn osc133_history_markers<'a>(
+        stdout: &'a str,
+        token: &str,
+    ) -> Vec<&'a str> {
+        let prefix = format!("]133;H;term41={token};");
+        stdout
+            .split('\x1b')
+            .filter_map(|part| part.strip_prefix(&prefix))
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
             .collect()
     }
 }

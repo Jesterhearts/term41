@@ -1666,18 +1666,34 @@ pub(crate) mod tests {
         assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b'!');
     }
 
-    #[test]
-    fn owned_replies_keep_their_allocations_and_count_toward_capacity() {
-        let bytes_per_reply = MAX_READ_CHUNK + 1;
-        let mut writer = PtyWriter {
+    fn writer_with_capacity(capacity: usize) -> PtyWriter {
+        PtyWriter {
             queue: Arc::new(parking_lot::Mutex::new(WriterQueue {
-                capacity: 2 * bytes_per_reply + 1 + PtyWriter::INTERACTIVE_HEADROOM,
+                capacity,
                 ..WriterQueue::default()
             })),
             pump: Arc::new(Notify::new()),
             #[cfg(windows)]
             worker: None,
-        };
+        }
+    }
+
+    fn expect_attempts(
+        attempted: &mpsc::Receiver<Vec<u8>>,
+        respond: &mpsc::Sender<io::Result<usize>>,
+        chunks: &[&[u8]],
+    ) {
+        for &expected in chunks {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn owned_replies_keep_their_allocations_and_count_toward_capacity() {
+        let bytes_per_reply = MAX_READ_CHUNK + 1;
+        let mut writer =
+            writer_with_capacity(2 * bytes_per_reply + 1 + PtyWriter::INTERACTIVE_HEADROOM);
         let extra = writer.queue.lock().shared_available() - (2 * bytes_per_reply + 1);
         let _reservation = writer.reserve_write(extra).unwrap();
         writer.begin_deferred_write().unwrap();
@@ -1721,15 +1737,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejected_owned_paste_discards_held_input() {
-        let mut writer = PtyWriter {
-            queue: Arc::new(parking_lot::Mutex::new(WriterQueue {
-                capacity: 4096,
-                ..Default::default()
-            })),
-            pump: Arc::default(),
-            #[cfg(windows)]
-            worker: None,
-        };
+        let mut writer = writer_with_capacity(4096);
         writer.begin_deferred_write().unwrap();
         let held = writer.write_tracked(b"held").unwrap();
         let result = writer.finish_deferred_paste_owned(vec![b'x'; 8192], false);
@@ -1740,15 +1748,7 @@ pub(crate) mod tests {
 
     #[test]
     fn owned_paste_keeps_its_allocation_and_releases_held_input_after_delivery() {
-        let mut writer = PtyWriter {
-            queue: Arc::new(parking_lot::Mutex::new(WriterQueue {
-                capacity: MAX_QUEUED_INPUT,
-                ..WriterQueue::default()
-            })),
-            pump: Arc::new(Notify::new()),
-            #[cfg(windows)]
-            worker: None,
-        };
+        let mut writer = writer_with_capacity(MAX_QUEUED_INPUT);
         let paste = vec![b'x'; MAX_PASTE_WRITE + 1];
         let allocation = paste.as_ptr();
         writer.begin_deferred_write().unwrap();
@@ -1876,10 +1876,7 @@ pub(crate) mod tests {
         writer.write_interrupt(b"\x03", 0).unwrap();
         assert_eq!(writer.queue.lock().bytes, b"before\x03\rafter".len());
         respond.send(Ok(6)).unwrap();
-        for expected in [b"\x03".as_slice(), b"\r", b"after"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"\x03", b"\r", b"after"]);
     }
 
     #[test]
@@ -1995,10 +1992,7 @@ pub(crate) mod tests {
         writer.write_owned_reply(vec![b'n']).unwrap();
 
         respond.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
-        for expected in [b"k\x03".as_slice(), b"n"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"k\x03", b"n"]);
     }
 
     #[test]
@@ -2033,10 +2027,7 @@ pub(crate) mod tests {
         last.push(b'd');
         writer.write_owned_reply(last).unwrap();
         respond.send(Ok(1)).unwrap();
-        for expected in [b"\x03".as_slice(), b"d"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"\x03", b"d"]);
     }
 
     #[test]
@@ -2183,10 +2174,11 @@ pub(crate) mod tests {
         writer.write_focus_report(b"\x1b[I".to_vec()).unwrap();
         writer.finish_deferred_paste(b"paste", false).unwrap();
         respond.send(Ok(6)).unwrap();
-        for bytes in [expected.as_slice(), b"reply", b"\x1b[I", b"paste", b"held"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), bytes);
-            respond.send(Ok(bytes.len())).unwrap();
-        }
+        expect_attempts(
+            &attempted,
+            &respond,
+            &[expected.as_slice(), b"reply", b"\x1b[I", b"paste", b"held"],
+        );
     }
 
     #[test]
@@ -2320,10 +2312,7 @@ pub(crate) mod tests {
         writer.write_interrupt(b"interrupt", 0).unwrap();
         assert!(!held.discarded());
         respond.send(Ok(4)).unwrap();
-        for expected in [b"release".as_slice(), b"interrupt"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"release", b"interrupt"]);
     }
 
     #[test]
@@ -2343,10 +2332,7 @@ pub(crate) mod tests {
         writer.write_reply(b"reply").unwrap();
         writer.write_interrupt(b"\x03", 0).unwrap();
         respond.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
-        for expected in [b"\r".as_slice(), b"\x03"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"\r", b"\x03"]);
     }
 
     #[test]
@@ -2369,17 +2355,11 @@ pub(crate) mod tests {
             )
             .unwrap();
         writer.write_followup(&delivery, b"\r", true).unwrap();
-        for expected in [prefix.as_slice(), first] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[prefix.as_slice(), first]);
         assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), second);
         writer.write_interrupt(b"\x03", 0).unwrap();
         respond.send(Ok(7)).unwrap();
-        for expected in [b"\xa9".as_slice(), b"\x1b[201~", b"\x03"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"\xa9", b"\x1b[201~", b"\x03"]);
         assert!(delivery.discarded());
     }
 
@@ -2458,10 +2438,7 @@ pub(crate) mod tests {
         assert!(later.discarded());
         assert!(!delivery.discarded());
         respond.send(Ok(5)).unwrap();
-        for expected in [b"edit".as_slice(), b"\x03"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"edit", b"\x03"]);
     }
 
     #[test]
@@ -2478,10 +2455,7 @@ pub(crate) mod tests {
         writer.write_interrupt(b"\x03", 0).unwrap();
         assert!(!writer.has_pending_paste());
         respond.send(Ok(6)).unwrap();
-        for expected in [b"\x03".as_slice(), b"after"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        expect_attempts(&attempted, &respond, &[b"\x03", b"after"]);
     }
 
     #[test]
