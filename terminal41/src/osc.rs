@@ -340,6 +340,29 @@ struct ProtocolRevision {
     revision: u64,
 }
 
+#[derive(Debug, Default)]
+struct ProtocolCounter {
+    instance: ProtocolInstance,
+    revision: u64,
+}
+
+impl ProtocolCounter {
+    fn instance(&self) -> ProtocolInstance {
+        self.instance
+    }
+
+    fn current(&self) -> ProtocolRevision {
+        ProtocolRevision {
+            instance: self.instance,
+            revision: self.revision,
+        }
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
 /// Single-processor state for an OSC string spanning multiple reads.
 pub(super) enum PendingOsc {
     /// Active split OSC guarded against host-side protocol/metadata changes.

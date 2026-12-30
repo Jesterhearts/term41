@@ -22,7 +22,6 @@ pub(crate) fn handle_iterm_graphics(
     let limits = pane.protocol.limits;
     let payload_limit = limits.inline_graphics_payload_bytes;
     let images = &mut pane.images;
-    let mut revision = images.iterm_upload.revision;
     let cmd = match command {
         FileCommand::Part(chunk) => {
             append_iterm_part(access, chunk);
@@ -30,8 +29,11 @@ pub(crate) fn handle_iterm_graphics(
         }
         FileCommand::End => {
             let mut completed = std::mem::take(&mut images.iterm_chunked);
-            revision = images.iterm_upload.update(false);
-            access.without_lock(|| completed.finish(payload_limit))
+            images.iterm_upload.update(false);
+            access.without_lock_unchanged(
+                |pane| pane.images.iterm_upload.revision,
+                || completed.finish(payload_limit),
+            )
         }
         FileCommand::MultipartStart(_) => {
             if let Some(header) = command.parse_header(payload_limit) {
@@ -42,14 +44,14 @@ pub(crate) fn handle_iterm_graphics(
             }
             return;
         }
-        FileCommand::File(_) => access.without_lock(|| command.parse_header(payload_limit)),
+        FileCommand::File(_) => access.without_lock_unchanged(
+            |pane| pane.images.iterm_upload.revision,
+            || command.parse_header(payload_limit),
+        ),
     };
-    let Some(cmd) = cmd else {
+    let Some(Some(cmd)) = cmd else {
         return;
     };
-    if access.pane().images.iterm_upload.revision != revision {
-        return;
-    }
     if !cmd.inline {
         effects.offer_download(crate::ItermDownload {
             suggested_name: cmd.name,
@@ -57,13 +59,11 @@ pub(crate) fn handle_iterm_graphics(
         });
         return;
     }
-    if let Some(image) = access.without_lock(|| {
-        image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
-    }) {
+    if let Some(Some(image)) = access.without_lock_unchanged(
+        |pane| pane.images.iterm_upload.revision,
+        || image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes),
+    ) {
         let (pane, views) = access.parts();
-        if pane.images.iterm_upload.revision != revision {
-            return;
-        }
         let mut reading_positions = crate::snapshot_dirty::ReadingAnchors::capture(pane, views);
         place_iterm_image(
             cmd,
@@ -99,7 +99,7 @@ fn append_iterm_part(
         images.cancel_iterm_upload();
         return;
     }
-    let revision = images.iterm_upload.update(true);
+    images.iterm_upload.update(true);
     if !append_needs_unlocked_copy(
         chunk.len(),
         buffered,
@@ -108,7 +108,7 @@ fn append_iterm_part(
         images.iterm_chunked.push(chunk, limit);
         return;
     }
-    append_iterm_chunk_unlocked(access, chunk, total, limit, revision);
+    append_iterm_chunk_unlocked(access, chunk, total, limit);
 }
 
 fn place_iterm_image(

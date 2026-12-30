@@ -119,10 +119,9 @@ impl UploadActivity {
     pub(crate) fn update(
         &mut self,
         pending: bool,
-    ) -> u64 {
+    ) {
         self.revision = self.revision.wrapping_add(1);
         self.deadline = pending.then(|| Instant::now() + crate::processing::PAYLOAD_IDLE_TIMEOUT);
-        self.revision
     }
 }
 

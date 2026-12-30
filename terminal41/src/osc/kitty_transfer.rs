@@ -11,6 +11,7 @@ use flate2::FlushDecompress;
 use flate2::Status;
 use utils41::Instant;
 
+use super::ProtocolCounter;
 use super::ProtocolInstance;
 use super::ProtocolRevision;
 use crate::ItermDownload;
@@ -26,8 +27,7 @@ const MAX_CHUNK_BYTES: usize = 4096;
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
     sessions: HashMap<String, Session>,
-    instance: ProtocolInstance,
-    reset_revision: u64,
+    counter: ProtocolCounter,
     reserved_bytes: Arc<AtomicUsize>,
 }
 
@@ -382,14 +382,11 @@ impl IncomingData {
 impl Transfers {
     pub(crate) fn clear(&mut self) {
         self.sessions.clear();
-        self.reset_revision += 1;
+        self.counter.bump();
     }
 
     pub(super) fn reset_token(&self) -> ProtocolRevision {
-        ProtocolRevision {
-            instance: self.instance,
-            revision: self.reset_revision,
-        }
+        self.counter.current()
     }
 
     pub(super) fn cancel_packet(
@@ -584,7 +581,8 @@ impl Transfers {
             .values()
             .map(|file| file.data.bytes.capacity())
             .sum();
-        let reservation = DownloadReservation::new(self.instance, &self.reserved_bytes, bytes);
+        let reservation =
+            DownloadReservation::new(self.counter.instance(), &self.reserved_bytes, bytes);
         Some(ArchiveJob {
             quiet: session.quiet,
             members: ArchiveMembers {
@@ -724,7 +722,7 @@ fn stage_chunk<'a>(
                     chunk,
                     limit,
                     DownloadReservation::new(
-                        transfers.instance,
+                        transfers.counter.instance(),
                         &transfers.reserved_bytes,
                         reserve,
                     ),
@@ -813,7 +811,7 @@ fn restore_chunk(
     limit: usize,
     effects: &mut TerminalEffects,
 ) -> Option<TransferResult> {
-    if job.reservation.instance != transfers.instance {
+    if job.reservation.instance != transfers.counter.instance() {
         return None;
     }
     let chunk = job.chunk;

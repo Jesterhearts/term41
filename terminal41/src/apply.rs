@@ -696,19 +696,22 @@ fn apply_osc(
                 }
             }
             shell_integration::ShellAction::Decode(metadata) => {
-                if let Some(revision) = pending_osc.and_then(|guard| guard.shell.as_deref()) {
-                    if !metadata.is_current(access.pane(), revision) {
-                        return dispatch::PendingApplication::None;
+                let captured;
+                let revision = match pending_osc.and_then(|guard| guard.shell.as_deref()) {
+                    Some(revision) => {
+                        if !metadata.is_current(access.pane(), revision) {
+                            return dispatch::PendingApplication::None;
+                        }
+                        revision
                     }
-                    let marker = access.without_lock(|| metadata.decode());
-                    let (pane, views) = access.parts();
-                    apply_decoded_shell_action(pane, views, revision, marker, effects);
-                } else {
-                    let revision = VscodeMetadataRevision::capture(access.pane());
-                    let marker = access.without_lock(|| metadata.decode());
-                    let (pane, views) = access.parts();
-                    apply_decoded_shell_action(pane, views, &revision, marker, effects);
-                }
+                    None => {
+                        captured = VscodeMetadataRevision::capture(access.pane());
+                        &captured
+                    }
+                };
+                let marker = access.without_lock(|| metadata.decode());
+                let (pane, views) = access.parts();
+                apply_decoded_shell_action(pane, views, revision, marker, effects);
             }
         }
         return dispatch::PendingApplication::None;

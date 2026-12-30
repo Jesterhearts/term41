@@ -93,8 +93,7 @@ impl PaneCore {
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardTransfer {
     state: WriteState,
-    instance: super::ProtocolInstance,
-    revision: u64,
+    counter: super::ProtocolCounter,
 }
 
 #[derive(Debug, Default)]
@@ -119,14 +118,11 @@ impl ClipboardTransfer {
 
     pub(crate) fn cancel(&mut self) {
         self.state = WriteState::Idle;
-        self.revision += 1;
+        self.counter.bump();
     }
 
     pub(super) fn revision(&self) -> super::ProtocolRevision {
-        super::ProtocolRevision {
-            instance: self.instance,
-            revision: self.revision,
-        }
+        self.counter.current()
     }
 
     pub(super) fn cancel_unfinished_write(
@@ -381,6 +377,7 @@ struct ReadRequest {
     has_name: bool,
 }
 
+#[derive(PartialEq, Eq)]
 struct ReadRevision {
     instance: super::ProtocolInstance,
     permissions: config41::ClipboardPermissions,
@@ -389,17 +386,9 @@ struct ReadRevision {
 impl ReadRevision {
     fn capture(term: &PaneCore) -> Self {
         Self {
-            instance: term.protocol.kitty_clipboard.instance,
+            instance: term.protocol.kitty_clipboard.counter.instance(),
             permissions: term.protocol.feature_permissions.clipboard.clone(),
         }
-    }
-
-    fn is_current(
-        &self,
-        term: &PaneCore,
-    ) -> bool {
-        self.instance == term.protocol.kitty_clipboard.instance
-            && self.permissions == term.protocol.feature_permissions.clipboard
     }
 }
 
@@ -707,28 +696,32 @@ pub(super) fn apply(
         });
         return;
     }
-    let (read, revision) = if packet.read_len() > super::OFF_LOCK_THRESHOLD {
-        let revision = ReadRevision::capture(term);
-        (access.without_lock(|| packet.decode_read()), Some(revision))
-    } else {
-        (packet.decode_read(), None)
+    let Some(read) = decode_read_guarded(access, packet.read_len(), || packet.decode_read()) else {
+        return;
     };
-    let Some(read) = read else { return };
-    apply_decoded_read(access.pane(), read, revision, packet, kind, reply, effects);
+    apply_decoded_read(access.pane(), read, packet, kind, reply, effects);
+}
+
+fn decode_read_guarded(
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    read_len: usize,
+    decode: impl FnOnce() -> Option<ReadRequest>,
+) -> Option<ReadRequest> {
+    if read_len > super::OFF_LOCK_THRESHOLD {
+        access.without_lock_unchanged(ReadRevision::capture, decode)?
+    } else {
+        decode()
+    }
 }
 
 fn apply_decoded_read(
     term: &mut PaneCore,
     read: ReadRequest,
-    revision: Option<ReadRevision>,
     packet: Packet<'_>,
     kind: ClipboardKind,
     reply: KittyReply,
     effects: &mut TerminalEffects,
 ) {
-    if revision.is_some_and(|revision| !revision.is_current(term)) {
-        return;
-    }
     #[cfg(not(feature = "native-session"))]
     let _ = packet;
     let operation = read.operation;
@@ -798,7 +791,9 @@ fn apply_decoded_read(
 #[test]
 fn off_lock_clipboard_read_checks_the_instance_after_decoding() {
     use config41::PermissionPolicy;
+    use parking_lot::Mutex;
 
+    use crate::processing::TerminalAccess;
     use crate::test_support::TestTerm;
 
     for replace in [false, true] {
@@ -813,38 +808,52 @@ fn off_lock_clipboard_read_checks_the_instance_after_decoding() {
         let bytes = format!("type=read;{payload}");
         let packet = parse_clipboard(bytes.as_bytes()).unwrap();
         assert!(packet.read_len() > super::OFF_LOCK_THRESHOLD);
-        let revision = ReadRevision::capture(&term.pane);
 
-        let read = packet.decode_read().unwrap();
-        if replace {
-            let permissions = term.pane.protocol.feature_permissions.clipboard.clone();
-            term.pane.protocol = Default::default();
-            term.pane.protocol.feature_permissions.clipboard = permissions;
-        } else {
-            term.process(b"\x1b]5522;type=write\x07");
+        let shared = Mutex::new(term.inner);
+        let mut effects = term.effects;
+        let mut guard = shared.lock();
+        let mut access = TerminalAccess::Shared(&mut guard);
+        let read = decode_read_guarded(&mut access, packet.read_len(), || {
+            let decoded = packet.decode_read();
+            let mut locked = shared.lock();
+            if replace {
+                let permissions = locked.pane.protocol.feature_permissions.clipboard.clone();
+                locked.pane.protocol = Default::default();
+                locked.pane.protocol.feature_permissions.clipboard = permissions;
+            } else {
+                let mut tmp = TerminalEffects::default();
+                let mut inner_access = TerminalAccess::Exclusive(&mut locked);
+                apply(
+                    parse_clipboard(b"type=write").unwrap(),
+                    &mut inner_access,
+                    &mut tmp,
+                );
+            }
+            decoded
+        });
+        if let Some(read) = read {
+            let reply = KittyReply {
+                mode: access.pane().modes.c1_mode,
+                operation: "read",
+                primary: false,
+                id: String::new(),
+            };
+            apply_decoded_read(
+                access.pane(),
+                read,
+                packet,
+                ClipboardKind::Clipboard,
+                reply,
+                &mut effects,
+            );
         }
-        let reply = KittyReply {
-            mode: term.pane.modes.c1_mode,
-            operation: "read",
-            primary: false,
-            id: String::new(),
-        };
-        apply_decoded_read(
-            &mut term.inner.pane,
-            read,
-            Some(revision),
-            packet,
-            ClipboardKind::Clipboard,
-            reply,
-            &mut term.effects,
-        );
-        term.effects.encode_clipboard_replies();
+        effects.encode_clipboard_replies();
         if replace {
-            assert!(term.effects.host_bytes.is_empty());
+            assert!(effects.host_bytes.is_empty());
         } else {
             let encoded = STANDARD.encode("replacement");
             assert!(
-                term.effects
+                effects
                     .host_bytes
                     .windows(encoded.len())
                     .any(|bytes| bytes == encoded.as_bytes())

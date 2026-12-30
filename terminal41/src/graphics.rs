@@ -221,7 +221,6 @@ fn decode_direct_payload(
     };
     let terminal = access.pane();
     let limits = terminal.protocol.limits;
-    let revision = terminal.images.kitty_upload.revision;
     let placement = match action {
         KittyAction::Transmit(params) => params.placement,
         _ => None,
@@ -240,19 +239,21 @@ fn decode_direct_payload(
             .is_ok()
         }),
     };
-    let decoded = if can_decode {
-        access.without_lock(|| {
-            image41::kitty::try_decode_payload_with_limits(
-                &data,
-                payload,
-                limits.kitty_graphics_payload_bytes,
-                kitty_decode_limit(placement, identity, limits),
-            )
-        })
+    if can_decode {
+        access.without_lock_unchanged(
+            |pane| pane.images.kitty_upload.revision,
+            || {
+                image41::kitty::try_decode_payload_with_limits(
+                    &data,
+                    payload,
+                    limits.kitty_graphics_payload_bytes,
+                    kitty_decode_limit(placement, identity, limits),
+                )
+            },
+        )
     } else {
-        Err(image41::DecodeError::InvalidData)
-    };
-    (access.pane().images.kitty_upload.revision == revision).then_some(decoded)
+        Some(Err(image41::DecodeError::InvalidData))
+    }
 }
 
 fn dispatch_kitty_command(
@@ -557,7 +558,7 @@ fn assemble_kitty_command<'a>(
         return None;
     }
 
-    let revision = images.kitty_upload.update(parsed.more);
+    images.kitty_upload.update(parsed.more);
     if chunks.cmd.is_none() && !parsed.more {
         return Some(AssembledKitty {
             action,
@@ -577,7 +578,7 @@ fn assemble_kitty_command<'a>(
             .and_then(AssembledKitty::from_packet);
     }
 
-    match append_kitty_chunk_unlocked(access, parsed, payload, total, limit, revision) {
+    match append_kitty_chunk_unlocked(access, parsed, payload, total, limit) {
         UploadAppendOutcome::Complete(command) => command.and_then(AssembledKitty::from_packet),
         UploadAppendOutcome::Rejected(response) => {
             send_kitty_response(

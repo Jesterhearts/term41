@@ -452,6 +452,18 @@ impl TerminalAccess<'_, '_> {
             }),
         }
     }
+
+    /// Release the terminal lock while `work` runs, returning `Some(output)`
+    /// only when `token(pane)` still equals its pre-unlock value.
+    pub(crate) fn without_lock_unchanged<G: PartialEq, T>(
+        &mut self,
+        token: impl Fn(&PaneCore) -> G,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let before = token(self.pane());
+        let output = self.without_lock(work);
+        (token(self.pane()) == before).then_some(output)
+    }
 }
 
 fn paced_ascii_len(
