@@ -10,6 +10,7 @@ use renderer41::Overlays;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_SPARK_INTERVAL;
 use renderer41::card::CardStyle;
+#[cfg(feature = "window")]
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::PaneDivider;
@@ -18,7 +19,6 @@ use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
 #[cfg(test)]
 use renderer41::frame_state::TerminalFrameMode;
-use renderer41::frame_state::bell_flash_alpha;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
@@ -26,15 +26,21 @@ use renderer41::layout::FrameLayout;
 use renderer41::layout::order_image_layers;
 #[cfg(test)]
 use renderer41::layout::tab_bar_height;
-use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::ImeAnchor;
 use renderer41::overlay::Overlay;
 use renderer41::paint::ImageCoverage;
 use renderer41::paint::TabBarPlan;
-use renderer41::paint::bell_color;
-use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::divider_color;
-use renderer41::paint::inactive_pane_dim_alpha;
+use renderer41::scene::PaneLocalOverlaysInput;
+use renderer41::scene::WindowOverlays;
+use renderer41::scene::WindowScene;
+use renderer41::scene::WindowSceneInput;
+use renderer41::scene::build_pane_image_tooltip;
+use renderer41::scene::build_pane_local_overlays;
+use renderer41::scene::build_window_scene;
+#[cfg(test)]
+use renderer41::scene::build_window_scene_with_layout;
+use renderer41::scene::clamp_pane_rect;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use utils41::Instant;
@@ -173,20 +179,13 @@ fn paint_empty_split(
 struct WindowChromeState<'a> {
     width: usize,
     height: usize,
-    surface: (f32, f32),
     tab_sampled_at: Instant,
     elapsed: Duration,
     window_backing: u32,
     has_wallpaper: bool,
     background_deadline: Option<Instant>,
     gutter: u32,
-    chrome_layout: FrameLayout,
-    card_style: CardStyle,
-    consent_geometry: ConsentGeometry,
-    resolved_chrome: renderer41::ResolvedChrome<'a, (f32, Option<usize>)>,
-    tab_bar: Option<TabBarPlan>,
-    tab_spark_animates: bool,
-    bell: Option<palette::Srgba<u8>>,
+    scene: WindowScene<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,7 +206,6 @@ fn begin_window_paint<'a>(
 ) -> WindowChromeState<'a> {
     let width = size.0.max(1) as usize;
     let height = size.1.max(1) as usize;
-    let surface = (width as f32, height as f32);
     let tab_sampled_at = chrome.sampled_at.unwrap_or_else(Instant::now);
     let elapsed = tab_sampled_at.saturating_duration_since(app_started);
 
@@ -232,110 +230,31 @@ fn begin_window_paint<'a>(
     } else {
         0
     };
-    let chrome_layout =
-        FrameLayout::new(font_system, gutter, !chrome.frame.tabs.is_empty(), size.1)
-            .chrome_layout(font_system, gutter);
-    let card_style = CardStyle::new(&focused_snap.palette, chrome_layout.cell_h);
-    let consent_geometry = ConsentGeometry::from_layout(&chrome_layout, surface);
-    let resolved_chrome = overlays.resolve_chrome(
-        focused_snap,
-        focused_frozen,
-        chrome.frame.tab_menu,
-        chrome.frame.gutter_popup,
-        focused_editor,
+    let scene = build_window_scene(
+        WindowSceneInput {
+            surface: (width as u32, height as u32),
+            gutter,
+            focused_snap,
+            focused_frozen,
+            focused_editor,
+            chrome: &chrome.frame,
+            overlays,
+            now: tab_sampled_at,
+        },
+        bell_started,
+        font_system,
     );
-    let tab_bar = (chrome_layout.tab_bar_h > 0.0).then(|| {
-        build_tab_bar_plan(
-            chrome.frame.tabs,
-            &focused_snap.palette,
-            chrome.frame.new_tab_text.clone(),
-            chrome.frame.hovered_button,
-            chrome.frame.maximized,
-            surface.0,
-            font_system,
-        )
-    });
-    let tab_spark_animates = tab_bar
-        .as_ref()
-        .is_some_and(|plan| plan.spark_animates(surface, chrome_layout.tab_bar_h));
-    let bell = bell_started.and_then(|start| {
-        bell_flash_alpha(tab_sampled_at.saturating_duration_since(start))
-            .map(|alpha| bell_color(focused_snap, alpha))
-    });
-    if bell.is_none() {
-        *bell_started = None;
-    }
 
     WindowChromeState {
         width,
         height,
-        surface,
         tab_sampled_at,
         elapsed,
         window_backing,
         has_wallpaper,
         background_deadline,
         gutter,
-        chrome_layout,
-        card_style,
-        consent_geometry,
-        resolved_chrome,
-        tab_bar,
-        tab_spark_animates,
-        bell,
-    }
-}
-
-struct WindowOverlays {
-    tab_menu: Option<Overlay>,
-    gutter_popup: Option<Overlay>,
-    toast: Option<Overlay>,
-    dialog: Option<Overlay>,
-    ime_anchor: Option<ImeAnchor>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_window_overlays(
-    resolved_chrome: &renderer41::ResolvedChrome<'_, (f32, Option<usize>)>,
-    chrome_layout: &FrameLayout,
-    card_style: &CardStyle,
-    consent_geometry: ConsentGeometry,
-    surface: (f32, f32),
-    overlays: &ResolvedOverlays<'_>,
-    focused_ime_anchor: Option<ImeAnchor>,
-    font_system: &mut FontSystem,
-) -> WindowOverlays {
-    let tab_menu = resolved_chrome.tab_menu.map(|(x, hovered)| {
-        renderer41::TabMenuLayout::new(x, consent_geometry.cell, chrome_layout.tab_bar_h, surface)
-            .to_overlay(hovered, card_style, font_system)
-    });
-    let gutter_popup = resolved_chrome
-        .gutter_popup
-        .filter(|_| chrome_layout.gutter_px > 0.0)
-        .map(|popup| {
-            renderer41::GutterPopupLayout::new(
-                popup,
-                consent_geometry.cell,
-                chrome_layout.tab_bar_h,
-                chrome_layout.gutter_px,
-                surface,
-            )
-            .to_overlay(card_style, font_system)
-        });
-    let toast = overlays.toast.map(|toast| {
-        renderer41::overlay::toast(toast, chrome_layout, card_style, surface, font_system)
-    });
-    let dialog = overlays.dialog_overlay(chrome_layout, card_style, surface, font_system);
-    let ime_anchor = overlays.ime_anchor(
-        dialog.as_ref().and_then(|dialog| dialog.ime_anchor),
-        focused_ime_anchor,
-    );
-    WindowOverlays {
-        tab_menu,
-        gutter_popup,
-        toast,
-        dialog,
-        ime_anchor,
+        scene,
     }
 }
 
@@ -408,11 +327,12 @@ fn paint_window_overlays(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_pane_local_overlays(
     font_system: &mut FontSystem,
     glyph_cache: &mut GlyphCache,
     pane_pixels: &mut [u32],
-    (pane_w, pane_h): (usize, usize),
+    pane_rect: ViewRect,
     surface_alpha: SurfaceAlpha,
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
@@ -421,44 +341,32 @@ fn paint_pane_local_overlays(
     preedit: Option<&renderer41::PreeditState>,
     completion_editor: Option<&command_data41::CommandLineView>,
 ) -> Option<ImeAnchor> {
-    let terminal_overlay =
-        renderer41::overlay::terminal_overlay(snap, layout, pane_w as f32, preedit, font_system);
-    let ime_anchor = terminal_overlay.ime_anchor;
-
-    let mut terminal_ghost = Vec::new();
-    let completion = completion_editor.map_or_else(Vec::new, |editor| {
-        let mut paint = renderer41::overlay::command_completion(
+    let local = build_pane_local_overlays(
+        PaneLocalOverlaysInput {
+            pane_rect,
             snap,
             rows,
-            editor,
             layout,
             card_style,
-            font_system,
-        );
-        let ghosts = paint
-            .iter()
-            .take_while(|paint| matches!(paint, CompletionPaint::Label { ghost: true, .. }))
-            .count();
-        terminal_ghost.extend(paint.drain(..ghosts).filter_map(|paint| match paint {
-            CompletionPaint::Label { label, .. } => Some(label),
-            CompletionPaint::Rects(_) => None,
-        }));
-        paint
-    });
+            preedit,
+            completion_editor,
+        },
+        font_system,
+    );
 
     let mut local_overlay = OverlayPainter::with_alpha(
         font_system,
         glyph_cache,
         pane_pixels,
-        (pane_w, pane_h),
+        (pane_rect.width as usize, pane_rect.height as usize),
         surface_alpha,
     );
-    local_overlay.paint(terminal_overlay, layout);
-    for label in terminal_ghost {
+    local_overlay.paint(local.terminal_overlay, layout);
+    for label in local.terminal_ghost {
         local_overlay.paint_label(label, layout, None);
     }
-    local_overlay.paint_command_editor(completion, layout);
-    ime_anchor
+    local_overlay.paint_command_editor(local.completion, layout);
+    local.ime_anchor
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -479,19 +387,24 @@ fn finish_window_paint(
     let WindowChromeState {
         width,
         height,
-        surface,
         tab_sampled_at,
         elapsed,
         background_deadline,
+        scene,
+        ..
+    } = window;
+    let WindowScene {
         chrome_layout,
         card_style,
+        #[cfg(feature = "window")]
         consent_geometry,
         resolved_chrome,
         tab_bar,
         tab_spark_animates,
         bell,
+        overlays: built,
         ..
-    } = window;
+    } = scene;
 
     let divider_rgb = divider_color(&focused_snap.palette);
     let divider_alpha = surface_alpha.bg_alpha();
@@ -512,17 +425,7 @@ fn finish_window_paint(
         );
     }
 
-    let built = build_window_overlays(
-        &resolved_chrome,
-        &chrome_layout,
-        &card_style,
-        consent_geometry,
-        surface,
-        overlays,
-        focused_ime_anchor,
-        font_system,
-    );
-    let ime_anchor = built.ime_anchor;
+    let ime_anchor = built.ime_anchor(overlays, focused_ime_anchor);
 
     let mut overlay_painter = OverlayPainter::with_alpha(
         font_system,
@@ -574,64 +477,48 @@ pub(super) fn paint_overlay_scene_for_test(
 ) -> Option<ImeAnchor> {
     let width = painter.surface.width;
     let height = painter.surface.height;
-    let surface = (width as f32, height as f32);
     let resolved = overlays.resolve();
     let chrome_layout = layout.chrome_layout(painter.font_system, layout.gutter_px as u32);
-    let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    let consent_geometry = ConsentGeometry::from_layout(&chrome_layout, surface);
-    let resolved_chrome = resolved.resolve_chrome(
-        snap,
-        false,
-        chrome.tab_menu,
-        chrome.gutter_popup,
-        chrome.command_editor,
+    let scene = build_window_scene_with_layout(
+        chrome_layout,
+        WindowSceneInput {
+            surface: (width as u32, height as u32),
+            gutter: layout.gutter_px as u32,
+            focused_snap: snap,
+            focused_frozen: false,
+            focused_editor: chrome.command_editor,
+            chrome: &chrome,
+            overlays: &resolved,
+            now: Instant::now(),
+        },
+        None,
+        painter.font_system,
     );
-    let tab_bar = (chrome_layout.tab_bar_h > 0.0 && !chrome.tabs.is_empty()).then(|| {
-        build_tab_bar_plan(
-            chrome.tabs,
-            &snap.palette,
-            chrome.new_tab_text,
-            chrome.hovered_button,
-            chrome.maximized,
-            surface.0,
-            painter.font_system,
-        )
-    });
     let focused_ime_anchor = paint_pane_local_overlays(
         painter.font_system,
         painter.glyph_cache,
         painter.surface.pixels,
-        (width, height),
+        ViewRect::new(0, 0, width as u32, height as u32),
         painter.surface.surface_alpha,
         snap,
         &snap.rows,
         layout,
-        &card_style,
+        &scene.card_style,
         resolved.terminal_preedit(),
-        resolved_chrome.completion_editor,
+        scene.resolved_chrome.completion_editor,
     );
-    let built = build_window_overlays(
-        &resolved_chrome,
-        &chrome_layout,
-        &card_style,
-        consent_geometry,
-        surface,
-        &resolved,
-        focused_ime_anchor,
-        painter.font_system,
-    );
-    let ime_anchor = built.ime_anchor;
+    let ime_anchor = scene.overlays.ime_anchor(&resolved, focused_ime_anchor);
     paint_window_overlays(
         painter,
-        &chrome_layout,
-        &card_style,
-        tab_bar.as_ref(),
+        &scene.chrome_layout,
+        &scene.card_style,
+        scene.tab_bar.as_ref(),
         None,
         true,
         Duration::ZERO,
-        resolved_chrome.show_tab_tooltip,
+        scene.resolved_chrome.show_tab_tooltip,
         None,
-        built,
+        scene.overlays,
     );
     ime_anchor
 }
@@ -696,11 +583,11 @@ pub(super) fn paint_prepared_single_pane(
         0,
         surface_alpha,
         overlays,
-        window.resolved_chrome.command_editor,
-        window.resolved_chrome.image_tooltip_pointer,
-        window.resolved_chrome.completion_editor,
-        &window.card_style,
-        window.bell,
+        window.scene.resolved_chrome.command_editor,
+        window.scene.resolved_chrome.image_tooltip_pointer,
+        window.scene.resolved_chrome.completion_editor,
+        &window.scene.card_style,
+        window.scene.bell,
     );
     finish_window_paint(
         window,
@@ -747,10 +634,8 @@ fn draw_panes(
     }
 
     let focused_pane = split
-        .panes
-        .iter()
-        .find(|pane| pane.focused)
-        .unwrap_or(&split.panes[0]);
+        .focused_pane()
+        .expect("draw_panes called with at least one pane");
     let focused_snap = focused_pane.terminal.snapshot;
     let window = begin_window_paint(
         buffer,
@@ -768,22 +653,14 @@ fn draw_panes(
         &chrome,
     );
 
-    let dim_alpha = if split.panes.len() > 1 {
-        inactive_pane_dim_alpha(split.inactive_dim)
-    } else {
-        0
-    };
+    let dim_alpha = split.inactive_dim_alpha();
 
     let mut pane_deadline: Option<Instant> = None;
     let mut focused_ime_anchor: Option<ImeAnchor> = None;
     let mut hovered_image_tooltip: Option<(Overlay, FrameLayout)> = None;
 
     for pane in split.panes {
-        let pane_editor = if pane.focused {
-            pane.command_editor.or(chrome.frame.command_editor)
-        } else {
-            pane.command_editor
-        };
+        let pane_editor = pane.effective_command_editor(chrome.frame.command_editor);
         let pane_chrome = overlays.resolve_chrome(
             pane.terminal.snapshot,
             pane.terminal.mode.is_frozen(),
@@ -809,8 +686,8 @@ fn draw_panes(
             pane_chrome.command_editor,
             pane_chrome.image_tooltip_pointer,
             pane_completion_editor,
-            &window.card_style,
-            window.bell,
+            &window.scene.card_style,
+            window.scene.bell,
         );
         pane_deadline = pane_deadline.into_iter().chain(output.next_redraw).min();
         if pane.focused {
@@ -860,17 +737,13 @@ fn paint_single_pane(
     card_style: &CardStyle,
     bell: Option<palette::Srgba<u8>>,
 ) -> PanePaintOutput {
-    let pane_x = pane.rect.x as usize;
-    let pane_y = pane.rect.y as usize;
-    let pane_w = (pane.rect.width as usize).min(surface_w.saturating_sub(pane_x));
-    let pane_h = (pane.rect.height as usize).min(surface_h.saturating_sub(pane_y));
-    if pane_w == 0 || pane_h == 0 {
+    let Some(clamped_rect) = clamp_pane_rect(pane.rect, surface_w as u32, surface_h as u32) else {
         return PanePaintOutput {
             ime_anchor: None,
             image_tooltip: None,
             next_redraw: None,
         };
-    }
+    };
 
     let pane_terminal = TerminalFrame {
         view_id: pane.view_id,
@@ -919,7 +792,7 @@ fn paint_single_pane(
     let (ime_anchor, image_tooltip) = paint_pane_surface(
         buffer,
         (surface_w, surface_h),
-        pane.rect,
+        clamped_rect,
         pane.focused,
         &mut painter.font_system,
         &mut painter.glyph_cache,
@@ -973,13 +846,13 @@ fn paint_pane_surface(
     card_style: &CardStyle,
     bell: Option<palette::Srgba<u8>>,
 ) -> (Option<ImeAnchor>, Option<(Overlay, FrameLayout)>) {
-    let pane_x = pane_rect.x as usize;
-    let pane_y = pane_rect.y as usize;
-    let pane_w = (pane_rect.width as usize).min(surface_w.saturating_sub(pane_x));
-    let pane_h = (pane_rect.height as usize).min(surface_h.saturating_sub(pane_y));
-    if pane_w == 0 || pane_h == 0 {
+    let Some(clamped_rect) = clamp_pane_rect(pane_rect, surface_w as u32, surface_h as u32) else {
         return (None, None);
-    }
+    };
+    let pane_x = clamped_rect.x as usize;
+    let pane_y = clamped_rect.y as usize;
+    let pane_w = clamped_rect.width as usize;
+    let pane_h = clamped_rect.height as usize;
 
     let snap = frame.snap;
     let pane_base = renderer41::paint::background_paint(
@@ -1152,7 +1025,7 @@ fn paint_pane_surface(
         font_system,
         glyph_cache,
         pane_pixels,
-        (pane_w, pane_h),
+        clamped_rect,
         surface_alpha,
         snap,
         rows,
@@ -1160,26 +1033,18 @@ fn paint_pane_surface(
         card_style,
         preedit,
         completion_editor,
-    )
-    .map(|(x, y, w, h)| (x + pane_x as f32, y + pane_y as f32, w, h));
+    );
 
-    let image_tooltip = image_tooltip_pointer.and_then(|(px, py)| {
-        if !pane_rect.contains_point(f64::from(px), f64::from(py)) {
-            return None;
-        }
-        let local_ptr = (px - pane_x as f32, py - pane_y as f32);
-        let mut tooltip = renderer41::overlay::image_tooltip(
-            frame.visible_images,
-            local_ptr,
-            &layout,
-            &snap.palette,
-            (pane_w as f32, pane_h as f32),
-            image_clip,
-            font_system,
-        )?;
-        tooltip.translate(pane_x as f32, pane_y as f32);
-        Some((tooltip, layout))
-    });
+    let image_tooltip = build_pane_image_tooltip(
+        frame.visible_images,
+        image_tooltip_pointer,
+        clamped_rect,
+        &layout,
+        &snap.palette,
+        image_clip,
+        font_system,
+    )
+    .map(|tooltip| (tooltip, layout));
 
     if !focused && dim_alpha > 0 {
         fill_rect_rgba(

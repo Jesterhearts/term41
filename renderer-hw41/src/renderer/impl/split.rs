@@ -6,25 +6,25 @@ use std::time::Instant;
 
 use font41::FontSystem;
 use renderer41::Overlays;
-use renderer41::card::CardStyle;
 use renderer41::consent::ConsentGeometry;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrameMode;
-use renderer41::frame_state::bell_flash_alpha;
 use renderer41::frame_state::terminal_cursor_blinks;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::apply_terminal_layout_offsets;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::order_image_layers;
-use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::ImageCoverage;
-use renderer41::paint::bell_color;
-use renderer41::paint::build_tab_bar_plan;
 use renderer41::paint::divider_color;
-use renderer41::paint::inactive_pane_dim_alpha;
+use renderer41::scene::PaneLocalOverlaysInput;
+use renderer41::scene::WindowSceneInput;
+use renderer41::scene::build_pane_image_tooltip;
+use renderer41::scene::build_pane_local_overlays;
+use renderer41::scene::build_window_scene;
+use renderer41::scene::clamp_pane_rect;
 use view41::ViewId;
 use view41::ViewRect;
 
@@ -206,18 +206,6 @@ fn assign_recycled_indices(
         used[recycled_idx] = true;
     }
     assigned
-}
-
-fn clamp_pane_rect(
-    rect: ViewRect,
-    surface_w: u32,
-    surface_h: u32,
-) -> Option<ViewRect> {
-    let x = rect.x.min(surface_w);
-    let y = rect.y.min(surface_h);
-    let width = rect.width.min(surface_w.saturating_sub(x));
-    let height = rect.height.min(surface_h.saturating_sub(y));
-    (width > 0 && height > 0).then_some(ViewRect::new(x, y, width, height))
 }
 
 struct PreparedPaneMeta {
@@ -410,10 +398,8 @@ impl Renderer {
         let bg_alpha = self.wallpaper.bg_alpha;
 
         let focused_pane = split
-            .panes
-            .iter()
-            .find(|pane| pane.focused)
-            .unwrap_or(&split.panes[0]);
+            .focused_pane()
+            .expect("render_panes called with at least one pane");
         let focused_snap = focused_pane.terminal.snapshot;
         let focused_clear_color = frame::surface_clear_color(focused_snap, bg_alpha);
         let focused_base = renderer41::paint::background_paint(
@@ -441,74 +427,20 @@ impl Renderer {
         }
 
         let resolved = overlays.resolve();
-        let chrome_layout =
-            FrameLayout::new(font_system, gutter, !chrome.tabs.is_empty(), surface_h)
-                .chrome_layout(font_system, gutter);
-        let card_style = CardStyle::new(&focused_snap.palette, chrome_layout.cell_h);
-        let consent_geometry = ConsentGeometry::from_layout(&chrome_layout, surface_size);
-        let resolved_window_chrome = resolved.resolve_chrome(
-            focused_snap,
-            focused_pane.terminal.mode.is_frozen(),
-            chrome.tab_menu,
-            chrome.gutter_popup,
-            focused_pane.command_editor.or(chrome.command_editor),
+        let mut scene = build_window_scene(
+            WindowSceneInput {
+                surface: (surface_w, surface_h),
+                gutter,
+                focused_snap,
+                focused_frozen: focused_pane.terminal.mode.is_frozen(),
+                focused_editor: focused_pane.command_editor.or(chrome.command_editor),
+                chrome: &chrome,
+                overlays: &resolved,
+                now,
+            },
+            &mut self.timers.bell_started,
+            font_system,
         );
-        let tab_bar = (chrome_layout.tab_bar_h > 0.0).then(|| {
-            build_tab_bar_plan(
-                chrome.tabs,
-                &focused_snap.palette,
-                chrome.new_tab_text,
-                chrome.hovered_button,
-                chrome.maximized,
-                surface_size.0,
-                font_system,
-            )
-        });
-        let tab_spark_animates = tab_bar
-            .as_ref()
-            .is_some_and(|plan| plan.spark_animates(surface_size, chrome_layout.tab_bar_h));
-        let bell = self.timers.bell_started.and_then(|start| {
-            bell_flash_alpha(now.saturating_duration_since(start))
-                .map(|alpha| bell_color(focused_snap, alpha))
-        });
-        if bell.is_none() {
-            self.timers.bell_started = None;
-        }
-
-        let dialog =
-            resolved.dialog_overlay(&chrome_layout, &card_style, surface_size, font_system);
-        let dialog_ime_anchor = dialog.as_ref().and_then(|dialog| dialog.ime_anchor);
-        let tab_menu = resolved_window_chrome.tab_menu.map(|(x, hovered)| {
-            renderer41::TabMenuLayout::new(
-                x,
-                consent_geometry.cell,
-                chrome_layout.tab_bar_h,
-                surface_size,
-            )
-            .to_overlay(hovered, &card_style, font_system)
-        });
-        let gutter_popup = resolved_window_chrome
-            .gutter_popup
-            .filter(|_| chrome_layout.gutter_px > 0.0)
-            .map(|popup| {
-                renderer41::GutterPopupLayout::new(
-                    popup,
-                    consent_geometry.cell,
-                    chrome_layout.tab_bar_h,
-                    chrome_layout.gutter_px,
-                    surface_size,
-                )
-                .to_overlay(&card_style, font_system)
-            });
-        let toast = resolved.toast.map(|toast| {
-            renderer41::overlay::toast(
-                toast,
-                &chrome_layout,
-                &card_style,
-                surface_size,
-                font_system,
-            )
-        });
 
         self.geometry.clear();
         // Pin dialog glyphs first so terminal and chrome glyphs cannot evict
@@ -519,22 +451,18 @@ impl Renderer {
                 queue: &self.queue,
                 atlas: &mut self.glyph_atlas,
             };
-            dialog.is_none_or(|dialog| {
+            scene.overlays.dialog.take().is_none_or(|dialog| {
                 render_overlay(
                     &mut uploader,
                     font_system,
                     dialog,
-                    &chrome_layout,
+                    &scene.chrome_layout,
                     &mut self.geometry.overlays[WindowOverlayLayer::Dialog as usize],
                 )
             })
         };
 
-        let dim_alpha = if split.panes.len() > 1 {
-            inactive_pane_dim_alpha(split.inactive_dim)
-        } else {
-            0
-        };
+        let dim_alpha = split.inactive_dim_alpha();
 
         let mut prepared_panes = Vec::with_capacity(split.panes.len());
         let mut combined_text_blink: Option<Instant> = None;
@@ -673,11 +601,7 @@ impl Renderer {
                 &mut pane_state.image_geometry[ImageLayer::Over as usize],
             );
 
-            let pane_editor = if pane.focused {
-                pane.command_editor.or(chrome.command_editor)
-            } else {
-                pane.command_editor
-            };
+            let pane_editor = pane.effective_command_editor(chrome.command_editor);
             let pane_chrome = resolved.resolve_chrome(
                 snap,
                 pane.terminal.mode.is_frozen(),
@@ -756,7 +680,7 @@ impl Renderer {
             }
             if split.panes.len() > 1
                 && pane.focused
-                && let Some(bell) = bell
+                && let Some(bell) = scene.bell
             {
                 push_rect(
                     pane_x as f32,
@@ -774,17 +698,25 @@ impl Renderer {
             } else {
                 None
             };
-            let terminal_overlay = renderer41::overlay::terminal_overlay(
-                snap,
-                &pane_layout,
-                pane_w as f32,
-                preedit,
+            let completion_editor = if pane.focused {
+                pane_chrome.completion_editor
+            } else {
+                None
+            };
+            let local_overlays = build_pane_local_overlays(
+                PaneLocalOverlaysInput {
+                    pane_rect: clamped_rect,
+                    snap,
+                    rows: pane_state.cache.terminal_rows.rows(),
+                    layout: &pane_layout,
+                    card_style: &scene.card_style,
+                    preedit,
+                    completion_editor,
+                },
                 font_system,
             );
             if pane.focused {
-                focused_ime_anchor = terminal_overlay
-                    .ime_anchor
-                    .map(|(x, y, w, h)| (x + pane_x as f32, y + pane_y as f32, w, h));
+                focused_ime_anchor = local_overlays.ime_anchor;
                 focused_shader_layout = Some(FrameLayout {
                     gutter_px: pane_layout.gutter_px + pane_x as f32,
                     tab_bar_h: pane_y as f32,
@@ -797,59 +729,38 @@ impl Renderer {
             render_overlay(
                 &mut uploader,
                 font_system,
-                terminal_overlay,
+                local_overlays.terminal_overlay,
                 &pane_layout,
                 &mut pane_state.local_overlay_geometry,
             );
-            if pane.focused
-                && let Some(editor) = pane_chrome.completion_editor
-            {
-                let mut paint = renderer41::overlay::command_completion(
-                    snap,
-                    pane_state.cache.terminal_rows.rows(),
-                    editor,
-                    &pane_layout,
-                    &card_style,
-                    font_system,
-                );
-                let ghosts = paint
-                    .iter()
-                    .take_while(|item| matches!(item, CompletionPaint::Label { ghost: true, .. }))
-                    .count();
-                for item in paint.drain(..ghosts) {
-                    if let CompletionPaint::Label { label, .. } = item {
-                        render_overlay_label(
-                            &mut uploader,
-                            font_system,
-                            &label,
-                            &pane_layout,
-                            &mut pane_state.local_overlay_geometry.fg,
-                        );
-                    }
-                }
-                render_command_editor(
+            for label in &local_overlays.terminal_ghost {
+                render_overlay_label(
                     &mut uploader,
                     font_system,
-                    paint,
+                    label,
                     &pane_layout,
-                    &mut pane_state.local_overlay_geometry,
+                    &mut pane_state.local_overlay_geometry.fg,
                 );
             }
+            render_command_editor(
+                &mut uploader,
+                font_system,
+                local_overlays.completion,
+                &pane_layout,
+                &mut pane_state.local_overlay_geometry,
+            );
 
             if !hovered_tooltip_rendered
-                && let Some((px, py)) = pane_chrome.image_tooltip_pointer
-                && clamped_rect.contains_point(f64::from(px), f64::from(py))
-                && let Some(mut tooltip) = renderer41::overlay::image_tooltip(
+                && let Some(tooltip) = build_pane_image_tooltip(
                     pane.terminal.images,
-                    (px - pane_x as f32, py - pane_y as f32),
+                    pane_chrome.image_tooltip_pointer,
+                    clamped_rect,
                     &pane_layout,
                     &snap.palette,
-                    (pane_w as f32, pane_h as f32),
                     image_clip,
                     font_system,
                 )
             {
-                tooltip.translate(pane_x as f32, pane_y as f32);
                 render_overlay(
                     &mut uploader,
                     font_system,
@@ -905,13 +816,13 @@ impl Renderer {
                 queue: &self.queue,
                 atlas: &mut self.glyph_atlas,
             };
-            if let Some(plan) = tab_bar.as_ref() {
+            if let Some(plan) = scene.tab_bar.as_ref() {
                 render_tab_bar_layer(
                     &mut uploader,
                     font_system,
                     plan,
                     surface_size.0,
-                    chrome_layout.tab_bar_h,
+                    scene.chrome_layout.tab_bar_h,
                     elapsed,
                     false,
                     &mut self.geometry.chrome,
@@ -921,49 +832,49 @@ impl Renderer {
                     font_system,
                     plan,
                     surface_size.0,
-                    chrome_layout.tab_bar_h,
+                    scene.chrome_layout.tab_bar_h,
                     elapsed,
                     true,
                     &mut self.geometry.dragged_tab,
                 );
-                if resolved_window_chrome.show_tab_tooltip
+                if scene.resolved_chrome.show_tab_tooltip
                     && let Some(tooltip) = plan.tooltip.as_ref()
                 {
                     render_tab_tooltip(
                         &mut uploader,
                         font_system,
                         tooltip,
-                        chrome_layout.tab_bar_h,
+                        scene.chrome_layout.tab_bar_h,
                         surface_size.1,
-                        &card_style,
+                        &scene.card_style,
                         &mut self.geometry.tab_tooltip,
                     );
                 }
             }
-            if let Some(menu) = tab_menu {
+            if let Some(menu) = scene.overlays.tab_menu.take() {
                 render_overlay(
                     &mut uploader,
                     font_system,
                     menu,
-                    &chrome_layout,
+                    &scene.chrome_layout,
                     &mut self.geometry.overlays[WindowOverlayLayer::Overlay as usize],
                 );
             }
-            if let Some(popup) = gutter_popup {
+            if let Some(popup) = scene.overlays.gutter_popup.take() {
                 render_overlay(
                     &mut uploader,
                     font_system,
                     popup,
-                    &chrome_layout,
+                    &scene.chrome_layout,
                     &mut self.geometry.overlays[WindowOverlayLayer::Top as usize],
                 );
             }
-            if let Some(toast) = toast {
+            if let Some(toast) = scene.overlays.toast.take() {
                 render_overlay(
                     &mut uploader,
                     font_system,
                     toast,
-                    &chrome_layout,
+                    &scene.chrome_layout,
                     &mut self.geometry.overlays[WindowOverlayLayer::Toast as usize],
                 );
             }
@@ -972,7 +883,7 @@ impl Renderer {
         // On a single-pane frame, flash the full window (tab bar and terminal)
         // in one quad before pane-local overlays and dragged tabs paint over.
         if split.panes.len() == 1
-            && let Some(bell) = bell
+            && let Some(bell) = scene.bell
         {
             push_rect(
                 0.0,
@@ -1010,12 +921,14 @@ impl Renderer {
             PostProcessFrameInput {
                 surface_width: surface_w,
                 surface_height: surface_h,
-                tab_bar_height: chrome_layout.tab_bar_h,
+                tab_bar_height: scene.chrome_layout.tab_bar_h,
                 opacity: f32::from(bg_alpha) / 255.0,
                 focused: chrome.focused,
                 now,
                 snap: focused_snap,
-                layout: focused_shader_layout.as_ref().unwrap_or(&chrome_layout),
+                layout: focused_shader_layout
+                    .as_ref()
+                    .unwrap_or(&scene.chrome_layout),
                 cursor_shape: focused_cursor_shape,
             },
         );
@@ -1036,7 +949,7 @@ impl Renderer {
             && overlays.toast.is_none()
             && overlays.preedit.is_none()
             && replay_chrome_free
-            && !tab_spark_animates
+            && !scene.tab_spark_animates
             && !self.glyph_atlas.capacity_missed()
             && !self.visual_bell_needs_frame())
         .then(|| ReplayScene {
@@ -1056,7 +969,10 @@ impl Renderer {
                 pane_state.cache.terminal_layer_frame = Some((meta.layer_key, meta.mode));
             }
         }
-        let ime_anchor = resolved.ime_anchor(dialog_ime_anchor, focused_ime_anchor);
+        let ime_anchor = scene.overlays.ime_anchor(&resolved, focused_ime_anchor);
+        let tab_spark_animates = scene.tab_spark_animates;
+        let consent_geometry = scene.consent_geometry;
+        let gutter_px = scene.chrome_layout.gutter_px;
         self.presentation.composed = Some(ComposedFrame {
             replay,
             cursor_blinks: terminal_cursor_blinks(focused_snap),
@@ -1070,7 +986,7 @@ impl Renderer {
                 tab_spark_animates,
             },
             geometry: consent_geometry,
-            gutter: chrome_layout.gutter_px,
+            gutter: gutter_px,
             dialog_text_complete,
         });
         self.present_pending_scene()

@@ -13,6 +13,7 @@ pub mod overlay;
 pub mod paint;
 pub mod permissions;
 pub mod row_cache;
+pub mod scene;
 mod tab_ui;
 pub mod text;
 mod ui_state;

@@ -84,6 +84,21 @@ pub struct PaneFrame<'a> {
     pub command_editor: Option<&'a CommandLineView>,
 }
 
+impl<'a> PaneFrame<'a> {
+    /// Resolve the active command editor for this pane, falling back to the
+    /// window chrome editor only when the pane is focused.
+    pub fn effective_command_editor(
+        &self,
+        chrome_editor: Option<&'a CommandLineView>,
+    ) -> Option<&'a CommandLineView> {
+        if self.focused {
+            self.command_editor.or(chrome_editor)
+        } else {
+            self.command_editor
+        }
+    }
+}
+
 /// Divider rectangle painted between split panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneDivider {
@@ -97,6 +112,25 @@ pub struct SplitFrame<'a> {
     /// Dimming strength in `[0.0, 0.85]` applied over unfocused panes when
     /// more than one pane is visible.
     pub inactive_dim: f32,
+}
+
+impl<'a> SplitFrame<'a> {
+    /// Return the focused pane, or the first pane when none is marked focused.
+    pub fn focused_pane(&self) -> Option<&PaneFrame<'a>> {
+        self.panes
+            .iter()
+            .find(|pane| pane.focused)
+            .or_else(|| self.panes.first())
+    }
+
+    /// Alpha applied to unfocused panes; zero when at most one pane is visible.
+    pub fn inactive_dim_alpha(&self) -> u8 {
+        if self.panes.len() > 1 {
+            crate::paint::inactive_pane_dim_alpha(self.inactive_dim)
+        } else {
+            0
+        }
+    }
 }
 
 pub struct FrameChrome<'a> {
