@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use utils41::Instant;
 
 use crate::card::ConsentGeometry;
+use crate::card::centered_card_rect;
 use crate::consent::ConsentPresentation;
 use crate::layout::point_in_rect;
 use crate::text::reserved_columns;
@@ -136,8 +137,8 @@ impl PermissionModal {
         let count = wrapped.lines.len().min(rows);
         let panel_w = (wrapped.max_cells.max(19) + 4) as f32 * cw;
         let panel_h = (count + 4) as f32 * ch;
-        let x = (sw - panel_w) * 0.5;
-        let y = geometry.tab_bar_h + (available_h - panel_h) * 0.5;
+        let (x, y, panel_w, panel_h) =
+            centered_card_rect((panel_w, panel_h), (sw, sh), (0.0, geometry.tab_bar_h));
         let control_y = y + panel_h - 2.0 * ch;
         let mut buttons = Vec::with_capacity(4);
         let mut button = |choice, label, x, y, w: f32| {

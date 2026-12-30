@@ -3,6 +3,7 @@ use super::resize_hint;
 use crate::RecordingPopup;
 use crate::card::CardStyle;
 use crate::card::ConsentGeometry;
+use crate::card::centered_card_rect;
 use crate::layout::FrameLayout;
 use crate::text::wrap_sanitized_lines;
 
@@ -103,21 +104,23 @@ pub fn recording_popup(
     let width_cells = lines.iter().map(Vec::len).max().unwrap_or(1);
     let popup_w = (width_cells as f32 + 2.0) * layout.cell_w;
     let popup_h = lines.len() as f32 * layout.cell_h + margin_y * 2.0;
-    let popup_x = ((surface_w - popup_w) * 0.5).max(layout.gutter_px);
-    let popup_y = ((surface_h - popup_h + layout.tab_bar_h) * 0.5).max(layout.tab_bar_h);
+    let popup_rect = centered_card_rect(
+        (popup_w, popup_h),
+        (surface_w, surface_h),
+        (layout.gutter_px, layout.tab_bar_h),
+    );
+    let (popup_x, popup_y, _, _) = popup_rect;
 
     let text_fg = style.text;
-    overlay.card((popup_x, popup_y, popup_w, popup_h), &style);
+    overlay.card(popup_rect, &style);
 
     for (i, cells) in lines.into_iter().enumerate() {
-        overlay.labels.push(super::Label {
+        overlay.label(
             cells,
-            x: popup_x + margin_x,
-            y: popup_y + margin_y + i as f32 * layout.cell_h,
-            color: text_fg,
-            round_y_up: false,
-            text_band: None,
-        });
+            popup_x + margin_x,
+            popup_y + margin_y + i as f32 * layout.cell_h,
+            text_fg,
+        );
     }
     overlay
 }

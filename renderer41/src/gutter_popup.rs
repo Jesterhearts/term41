@@ -5,8 +5,7 @@ use terminal41::prompt::CommandBlockCommand;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::card::CardStyle;
-use crate::tab_ui::fit_menu_rows;
-use crate::tab_ui::menu_row_bounds;
+use crate::tab_ui::PopupMenuGeometry;
 use crate::text::reserved_columns;
 
 pub struct GutterMenuItem {
@@ -77,9 +76,7 @@ type Rect = (f32, f32, f32, f32);
 
 pub struct GutterPopupLayout<'a> {
     popup: &'a GutterPopup,
-    bounds: Rect,
-    cell_w: f32,
-    surface_w: f32,
+    menu: PopupMenuGeometry,
     header_rows: usize,
     preview: Vec<&'a str>,
     items: &'static [GutterMenuItem],
@@ -125,22 +122,18 @@ impl<'a> GutterPopupLayout<'a> {
         let show_duration = popup.duration_text.is_some()
             && available >= (items.len() + preview.len() + 1) as f32 * cell_h;
         let header_rows = preview.len() + usize::from(show_duration);
-        let (y, height) = fit_menu_rows(
-            popup.anchor_y,
-            tab_bar_h,
-            window_h,
-            cell_h,
+        let menu = PopupMenuGeometry::new(
+            (popup.anchor_x + cell_w * 0.5, popup.anchor_y),
+            gutter_w,
+            width,
             header_rows + items.len(),
+            (cell_w, cell_h),
+            tab_bar_h,
+            (window_w, window_h),
         );
-        let max_x = (window_w - width).max(gutter_w);
-        let x = (popup.anchor_x + cell_w * 0.5).max(gutter_w).min(max_x);
         Self {
             popup,
-            // Match the pixel-aligned card and item backgrounds in both
-            // backends.
-            bounds: (x.round(), y, width, height),
-            cell_w,
-            surface_w: window_w,
+            menu,
             header_rows,
             preview,
             items,
@@ -148,25 +141,15 @@ impl<'a> GutterPopupLayout<'a> {
     }
 
     pub fn bounds(&self) -> Rect {
-        self.bounds
+        self.menu.bounds()
     }
 
     pub fn text_x(&self) -> f32 {
-        self.bounds.0 + self.cell_w * 0.5
-    }
-
-    fn row_bounds(
-        &self,
-        index: usize,
-    ) -> Rect {
-        menu_row_bounds(self.bounds, self.header_rows + self.items.len(), index)
+        self.menu.text_x()
     }
 
     pub fn item_rows(&self) -> impl Iterator<Item = (&'static GutterMenuItem, Rect)> + '_ {
-        self.items
-            .iter()
-            .enumerate()
-            .map(move |(idx, item)| (item, self.row_bounds(self.header_rows + idx)))
+        self.menu.item_rows(self.header_rows, self.items)
     }
 
     /// Paint the duration and command above the actions in hit-test order.
@@ -179,13 +162,17 @@ impl<'a> GutterPopupLayout<'a> {
             .duration_text
             .as_deref()
             .filter(|_| self.header_rows > self.preview.len())
-            .map(|label| (label, self.row_bounds(0), style.muted, false));
+            .map(|label| (label, self.menu.row_bounds(0), style.muted, false));
         let text_color = style.text;
         let offset = self.header_rows - self.preview.len();
-        let preview =
-            self.preview.iter().enumerate().map(move |(index, &line)| {
-                (line, self.row_bounds(offset + index), text_color, false)
-            });
+        let preview = self.preview.iter().enumerate().map(move |(index, &line)| {
+            (
+                line,
+                self.menu.row_bounds(offset + index),
+                text_color,
+                false,
+            )
+        });
         let hovered_item = self.popup.hovered_item;
         let items = self
             .item_rows()
@@ -208,10 +195,7 @@ impl<'a> GutterPopupLayout<'a> {
         style: &CardStyle,
         fonts: &mut font41::FontSystem,
     ) -> crate::overlay::Overlay {
-        crate::overlay::menu_overlay(
-            self.bounds,
-            self.text_x(),
-            (self.cell_w, self.surface_w),
+        self.menu.to_overlay(
             self.paint_rows(style)
                 .map(|row| (row.label, row.bounds, row.text_color, row.highlighted)),
             style,
@@ -223,13 +207,10 @@ impl<'a> GutterPopupLayout<'a> {
     /// action.
     pub fn item_at(
         &self,
-        (x, y): (f32, f32),
+        pos: (f32, f32),
     ) -> Option<(GutterMenuAction, usize)> {
-        self.item_rows()
-            .enumerate()
-            .find_map(|(idx, (item, bounds))| {
-                crate::layout::point_in_rect(x, y, bounds).then_some((item.action, idx))
-            })
+        self.menu
+            .item_at(self.header_rows, self.items, pos, |item| item.action)
     }
 }
 

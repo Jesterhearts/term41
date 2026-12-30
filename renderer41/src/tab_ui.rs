@@ -51,15 +51,106 @@ pub const TAB_MENU_ITEMS: &[TabMenuItem] = &[
 ];
 
 pub const TAB_MENU_WIDTH_CELLS: f32 = 24.0;
-const TAB_MENU_MARGIN_CELLS: f32 = 0.5;
+const MENU_MARGIN_CELLS: f32 = 0.5;
 
 type Rect = (f32, f32, f32, f32);
 
-/// Pixel-aligned bounds shared by tab menu painting and pointer hit testing.
-pub struct TabMenuLayout {
+/// Shared pixel-aligned geometry for floating popup menus (`TabMenuLayout` and
+/// `GutterPopupLayout`), keeping clamping, row slicing, hit testing, and
+/// overlay construction in one place.
+pub(crate) struct PopupMenuGeometry {
     bounds: Rect,
     cell_w: f32,
     surface_w: f32,
+    total_rows: usize,
+}
+
+impl PopupMenuGeometry {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        anchor: (f32, f32),
+        min_x: f32,
+        width: f32,
+        total_rows: usize,
+        (cell_w, cell_h): (f32, f32),
+        tab_bar_h: f32,
+        (window_w, window_h): (f32, f32),
+    ) -> Self {
+        let (y, height) = fit_menu_rows(anchor.1, tab_bar_h, window_h, cell_h, total_rows);
+        // Card painting rounds the edges to pixels. Snap the anchor once so
+        // text placement and hit testing use the same edges as the card.
+        let max_x = (window_w - width).max(min_x);
+        let x = anchor.0.max(min_x).min(max_x).round();
+        Self {
+            bounds: (x, y, width, height),
+            cell_w,
+            surface_w: window_w,
+            total_rows,
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub(crate) fn text_x(&self) -> f32 {
+        self.bounds.0 + self.cell_w * MENU_MARGIN_CELLS
+    }
+
+    pub(crate) fn row_bounds(
+        &self,
+        index: usize,
+    ) -> Rect {
+        menu_row_bounds(self.bounds, self.total_rows, index)
+    }
+
+    pub(crate) fn item_rows<'b, T>(
+        &self,
+        header_rows: usize,
+        items: &'b [T],
+    ) -> impl Iterator<Item = (&'b T, Rect)> + 'b {
+        let bounds = self.bounds;
+        let total_rows = self.total_rows;
+        items
+            .iter()
+            .enumerate()
+            .map(move |(idx, item)| (item, menu_row_bounds(bounds, total_rows, header_rows + idx)))
+    }
+
+    pub(crate) fn item_at<T, A>(
+        &self,
+        header_rows: usize,
+        items: &[T],
+        (x, y): (f32, f32),
+        action: impl Fn(&T) -> A,
+    ) -> Option<(A, usize)> {
+        self.item_rows(header_rows, items)
+            .enumerate()
+            .find_map(|(idx, (item, bounds))| {
+                crate::layout::point_in_rect(x, y, bounds).then(|| (action(item), idx))
+            })
+    }
+
+    pub(crate) fn to_overlay<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, Rect, palette::Srgb<u8>, bool)>,
+        style: &crate::card::CardStyle,
+        fonts: &mut font41::FontSystem,
+    ) -> crate::overlay::Overlay {
+        crate::overlay::menu_overlay(
+            self.bounds,
+            self.text_x(),
+            (self.cell_w, self.surface_w),
+            rows,
+            style,
+            fonts,
+        )
+    }
+}
+
+/// Pixel-aligned bounds shared by tab menu painting and pointer hit testing.
+pub struct TabMenuLayout {
+    menu: PopupMenuGeometry,
 }
 
 pub struct TabMenuPaintRow {
@@ -72,38 +163,34 @@ impl TabMenuLayout {
     /// Cell dimensions and the tab bar height are in whole window pixels.
     pub fn new(
         anchor_x: f32,
-        (cell_w, cell_h): (f32, f32),
+        cell: (f32, f32),
         tab_bar_h: f32,
-        (window_w, window_h): (f32, f32),
+        window: (f32, f32),
     ) -> Self {
-        let width = cell_w * TAB_MENU_WIDTH_CELLS;
-        let (y, height) =
-            fit_menu_rows(tab_bar_h, tab_bar_h, window_h, cell_h, TAB_MENU_ITEMS.len());
-        // Card painting rounds the edges to pixels. Snap the anchor once so
-        // text placement and hit testing use the same edges as the card.
-        let x = anchor_x.min(window_w - width).max(0.0).round();
+        let width = cell.0 * TAB_MENU_WIDTH_CELLS;
         Self {
-            bounds: (x, y, width, height),
-            cell_w,
-            surface_w: window_w,
+            menu: PopupMenuGeometry::new(
+                (anchor_x, tab_bar_h),
+                0.0,
+                width,
+                TAB_MENU_ITEMS.len(),
+                cell,
+                tab_bar_h,
+                window,
+            ),
         }
     }
 
     pub fn bounds(&self) -> Rect {
-        self.bounds
+        self.menu.bounds()
     }
 
     pub fn text_x(&self) -> f32 {
-        self.bounds.0 + self.cell_w * TAB_MENU_MARGIN_CELLS
+        self.menu.text_x()
     }
 
     pub fn item_rows(&self) -> impl Iterator<Item = (&'static TabMenuItem, Rect)> + '_ {
-        TAB_MENU_ITEMS.iter().enumerate().map(move |(idx, item)| {
-            (
-                item,
-                menu_row_bounds(self.bounds, TAB_MENU_ITEMS.len(), idx),
-            )
-        })
+        self.menu.item_rows(0, TAB_MENU_ITEMS)
     }
 
     /// Return the visible labels and highlights in hit-test order.
@@ -126,10 +213,7 @@ impl TabMenuLayout {
         style: &crate::card::CardStyle,
         fonts: &mut font41::FontSystem,
     ) -> crate::overlay::Overlay {
-        crate::overlay::menu_overlay(
-            self.bounds,
-            self.text_x(),
-            (self.cell_w, self.surface_w),
+        self.menu.to_overlay(
             self.paint_rows(hovered_item)
                 .map(|row| (row.label, row.bounds, style.text, row.highlighted)),
             style,
@@ -140,17 +224,14 @@ impl TabMenuLayout {
     /// Find the action and hover index within the menu's half-open row bounds.
     pub fn item_at(
         &self,
-        (x, y): (f32, f32),
+        pos: (f32, f32),
     ) -> Option<(TabMenuAction, usize)> {
-        self.item_rows()
-            .enumerate()
-            .find_map(|(idx, (item, bounds))| {
-                crate::layout::point_in_rect(x, y, bounds).then_some((item.action, idx))
-            })
+        self.menu
+            .item_at(0, TAB_MENU_ITEMS, pos, |item| item.action)
     }
 }
 
-pub(crate) fn fit_menu_rows(
+fn fit_menu_rows(
     anchor_y: f32,
     tab_bar_h: f32,
     window_h: f32,
@@ -164,7 +245,7 @@ pub(crate) fn fit_menu_rows(
     (y, height)
 }
 
-pub(crate) fn menu_row_bounds(
+fn menu_row_bounds(
     (x, y, width, height): Rect,
     rows: usize,
     index: usize,

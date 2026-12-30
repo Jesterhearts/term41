@@ -2,6 +2,7 @@ use super::Overlay;
 use super::resize_hint;
 use crate::HistoryConfirmationModal;
 use crate::card::CardStyle;
+use crate::card::centered_card_rect;
 use crate::layout::FrameLayout;
 use crate::text::wrap_sanitized_lines;
 
@@ -110,9 +111,12 @@ pub fn history_confirmation_modal(
     let width_cells = lines.iter().map(Vec::len).max().unwrap_or_default().max(8) + 4;
     let panel_w = width_cells as f32 * layout.cell_w;
     let panel_h = (lines.len() + 2) as f32 * layout.cell_h;
-    let panel_x = ((surface_w - panel_w) * 0.5).max(0.0);
-    let panel_y = ((surface_h - panel_h + layout.tab_bar_h) * 0.5).max(layout.tab_bar_h);
-    let panel = (panel_x, panel_y, panel_w, panel_h);
+    let panel = centered_card_rect(
+        (panel_w, panel_h),
+        (surface_w, surface_h),
+        (0.0, layout.tab_bar_h),
+    );
+    let panel_y = panel.1;
 
     let mut overlay = Overlay::default();
     let style = CardStyle::consent(layout.cell_h);

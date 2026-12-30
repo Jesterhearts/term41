@@ -69,6 +69,19 @@ pub fn card_gap(cell_h: f32) -> f32 {
     (cell_h * 0.25).round().clamp(2.0, 8.0)
 }
 
+/// Center a card of `size` inside `surface` while keeping its top-left corner
+/// at or beyond `min_origin` (for example, below the tab bar or clear of the
+/// gutter).
+pub fn centered_card_rect(
+    (width, height): (f32, f32),
+    (surface_w, surface_h): (f32, f32),
+    (min_x, min_y): (f32, f32),
+) -> Rect {
+    let x = ((surface_w - width) * 0.5).max(min_x);
+    let y = ((surface_h - height + min_y) * 0.5).max(min_y);
+    (x, y, width, height)
+}
+
 /// Paint order is shadow, border, then opaque surface. Both backends use the
 /// same pixel-aligned spans, including partial coverage at rounded corners.
 pub fn card_paint(

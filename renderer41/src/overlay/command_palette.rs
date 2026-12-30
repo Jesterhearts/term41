@@ -1,7 +1,6 @@
 use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::Label;
 use super::Overlay;
 use super::QueryLine;
 use crate::CommandPaletteView;
@@ -234,14 +233,12 @@ pub fn command_palette(
             fonts,
         );
     } else {
-        overlay.labels.push(Label {
-            cells: super::cells(fonts, &palette_view.query, text_cells),
-            x: text_x,
-            y: query_y,
-            color: text_fg,
-            round_y_up: false,
-            text_band: None,
-        });
+        overlay.label(
+            super::cells(fonts, &palette_view.query, text_cells),
+            text_x,
+            query_y,
+            text_fg,
+        );
     }
 
     for (visible_idx, (item_idx, label)) in palette_view
@@ -261,14 +258,12 @@ pub fn command_palette(
             );
         }
 
-        overlay.labels.push(Label {
-            cells: action_label_cells(fonts, label, text_cells),
-            x: text_x,
-            y: row_y,
-            color: text_fg,
-            round_y_up: false,
-            text_band: None,
-        });
+        overlay.label(
+            action_label_cells(fonts, label, text_cells),
+            text_x,
+            row_y,
+            text_fg,
+        );
     }
     overlay
 }
