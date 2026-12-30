@@ -597,6 +597,16 @@ pub fn layout_split_tree(
             dividers: Vec::new(),
         };
     }
+    layout_split_tree_unzoomed(tree, area, constraints)
+}
+
+/// Resolve `tree` into concrete pane and divider rectangles inside `area`,
+/// ignoring zoom state.
+pub fn layout_split_tree_unzoomed(
+    tree: &SplitTree,
+    area: ViewRect,
+    constraints: LayoutConstraints,
+) -> SplitLayout {
     let mut layout = SplitLayout {
         panes: Vec::with_capacity(tree.pane_count()),
         dividers: Vec::with_capacity(tree.pane_count().saturating_sub(1)),

@@ -31,6 +31,7 @@ use super::sizing::StartupSize;
 use super::sizing::WindowConfiguration;
 use super::sizing::fitted_window_size;
 use super::sizing::initial_window_request;
+use super::sizing::scale_physical_size;
 use super::start_window_preparation;
 use super::startup_input::StartupInput;
 use super::startup_input::can_replay_startup_input;
@@ -97,12 +98,19 @@ pub(super) enum StartupX11Watch {
 }
 
 impl PendingSurface {
+    pub(super) fn reconcile_wallpaper(
+        &mut self,
+        config: &config41::Config,
+    ) -> bool {
+        let changed = self.wallpaper.reconcile(config);
+        self.wallpaper.update(self.presenter.as_mut(), changed)
+    }
+
     pub(super) fn refresh_wallpaper(
         &mut self,
         config: &config41::Config,
     ) {
-        let changed = self.wallpaper.reconcile(config);
-        if self.wallpaper.update(self.presenter.as_mut(), changed) {
+        if self.reconcile_wallpaper(config) {
             self.repaint();
         }
     }
@@ -111,10 +119,7 @@ impl PendingSurface {
         &mut self,
         config: &config41::Config,
     ) {
-        let wallpaper_changed = self.wallpaper.reconcile(config);
-        let wallpaper_needs_repaint = self
-            .wallpaper
-            .update(self.presenter.as_mut(), wallpaper_changed);
+        let wallpaper_needs_repaint = self.reconcile_wallpaper(config);
         let backdrop_needs_commit = self
             .backdrop
             .set_blur(config.background_blur)
@@ -316,9 +321,7 @@ pub(super) fn create_pending_surface(
     let wayland = WindowHost::uses_whole_logical_pixels(&window);
     let mut initial_pixels = requested.to_physical(native_scale);
     if matches!(requested, Size::Physical(_)) && wayland {
-        initial_pixels = initial_pixels
-            .to_logical::<u32>(native_scale)
-            .to_physical(native_scale);
+        initial_pixels = scale_physical_size(initial_pixels, native_scale, native_scale, true);
     }
     let mut size = StartupSize::new(window.inner_size(), initial_pixels);
     size.can_fit_fonts &= !config.fullscreen;
@@ -692,6 +695,28 @@ impl LaunchState {
         }
     }
 
+    fn submit_preparation(
+        workers: &Arc<runtime41::BoundedSlots>,
+        request: WindowPreparationRequest,
+        start_time: Instant,
+        task: &PreparationDeadline,
+        events: &WindowEventSender,
+        #[cfg(test)] pause: Option<&mut Option<super::PreparationPause>>,
+    ) -> io::Result<()> {
+        let lifetime = workers
+            .try_acquire_owned()
+            .ok_or_else(|| io::Error::other(PREPARATION_WORKERS_BUSY))?;
+        start_window_preparation(
+            request,
+            start_time,
+            task.cancellation.clone(),
+            lifetime,
+            events.clone(),
+            #[cfg(test)]
+            pause.and_then(Option::take),
+        )
+    }
+
     pub(in crate::app) fn prepare_broker_window_async(
         &mut self,
         server: Option<&Server>,
@@ -706,19 +731,13 @@ impl LaunchState {
             LaunchStage::Queued,
             LaunchStage::Preparing,
         ) {
-            let Some(lifetime) = self.broker_preparation_workers.try_acquire_owned() else {
-                return Some(finish_window_launch(
-                    Some(&requester),
-                    LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
-                ));
-            };
             let task = PreparationDeadline::new(id.deadline);
-            match start_window_preparation(
+            match Self::submit_preparation(
+                &self.broker_preparation_workers,
                 WindowPreparationRequest::Broker { id, launch },
                 Instant::now(),
-                task.cancellation.clone(),
-                lifetime,
-                events.clone(),
+                &task,
+                events,
                 #[cfg(test)]
                 None,
             ) {
@@ -791,11 +810,8 @@ impl LaunchState {
         start_time: Instant,
         task: &PreparationDeadline,
     ) -> io::Result<()> {
-        let lifetime = self
-            .local_preparation_workers
-            .try_acquire_owned()
-            .ok_or_else(|| io::Error::other(PREPARATION_WORKERS_BUSY))?;
-        start_window_preparation(
+        Self::submit_preparation(
+            &self.local_preparation_workers,
             WindowPreparationRequest::Transfer {
                 request,
                 tab: id,
@@ -803,9 +819,8 @@ impl LaunchState {
                 launch,
             },
             start_time,
-            task.cancellation.clone(),
-            lifetime,
-            events.clone(),
+            task,
+            events,
             #[cfg(test)]
             None,
         )
@@ -1100,26 +1115,20 @@ impl LaunchState {
         requester: WindowProxy,
         launch: session::SessionLaunch,
     ) -> Option<LaunchNotice> {
-        let Some(lifetime) = self.local_preparation_workers.try_acquire_owned() else {
-            return Some(finish_window_launch(
-                Some(&WindowRequester::Local(requester)),
-                LaunchFailure::NotStarted(PREPARATION_WORKERS_BUSY.into()),
-            ));
-        };
         let id = self.allocate_preparation_id();
         let start_time = Instant::now();
         let pending = LocalWindowPreparation {
             requester: requester.clone(),
             task: PreparationDeadline::new(start_time + LOCAL_PREPARATION_TIMEOUT),
         };
-        match start_window_preparation(
+        match Self::submit_preparation(
+            &self.local_preparation_workers,
             WindowPreparationRequest::Local { id, launch },
             start_time,
-            pending.task.cancellation.clone(),
-            lifetime,
-            events.clone(),
+            &pending.task,
+            events,
             #[cfg(test)]
-            self.local_preparation_pause.take(),
+            Some(&mut self.local_preparation_pause),
         ) {
             Ok(()) => {
                 self.preparing_local_windows.insert(id, pending);

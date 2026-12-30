@@ -23,13 +23,13 @@ static BLOCKING: LazyLock<Arc<Pool>> = LazyLock::new(|| {
 });
 static WORKER_RETIRE_HOOK: OnceLock<fn()> = OnceLock::new();
 
-/// Register a callback invoked on a blocking worker thread just before it
-/// retires after its idle timeout.
+/// Register a callback invoked on a blocking or I/O runtime worker thread just
+/// before it retires.
 pub fn set_worker_retire_hook(hook: fn()) {
     let _ = WORKER_RETIRE_HOOK.set(hook);
 }
 
-fn invoke_retire_hook() {
+pub(crate) fn invoke_retire_hook() {
     if let Some(hook) = WORKER_RETIRE_HOOK.get() {
         utils41::run_isolated(hook);
     }

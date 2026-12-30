@@ -11,6 +11,7 @@ use term41::split::SplitNodeId;
 use term41::split::SplitTree;
 use term41::split::find_neighbor_pane;
 use term41::split::layout_split_tree;
+use term41::split::layout_split_tree_unzoomed;
 use view41::ViewId;
 use view41::ViewRect;
 
@@ -280,13 +281,7 @@ impl TabSplits {
         if !tab.tree.is_split() {
             return None;
         }
-        let layout = if tab.tree.is_zoomed() {
-            let mut unzoomed = tab.tree.clone();
-            unzoomed.clear_zoom();
-            layout_split_tree(&unzoomed, content_rect, constraints)
-        } else {
-            layout_split_tree(&tab.tree, content_rect, constraints)
-        };
+        let layout = layout_split_tree_unzoomed(&tab.tree, content_rect, constraints);
         find_neighbor_pane(&layout, active_pane, direction)
     }
 

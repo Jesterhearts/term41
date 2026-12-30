@@ -129,15 +129,12 @@ impl WindowConfiguration {
         now: Instant,
     ) {
         let current = surface.size.current;
-        let scaled = if WindowHost::uses_whole_logical_pixels(&surface.window) {
-            current
-                .to_logical::<u32>(self.scale_factor)
-                .to_physical::<u32>(scale_factor)
-        } else {
-            current
-                .to_logical::<f64>(self.scale_factor)
-                .to_physical::<u32>(scale_factor)
-        };
+        let scaled = scale_physical_size(
+            current,
+            self.scale_factor,
+            scale_factor,
+            WindowHost::uses_whole_logical_pixels(&surface.window),
+        );
         self.scale_factor = scale_factor;
         self.extend_settle_time(now);
         let window = &surface.window;
@@ -240,6 +237,19 @@ pub(super) fn requested_window_size(
         config.gutter,
         fixed_metrics.is_some(),
     )
+}
+
+pub(super) fn scale_physical_size(
+    size: PhysicalSize<u32>,
+    from_scale: f64,
+    to_scale: f64,
+    whole_logical_pixels: bool,
+) -> PhysicalSize<u32> {
+    if whole_logical_pixels {
+        size.to_logical::<u32>(from_scale).to_physical(to_scale)
+    } else {
+        size.to_logical::<f64>(from_scale).to_physical(to_scale)
+    }
 }
 
 pub(super) fn fitted_window_size(

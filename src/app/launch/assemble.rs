@@ -43,10 +43,7 @@ fn reconcile_open_window_config(
     let fonts_changed =
         prepared.reconcile_window_config(snapshot.settings.clone(), surface.window.scale_factor());
     surface.size.can_fit_fonts &= !fonts_changed;
-    let changed = surface.wallpaper.reconcile(&prepared.config);
-    surface
-        .wallpaper
-        .update(surface.presenter.as_mut(), changed);
+    surface.reconcile_wallpaper(&prepared.config);
     if let Some(session) = &spawned.session {
         crate::renderer::grid::apply_tab_settings(
             &session.tab,
@@ -63,12 +60,12 @@ fn reconcile_open_window_config(
     surface.backdrop.sync_window_size(&surface.window);
 }
 
-fn spawn_render_thread(
+struct RenderThreadInit<'a> {
     prepared: WindowSetup,
     render_settings: RenderRestartSettings,
     window: Arc<Window>,
     display: winit::event_loop::OwnedDisplayHandle,
-    render: &RenderRuntime,
+    render: &'a RenderRuntime,
     event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<crate::tab_transfer::TabTransfer>,
     startup_release_rx: mpsc::Receiver<Vec<crate::tab_transfer::Tab>>,
@@ -76,7 +73,23 @@ fn spawn_render_thread(
     app_started: Instant,
     background: Option<crate::renderer::startup_background::StartupBackground>,
     fit_initial_fonts: bool,
-) -> io::Result<()> {
+}
+
+fn spawn_render_thread(init: RenderThreadInit<'_>) -> io::Result<()> {
+    let RenderThreadInit {
+        prepared,
+        render_settings,
+        window,
+        display,
+        render,
+        event_rx,
+        transfer_rx,
+        startup_release_rx,
+        start_time,
+        app_started,
+        background,
+        fit_initial_fonts,
+    } = init;
     let WindowSetup {
         cwd,
         config,
@@ -275,20 +288,20 @@ pub(in crate::app) fn assemble_window(
         lock_keys.watch(&window);
     }
     let focused = window.has_focus();
-    spawn_render_thread(
+    spawn_render_thread(RenderThreadInit {
         prepared,
         render_settings,
         window,
-        event_loop.owned_display_handle(),
-        &host.render,
+        display: event_loop.owned_display_handle(),
+        render: &host.render,
         event_rx,
         transfer_rx,
         startup_release_rx,
         start_time,
         app_started,
         background,
-        initial_size.is_some(),
-    )
+        fit_initial_fonts: initial_size.is_some(),
+    })
     .map_err(|error| LaunchFailure::classify(error.to_string(), child_started))?;
     Ok(AssembledWindow {
         host,

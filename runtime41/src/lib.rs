@@ -49,6 +49,7 @@ pub fn io_runtime() -> io::Result<&'static Runtime> {
     let runtime = Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("term-io")
+        .on_thread_stop(blocking::invoke_retire_hook)
         .enable_io()
         .enable_time()
         .build()?;
