@@ -21,8 +21,6 @@ pub const OXIDEAV_ENABLED: bool = cfg!(feature = "oxideav");
 use std::sync::Arc;
 use std::time::Duration;
 
-use utils41::decode_png_rgba;
-
 #[cfg(any(feature = "wallpaper", feature = "oxideav"))]
 pub(crate) const DEFAULT_MEDIA_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
@@ -181,37 +179,24 @@ impl DecodedImage {
     }
 }
 
-/// Decode an arbitrary image payload. Sniffs the format via the `infer`
-/// crate and dispatches to the right decoder. Returns `None` on unknown
-/// formats, malformed data, or formats whose decoder isn't compiled in.
+/// Decode an arbitrary image payload within a budget for all packed RGBA
+/// frames. Sniffs the format via the `infer` crate and dispatches to the right
+/// decoder. Returns `None` on unknown formats, malformed data, or formats whose
+/// decoder is not compiled in.
 ///
 /// PNG and JPEG are always available. GIF and video formats require the
-/// `oxideav` cargo feature and have a 128 MiB budget for decoded frames.
-pub fn decode_image(data: &[u8]) -> Option<DecodedImage> {
-    decode_image_with_budget(data, None)
-}
-
-/// Decode an image within a budget for all packed RGBA frames.
+/// `oxideav` cargo feature.
 pub fn decode_image_bounded(
     data: &[u8],
     max_bytes: usize,
 ) -> Option<DecodedImage> {
-    decode_image_with_budget(data, Some(max_bytes))
-}
-
-fn decode_image_with_budget(
-    data: &[u8],
-    max_bytes: Option<usize>,
-) -> Option<DecodedImage> {
     let kind = infer::get(data)?;
     match kind.mime_type() {
         mime @ ("image/png" | "image/jpeg") => {
-            try_decode_png_or_jpeg_bounded(data, mime, max_bytes.unwrap_or(usize::MAX)).ok()
+            try_decode_png_or_jpeg_bounded(data, mime, max_bytes).ok()
         }
         #[cfg(feature = "oxideav")]
-        mime if is_animated_mime(mime) => {
-            oxideav_decoder::decode(data, max_bytes.unwrap_or(DEFAULT_MEDIA_BUDGET_BYTES))
-        }
+        mime if is_animated_mime(mime) => oxideav_decoder::decode(data, max_bytes),
         _ => None,
     }
 }
@@ -228,16 +213,6 @@ fn is_animated_mime(mime: &str) -> bool {
             | "video/quicktime"
             | "video/x-msvideo"
     )
-}
-
-/// Decode a static encoded image payload in formats that are always available.
-///
-/// This intentionally excludes GIF/video even when the `oxideav` feature is
-/// enabled. Protocols that accept arbitrary image/video payloads should use
-/// [`decode_image`] instead; protocols with a PNG-shaped escape hatch can use
-/// this for the PNG baseline plus term41's JPEG compatibility extension.
-pub fn decode_png_or_jpeg(data: &[u8]) -> Option<DecodedImage> {
-    try_decode_png_or_jpeg_bounded(data, infer::get(data)?.mime_type(), usize::MAX).ok()
 }
 
 fn try_decode_png_or_jpeg_bounded(
@@ -271,33 +246,6 @@ fn try_decode_static_rgba(
         "image/jpeg" => decode_jpeg_rgba(data, max_bytes),
         _ => Err(DecodeError::InvalidData),
     }
-}
-
-/// Decode a PNG into eight-bit RGBA, including palette and tRNS transparency.
-pub fn decode_png(data: &[u8]) -> Option<DecodedImage> {
-    decode_png_bounded(data, usize::MAX)
-}
-
-fn decode_png_bounded(
-    data: &[u8],
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    let (width, height, pixels) = decode_png_rgba(data, max_bytes)?;
-    Some(DecodedImage::single_frame(width, height, pixels))
-}
-
-/// Decode a JPEG into RGBA pixels. JPEG has no alpha channel, so the decoder
-/// expands every pixel to opaque RGBA for the renderer.
-pub fn decode_jpeg(data: &[u8]) -> Option<DecodedImage> {
-    decode_jpeg_bounded(data, usize::MAX)
-}
-
-fn decode_jpeg_bounded(
-    data: &[u8],
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    let (width, height, pixels) = decode_jpeg_rgba(data, max_bytes).ok()?;
-    Some(DecodedImage::single_frame(width, height, pixels))
 }
 
 fn decode_jpeg_rgba(
@@ -390,13 +338,13 @@ mod tests {
                 "AQAAAAAAAAAAAAAAAAAAAAD/2gAMA1IARwBCAAA/AIiUhj//2Q==",
             ))
             .unwrap();
-        let image = decode_jpeg_bounded(&data, 8 * 8 * 4).unwrap();
+        let image = decode_image_bounded(&data, 8 * 8 * 4).unwrap();
         assert_eq!((image.width, image.height), (8, 8));
         let rgba = &image.frames[0].pixels;
         for pixel in rgba.as_chunks::<4>().0 {
             assert_eq!(*pixel, [18, 83, 140, 255]);
         }
-        assert!(decode_jpeg_bounded(&data, 8 * 8 * 3).is_none());
+        assert!(decode_image_bounded(&data, 8 * 8 * 3).is_none());
     }
 
     use super::*;
@@ -442,7 +390,7 @@ mod tests {
     #[test]
     fn jpeg_exif_orientation_reorders_pixels_within_the_decoded_budget() {
         let jpeg = asymmetric_jpeg();
-        let source = decode_jpeg(&jpeg).unwrap();
+        let source = decode_image_bounded(&jpeg, usize::MAX).unwrap();
         let pixels = source.frames[0].pixels.as_chunks::<4>().0;
         assert_eq!((source.width, source.height), (3, 2));
         assert!(pixels.windows(2).all(|pair| pair[0][0] < pair[1][0]));
@@ -475,8 +423,15 @@ mod tests {
                 #[cfg(feature = "terminal-graphics")]
                 let images = {
                     let payload = BASE64.encode(&tagged);
-                    let decode =
-                        |budget| kitty::decode_payload_bounded(&cmd, payload.as_bytes(), budget);
+                    let decode = |budget| {
+                        kitty::try_decode_payload_with_limits(
+                            &cmd,
+                            payload.as_bytes(),
+                            payload.len(),
+                            budget,
+                        )
+                        .ok()
+                    };
                     assert!(decode(23).is_none());
                     let [core] = images;
                     [core, decode(24).unwrap()]
@@ -500,7 +455,7 @@ mod tests {
     #[test]
     fn jpeg_ignores_invalid_exif() {
         let jpeg = asymmetric_jpeg();
-        let source = decode_jpeg(&jpeg).unwrap();
+        let source = decode_image_bounded(&jpeg, usize::MAX).unwrap();
         let mut tiff = *b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x09\0\0\0\0\0\0";
         for invalid in [
             insert_exif(&jpeg, &tiff),
@@ -515,7 +470,7 @@ mod tests {
                 insert_exif(&jpeg, &tiff)
             },
         ] {
-            let image = decode_image(&invalid).unwrap();
+            let image = decode_image_bounded(&invalid, usize::MAX).unwrap();
             assert_eq!((image.width, image.height), (3, 2));
             assert_eq!(image.frames[0].pixels, source.frames[0].pixels);
         }
@@ -525,7 +480,7 @@ mod tests {
     #[cfg(feature = "wallpaper")]
     fn wallpaper_playback_uses_jpeg_exif_orientation() {
         let jpeg = asymmetric_jpeg();
-        let source = decode_jpeg(&jpeg).unwrap();
+        let source = decode_image_bounded(&jpeg, usize::MAX).unwrap();
         let pixels = source.frames[0].pixels.as_chunks::<4>().0;
         let tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
         let tagged = insert_exif(&jpeg, tiff);
@@ -564,8 +519,8 @@ mod tests {
                 .unwrap()
                 .write_image_data(input)
                 .unwrap();
-            let image = decode_png_bounded(&encoded, 4).unwrap();
-            assert_eq!(image.frames[0].pixels, expected, "{color:?} {depth:?}");
+            let (_, _, pixels) = decode_static_rgba(&encoded, 4).unwrap();
+            assert_eq!(pixels, expected, "{color:?} {depth:?}");
         }
     }
 
@@ -583,9 +538,9 @@ mod tests {
                 .write_image_data(&[0, 1])
                 .unwrap();
         }
-        assert!(decode_png_bounded(&encoded, 7).is_none());
-        let image = decode_png_bounded(&encoded, 8).unwrap();
-        assert_eq!(image.frames[0].pixels, [12, 34, 56, 0, 78, 90, 123, 127]);
+        assert!(decode_static_rgba(&encoded, 7).is_none());
+        let (_, _, pixels) = decode_static_rgba(&encoded, 8).unwrap();
+        assert_eq!(pixels, [12, 34, 56, 0, 78, 90, 123, 127]);
     }
 
     fn frame(delay_ms: u64) -> Frame {
@@ -658,7 +613,7 @@ mod tests {
     #[test]
     fn decode_image_accepts_jpeg() {
         let bytes = BASE64.decode(SMALL_JPEG_B64).expect("valid fixture");
-        let img = decode_image(&bytes).expect("decode ok");
+        let img = decode_image_bounded(&bytes, usize::MAX).expect("decode ok");
         assert_eq!((img.width, img.height), (15, 7));
         assert_eq!(img.frames[0].pixels.len(), 15 * 7 * 4);
     }

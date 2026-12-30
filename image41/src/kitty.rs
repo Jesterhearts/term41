@@ -35,13 +35,6 @@ pub use command::KittyReply;
 pub use command::MalformedKittyCommand;
 pub use command::parse_command;
 pub use decode::TEMPORARY_FILE_TRANSMISSION_SUPPORTED;
-#[cfg(feature = "file-media")]
-pub use decode::decode_file_payload_from_path;
-#[cfg(feature = "file-media")]
-pub use decode::decode_file_payload_with_limits;
-pub use decode::decode_payload;
-pub use decode::decode_payload_bounded;
-pub use decode::decode_payload_with_limits;
 pub use decode::file_payload_path;
 pub use decode::resolve_file_payload_path;
 pub use decode::temporary_media_path;

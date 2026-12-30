@@ -19,43 +19,6 @@ use crate::DecodeError::InvalidData;
 use crate::DecodedImage;
 use crate::rgba_bytes;
 
-/// Decode a base64 payload, optionally decompress, then interpret as pixels.
-///
-/// Returns `None` on any decoding failure (bad base64, corrupt PNG, wrong
-/// dimensions, etc.). Compressed payloads must contain one complete zlib
-/// stream. Compressed RGB and RGBA must match the declared pixel count.
-pub fn decode_payload(
-    format: &ImageData,
-    raw_b64: &[u8],
-) -> Option<DecodedImage> {
-    decode_payload_bounded(format, raw_b64, usize::MAX)
-}
-
-/// Decode with a bound on inflated data and decoded RGBA bytes.
-pub fn decode_payload_bounded(
-    format: &ImageData,
-    raw_b64: &[u8],
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    use base64::Engine;
-    let engine = base64::engine::general_purpose::STANDARD;
-
-    let decoded = engine.decode(raw_b64).ok()?;
-
-    decode_data(format, decoded, max_bytes, max_bytes).ok()
-}
-
-/// Bound the encoded payload, inflated file data, and retained pixels
-/// independently.
-pub fn decode_payload_with_limits(
-    format: &ImageData,
-    raw_b64: &[u8],
-    payload_limit: usize,
-    decoded_limit: usize,
-) -> Option<DecodedImage> {
-    try_decode_payload_with_limits(format, raw_b64, payload_limit, decoded_limit).ok()
-}
-
 /// Decode an inline transfer, preserving failures of the decoded pixel budget.
 pub fn try_decode_payload_with_limits(
     format: &ImageData,
@@ -93,27 +56,6 @@ pub fn resolve_file_payload_path(
 ) -> Option<PathBuf> {
     // Ordinary file transfers never grant permission to unlink a name.
     (!delete && path.is_absolute()).then(|| path.to_owned())
-}
-
-#[cfg(feature = "file-media")]
-pub fn decode_file_payload_from_path(
-    format: &ImageData,
-    path: &Path,
-    delete: bool,
-    max_bytes: usize,
-) -> Option<DecodedImage> {
-    decode_file_payload_with_limits(format, path, delete, max_bytes, max_bytes)
-}
-
-#[cfg(feature = "file-media")]
-pub fn decode_file_payload_with_limits(
-    format: &ImageData,
-    path: &Path,
-    delete: bool,
-    payload_limit: usize,
-    decoded_limit: usize,
-) -> Option<DecodedImage> {
-    try_decode_file_payload_with_limits(format, path, delete, payload_limit, decoded_limit).ok()
 }
 
 /// Decode a file transfer, preserving failures of the decoded pixel budget.
@@ -580,6 +522,32 @@ mod tests {
         parse_command(control).action.unwrap().image_data().unwrap()
     }
 
+    fn decode_payload(
+        format: &ImageData,
+        raw_b64: &[u8],
+    ) -> Option<DecodedImage> {
+        try_decode_payload_with_limits(format, raw_b64, usize::MAX, usize::MAX).ok()
+    }
+
+    fn decode_payload_bounded(
+        format: &ImageData,
+        raw_b64: &[u8],
+        max_bytes: usize,
+    ) -> Option<DecodedImage> {
+        try_decode_payload_with_limits(format, raw_b64, raw_b64.len().max(max_bytes), max_bytes)
+            .ok()
+    }
+
+    #[cfg(feature = "file-media")]
+    fn decode_file_payload_from_path(
+        format: &ImageData,
+        path: &Path,
+        delete: bool,
+        max_bytes: usize,
+    ) -> Option<DecodedImage> {
+        try_decode_file_payload_with_limits(format, path, delete, max_bytes, max_bytes).ok()
+    }
+
     #[test]
     fn temporary_media_rejects_traversal_and_ordinary_file_names() {
         for name in ["", "/", "..", "/../data", "/a/b", "a\\b", "test\0file"] {
@@ -874,16 +842,20 @@ mod tests {
         let payload = base64::engine::general_purpose::STANDARD.encode(png);
         let cmd = parse_image_data(b"a=t,f=100");
         assert_eq!(
-            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 4)
+            try_decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 4)
                 .unwrap()
                 .frames[0]
                 .pixels,
             [1, 2, 3, 255]
         );
-        assert!(decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 3).is_none());
-        assert!(
-            decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len() - 1, 4).is_none()
-        );
+        assert!(matches!(
+            try_decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len(), 3),
+            Err(BudgetExceeded)
+        ));
+        assert!(matches!(
+            try_decode_payload_with_limits(&cmd, payload.as_bytes(), payload.len() - 1, 4),
+            Err(InvalidData)
+        ));
     }
 
     #[test]

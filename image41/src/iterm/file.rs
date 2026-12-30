@@ -289,13 +289,13 @@ impl ChunkedTransmission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode_image;
+    use crate::decode_image_bounded;
 
     const PAYLOAD_LIMIT: usize = 128;
 
     /// 1x1 red PNG (8-bit RGBA), base64-encoded. Built by hand to keep the
-    /// test fixture self-contained - any corruption would make `decode_png`
-    /// return `None`, which is exactly what we're checking against.
+    /// test fixture self-contained - any corruption would make PNG decoding
+    /// return `None`, which is exactly what we are checking against.
     const RED_PIXEL_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/\
          iZk9HQAAAABJRU5ErkJggg==";
@@ -453,12 +453,12 @@ mod tests {
     #[test]
     fn decode_payload_accepts_png() {
         let bytes = BASE64.decode(RED_PIXEL_PNG_B64).unwrap();
-        let img = decode_image(&bytes).expect("decode ok");
+        let img = decode_image_bounded(&bytes, usize::MAX).expect("decode ok");
         assert_eq!((img.width, img.height), (1, 1));
     }
 
     #[test]
     fn decode_payload_rejects_garbage() {
-        assert!(decode_image(b"not an image").is_none());
+        assert!(decode_image_bounded(b"not an image", usize::MAX).is_none());
     }
 }

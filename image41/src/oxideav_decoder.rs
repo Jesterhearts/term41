@@ -575,7 +575,8 @@ mod tests {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(TWO_FRAME_GIF_B64)
             .unwrap();
-        let img = crate::decode_image(&bytes).expect("gif decodes");
+        let img = crate::decode_image_bounded(&bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES)
+            .expect("gif decodes");
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(img.frames.len(), 2);
         assert_eq!(img.frames[0].delay, Duration::from_millis(30));
@@ -595,7 +596,7 @@ mod tests {
             .position(|bytes| bytes == b"NETSCAPE2.0")
             .unwrap();
         bytes.drain(extension - 3..extension + 16);
-        let image = crate::decode_image(&bytes).unwrap();
+        let image = crate::decode_image_bounded(&bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES).unwrap();
         assert_eq!(image.play_count.unwrap().get(), 1);
         assert_eq!(image.frame_timing(Duration::from_millis(30)), (1, None));
         assert_eq!(image.frame_timing(Duration::from_secs(10)), (1, None));
@@ -622,7 +623,8 @@ mod tests {
         let mut damaged = bytes[44..70].to_vec();
         damaged[20..25].fill(0xff);
         bytes.splice(70..70, damaged);
-        let image = crate::decode_image(&bytes).expect("remaining frames decode");
+        let image = crate::decode_image_bounded(&bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES)
+            .expect("remaining frames decode");
         assert_eq!(image.frames.len(), 2);
         assert_eq!(image.frames[0].pixels, [255, 0, 0, 255].repeat(2));
         assert_eq!(image.frames[1].pixels, [0, 0, 255, 255].repeat(2));
@@ -637,7 +639,8 @@ mod tests {
             assert!(frame.known_opaque);
             assert!(frame.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         }
-        let image = crate::decode_image(bytes).expect("VP8 video decodes");
+        let image = crate::decode_image_bounded(bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES)
+            .expect("VP8 video decodes");
         assert_eq!((image.width, image.height), (32, 32));
         assert_eq!(image.frames.len(), 5);
         for frame in image.frames.iter() {
@@ -717,7 +720,7 @@ mod tests {
     #[test]
     fn mp4_display_rotations_preserve_frame_timing_and_budget() {
         let bytes = include_bytes!("../tests/fixtures/display-matrix.mp4");
-        let source = crate::decode_image(bytes).unwrap();
+        let source = crate::decode_image_bounded(bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES).unwrap();
         let (width, height) = (source.width as usize, source.height as usize);
         assert_eq!((width, height), (32, 16));
         assert_eq!(source.frames.len(), 2);
@@ -765,9 +768,12 @@ mod tests {
             .probe_input(&mut Cursor::new(bytes), None)
             .unwrap();
         assert_eq!(format, "mov");
-        let source =
-            crate::decode_image(include_bytes!("../tests/fixtures/display-matrix.mp4")).unwrap();
-        let image = crate::decode_image(bytes).unwrap();
+        let source = crate::decode_image_bounded(
+            include_bytes!("../tests/fixtures/display-matrix.mp4"),
+            crate::DEFAULT_MEDIA_BUDGET_BYTES,
+        )
+        .unwrap();
+        let image = crate::decode_image_bounded(bytes, crate::DEFAULT_MEDIA_BUDGET_BYTES).unwrap();
         assert_eq!((image.width, image.height), (16, 32));
         assert_eq!(image.frames.len(), 2);
         let mut reader = FrameReader::open(bytes.to_vec()).unwrap();

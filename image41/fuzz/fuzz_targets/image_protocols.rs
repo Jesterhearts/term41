@@ -31,7 +31,13 @@ fuzz_target!(|input: &[u8]| {
             if data.medium != image41::kitty::TransmissionMedium::Direct {
                 return;
             }
-            image41::kitty::decode_payload_bounded(&data, &command.payload, DECODED_LIMIT)
+            image41::kitty::try_decode_payload_with_limits(
+                &data,
+                &command.payload,
+                DECODED_LIMIT,
+                DECODED_LIMIT,
+            )
+            .ok()
         }
         _ => image41::iterm::parse_file(payload, ITERM_BASE64_LIMIT)
             .and_then(|command| image41::decode_image_bounded(&command.payload, DECODED_LIMIT)),
