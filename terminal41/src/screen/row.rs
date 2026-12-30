@@ -437,7 +437,7 @@ impl RowText<'_> {
         }
     }
 
-    fn text_slice(
+    pub(crate) fn text_slice(
         &self,
         mut columns: std::ops::Range<usize>,
         trim: bool,
@@ -454,18 +454,6 @@ impl RowText<'_> {
             columns.end
         };
         &self.cells[columns.start..end]
-    }
-
-    pub(crate) fn text_byte_len(
-        &self,
-        columns: std::ops::Range<usize>,
-        trim: bool,
-    ) -> usize {
-        self.text_slice(columns, trim)
-            .iter()
-            .fold(0usize, |acc, cell| {
-                acc.saturating_add(font41::drcs_cell_text(cell).len())
-            })
     }
 
     pub(crate) fn append_text(

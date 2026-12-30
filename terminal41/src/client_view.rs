@@ -81,9 +81,9 @@ pub struct ClientView {
     /// scrollback selections survive live output.
     pub(crate) selection: Option<Selection>,
     selection_revision: u64,
-    pub(crate) selected_text_baseline: selection::SelectionTextBaseline,
-    /// Original cell text for a selection created by closing search.
-    pub(crate) search_selection_cells: Option<selection::search::SearchSelectionCells>,
+    pub(crate) selection_baseline: selection::SelectionRowHashes,
+    /// True when the active selection was promoted from closing search.
+    pub(crate) is_search_selection: bool,
     pub(crate) search: SearchState,
     /// Row-level snapshot invalidation state and sticky-prompt cache.
     pub(crate) snapshot: SnapshotState,
@@ -125,8 +125,8 @@ impl ClientView {
             client_grid_size,
             selection: None,
             selection_revision: 0,
-            selected_text_baseline: Default::default(),
-            search_selection_cells: None,
+            selection_baseline: Default::default(),
+            is_search_selection: false,
             search: SearchState::new(),
             snapshot,
             synchronized_scene,
@@ -334,9 +334,9 @@ impl ClientView {
         selection: Option<Selection>,
     ) {
         self.selection = selection;
-        self.search_selection_cells = None;
+        self.is_search_selection = false;
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.selected_text_baseline = selection::SelectionTextBaseline::capture(
+        self.selection_baseline = selection::SelectionRowHashes::capture(
             self.selection.as_ref(),
             &pane.active,
             &pane.viewport,
@@ -353,9 +353,9 @@ impl ClientView {
     }
 
     fn clear_selection_after_take(&mut self) {
-        self.search_selection_cells = None;
+        self.is_search_selection = false;
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.selected_text_baseline = Default::default();
+        self.selection_baseline = Default::default();
         self.snapshot.mark_all();
     }
 
@@ -408,24 +408,15 @@ impl ClientView {
         if damaged.is_empty() || self.selection.is_none() {
             return false;
         }
-        let mut text = String::new();
-        let mut cell_scratch = Vec::new();
         let changed = self.selection.as_ref().is_some_and(|selection| {
             damaged.iter().any(|damage| {
-                !self.selected_text_baseline.matches_row(
+                !self.selection_baseline.matches_row(
                     selection,
+                    self.is_search_selection,
                     &pane.active,
+                    pane.viewport.cols,
                     damage.row,
-                    &mut text,
-                ) || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                    !cells.matches_row(
-                        selection,
-                        &pane.active,
-                        pane.viewport.cols,
-                        damage.row,
-                        &mut cell_scratch,
-                    )
-                })
+                )
             })
         });
         if changed {
@@ -486,17 +477,7 @@ impl ClientView {
         if selection.is_empty() {
             return false;
         }
-        if uncaptured_baseline_hit_for(&self.selected_text_baseline, selection, edited, wrap_rows)
-            || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                uncaptured_search_cells_hit(cells, selection, edited, wrap_rows)
-            })
-            || unbaselined_selection_hit_for(
-                &self.selected_text_baseline,
-                selection,
-                edited,
-                wrap_rows,
-            )
-        {
+        if unbaselined_selection_hit_for(&self.selection_baseline, selection, edited, wrap_rows) {
             return self.clear_selection_internal();
         }
         if sized_text_changed && edited.is_none() && wrap_rows.is_none() {
@@ -510,22 +491,14 @@ impl ClientView {
         selection: &Selection,
         pane: &PaneCore,
         row: u64,
-        text: &mut String,
-        cell_scratch: &mut Vec<u8>,
     ) -> bool {
-        !self
-            .selected_text_baseline
-            .matches_row(selection, &pane.active, row, text)
-            || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                cells.contains_row(row)
-                    && !cells.matches_row(
-                        selection,
-                        &pane.active,
-                        pane.viewport.cols,
-                        row,
-                        cell_scratch,
-                    )
-            })
+        !self.selection_baseline.matches_row(
+            selection,
+            self.is_search_selection,
+            &pane.active,
+            pane.viewport.cols,
+            row,
+        )
     }
 
     fn validate_touched_selection_rows(
@@ -568,8 +541,6 @@ impl ClientView {
             return false;
         };
         let (start, end) = selection.ordered();
-        let mut text = String::new();
-        let mut cell_scratch = Vec::new();
         let mut checked = CheckedRows::None;
         let mut changed = false;
 
@@ -581,13 +552,7 @@ impl ClientView {
                 for row in lo..hi {
                     if selection_intersects_cell_range_for(selection, row, &span.cols, span.scale)
                         && checked.insert(row)
-                        && self.selection_row_changed(
-                            selection,
-                            pane,
-                            row,
-                            &mut text,
-                            &mut cell_scratch,
-                        )
+                        && self.selection_row_changed(selection, pane, row)
                     {
                         changed = true;
                         break;
@@ -607,13 +572,7 @@ impl ClientView {
                         if selection_intersects_cell_range_for(
                             selection, row, &span.cols, span.scale,
                         ) && checked.insert(row)
-                            && self.selection_row_changed(
-                                selection,
-                                pane,
-                                row,
-                                &mut text,
-                                &mut cell_scratch,
-                            )
+                            && self.selection_row_changed(selection, pane, row)
                         {
                             changed = true;
                             break;
@@ -629,15 +588,7 @@ impl ClientView {
                     let lo = (doc_origin + range.start as u64).max(start.row);
                     let hi = (doc_origin + range.end as u64).min(end.row.saturating_add(1));
                     for row in lo..hi {
-                        if checked.insert(row)
-                            && self.selection_row_changed(
-                                selection,
-                                pane,
-                                row,
-                                &mut text,
-                                &mut cell_scratch,
-                            )
-                        {
+                        if checked.insert(row) && self.selection_row_changed(selection, pane, row) {
                             changed = true;
                             break;
                         }
@@ -652,15 +603,7 @@ impl ClientView {
             let lo = range.start.max(start.row);
             let hi = range.end.min(end.row.saturating_add(1));
             for row in lo..hi {
-                if checked.insert(row)
-                    && self.selection_row_changed(
-                        selection,
-                        pane,
-                        row,
-                        &mut text,
-                        &mut cell_scratch,
-                    )
-                {
+                if checked.insert(row) && self.selection_row_changed(selection, pane, row) {
                     changed = true;
                     break;
                 }
@@ -720,24 +663,10 @@ impl ClientView {
         if self.selection_endpoints_invalid(pane) {
             return self.clear_selection_internal();
         }
-        let mut text = String::new();
-        let mut cell_scratch = Vec::new();
         let changed = self.selection.as_ref().is_some_and(|selection| {
-            self.selected_text_baseline.row_ids().any(|row| {
-                !self
-                    .selected_text_baseline
-                    .matches_row(selection, &pane.active, row, &mut text)
-                    || self.search_selection_cells.as_ref().is_some_and(|cells| {
-                        cells.contains_row(row)
-                            && !cells.matches_row(
-                                selection,
-                                &pane.active,
-                                pane.viewport.cols,
-                                row,
-                                &mut cell_scratch,
-                            )
-                    })
-            })
+            self.selection_baseline
+                .row_ids()
+                .any(|row| self.selection_row_changed(selection, pane, row))
         });
         if changed {
             self.clear_selection_internal();
@@ -774,16 +703,7 @@ impl ClientView {
                 .is_some_and(|selection| {
                     erased_sized_cells.iter().any(|(row, cols)| {
                         selection_intersects_cell_range_for(selection, *row, cols, 1)
-                            && (!self.selected_text_baseline.contains_row(*row)
-                                || self
-                                    .selected_text_baseline
-                                    .uncaptured_rows()
-                                    .is_some_and(|range| range.contains(row))
-                                || self
-                                    .search_selection_cells
-                                    .as_ref()
-                                    .and_then(|cells| cells.uncaptured_rows())
-                                    .is_some_and(|range| range.contains(row)))
+                            && !self.selection_baseline.contains_row(*row)
                     })
                 });
             if unbaselined_erased_hit {
@@ -800,14 +720,18 @@ impl ClientView {
                 self.validate_selection_against_pane(pane);
             }
             if let Some(selection) = self.selection.as_ref() {
-                self.selected_text_baseline = selection::SelectionTextBaseline::capture(
-                    Some(selection),
-                    &pane.active,
-                    &pane.viewport,
-                );
-                if self.search_selection_cells.is_some() {
-                    self.search_selection_cells = selection::search::SearchSelectionCells::capture(
+                if self.is_search_selection
+                    && let Some(baseline) = selection::SelectionRowHashes::capture_search(
                         selection,
+                        &pane.active,
+                        &pane.viewport,
+                    )
+                {
+                    self.selection_baseline = baseline;
+                } else {
+                    self.is_search_selection = false;
+                    self.selection_baseline = selection::SelectionRowHashes::capture(
+                        Some(selection),
                         &pane.active,
                         &pane.viewport,
                     );
@@ -896,10 +820,7 @@ impl ClientView {
             .is_some_and(|current| current.ordered().1.row >= active_base)
             && matches!(transition, screen::CommandBlockTransition::Archived { .. })
         {
-            self.selected_text_baseline.rebase_rows(active_base, popped);
-            if let Some(cells) = &mut self.search_selection_cells {
-                cells.rebase_rows(active_base, popped);
-            }
+            self.selection_baseline.rebase_rows(active_base, popped);
         }
         let had_selection = self.selection.is_some();
         let changed = crate::osc::shell_integration::update_selection_after_prompt(
@@ -935,11 +856,8 @@ impl ClientView {
             ] {
                 point.row -= completed_rows;
             }
-            self.selected_text_baseline
+            self.selection_baseline
                 .rebase_rows(first_active_row, completed_rows);
-            if let Some(cells) = &mut self.search_selection_cells {
-                cells.rebase_rows(first_active_row, completed_rows);
-            }
             return true;
         }
         false
@@ -1085,7 +1003,7 @@ impl ClientView {
         let current_offset = self.viewport_offset(pane);
         let offset = match action {
             SearchAction::Open | SearchAction::OpenRegex => {
-                if self.search_selection_cells.is_some() {
+                if self.is_search_selection {
                     selection_changed |= self.clear_selection_internal();
                 }
                 let mode = if matches!(action, SearchAction::OpenRegex) {
@@ -1104,17 +1022,19 @@ impl ClientView {
             SearchAction::Close => {
                 let mut selection = None;
                 selection::close_search(&mut self.search, &mut selection);
-                if let Some(selection) = selection {
-                    let cells = selection::search::SearchSelectionCells::capture(
+                if let Some(selection) = selection
+                    && let Some(baseline) = selection::SelectionRowHashes::capture_search(
                         &selection,
                         &pane.active,
                         &pane.viewport,
-                    );
-                    if let Some(cells) = cells {
-                        self.set_selection_for_pane(pane, Some(selection));
-                        self.search_selection_cells = Some(cells);
-                        selection_changed = true;
-                    }
+                    )
+                {
+                    self.selection = Some(selection);
+                    self.selection_baseline = baseline;
+                    self.is_search_selection = true;
+                    self.selection_revision = self.selection_revision.wrapping_add(1);
+                    self.snapshot.mark_all();
+                    selection_changed = true;
                 }
                 current_offset
             }
@@ -1201,7 +1121,7 @@ impl ClientView {
 }
 
 fn unbaselined_selection_hit_for(
-    baseline: &selection::SelectionTextBaseline,
+    baseline: &selection::SelectionRowHashes,
     selection: &Selection,
     edited_rows: Option<EditedRegionRef<'_>>,
     wrap_rows: Option<&Range<u64>>,
@@ -1247,70 +1167,6 @@ fn unbaselined_selection_hit_for(
         })
     });
     edited_hit || wrap_rows.is_some_and(range_hits_unbaselined)
-}
-
-fn uncaptured_range_hit(
-    uncaptured: &std::ops::RangeInclusive<u64>,
-    selection: &Selection,
-    edited_rows: Option<EditedRegionRef<'_>>,
-    wrap_rows: Option<&Range<u64>>,
-) -> bool {
-    let (_, end) = selection.ordered();
-    let overlaps = |range: &Range<u64>| {
-        !range.is_empty() && range.start <= *uncaptured.end() && *uncaptured.start() < range.end
-    };
-    let edited_hit = edited_rows.is_some_and(|edited| {
-        let doc_origin = edited.doc_origin;
-        edited.region.cell_spans.iter().any(|span| {
-            if span.rows.is_empty() || span.cols.is_empty() {
-                return false;
-            }
-            let lo = (doc_origin + span.rows.start as u64).max(*uncaptured.start());
-            let hi = (doc_origin + span.rows.end as u64).min(uncaptured.end().saturating_add(1));
-            lo < hi
-                && (lo..hi).any(|row| {
-                    selection_intersects_cell_range_for(selection, row, &span.cols, span.scale)
-                })
-        }) || edited.region.wrap_padding_spans.iter().any(|span| {
-            if span.rows.is_empty() || span.cols.is_empty() {
-                return false;
-            }
-            let lo = (doc_origin + span.rows.start as u64).max(*uncaptured.start());
-            let hi = (doc_origin + span.rows.end as u64)
-                .min(uncaptured.end().saturating_add(1))
-                .min(end.row);
-            lo < hi
-                && (lo..hi).any(|row| {
-                    selection_intersects_cell_range_for(selection, row, &span.cols, span.scale)
-                })
-        }) || edited.region.full_rows.iter().any(|range| {
-            let doc_range = doc_origin + range.start as u64..doc_origin + range.end as u64;
-            overlaps(&doc_range)
-        })
-    });
-    edited_hit || wrap_rows.is_some_and(overlaps)
-}
-
-fn uncaptured_baseline_hit_for(
-    baseline: &selection::SelectionTextBaseline,
-    selection: &Selection,
-    edited_rows: Option<EditedRegionRef<'_>>,
-    wrap_rows: Option<&Range<u64>>,
-) -> bool {
-    baseline.uncaptured_rows().is_some_and(|uncaptured| {
-        uncaptured_range_hit(uncaptured, selection, edited_rows, wrap_rows)
-    })
-}
-
-fn uncaptured_search_cells_hit(
-    cells: &selection::search::SearchSelectionCells,
-    selection: &Selection,
-    edited_rows: Option<EditedRegionRef<'_>>,
-    wrap_rows: Option<&Range<u64>>,
-) -> bool {
-    cells.uncaptured_rows().is_some_and(|uncaptured| {
-        uncaptured_range_hit(uncaptured, selection, edited_rows, wrap_rows)
-    })
 }
 
 fn selection_intersects_cell_range_for(

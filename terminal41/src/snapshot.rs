@@ -1022,7 +1022,7 @@ fn snapshot_highlights(
     };
     let mut active_match = matched.clone();
     if view.selection.is_some() || highlight {
-        let limit = if highlight || view.search_selection_cells.is_some() {
+        let limit = if highlight || view.is_search_selection {
             crate::selection::search::searchable_cells(grid_row, pane.viewport.cols).len() as u32
         } else {
             cols
@@ -1046,7 +1046,7 @@ fn snapshot_highlights(
             let index = index as usize;
             let searchable = offset != 0 || col < limit;
             if let Some(selection) = &view.selection
-                && (view.search_selection_cells.is_none() || searchable)
+                && (!view.is_search_selection || searchable)
             {
                 let scale = if offset == 0 { columns_per_cell } else { 1 };
                 selected[index] = is_rendered_row_cell_selected(

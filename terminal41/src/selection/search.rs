@@ -10,9 +10,7 @@ use smol_str::SmolStr;
 use utils41::Instant;
 
 #[cfg(test)]
-use super::MAX_SELECTION_BASELINE_BYTES;
-use super::RowBaselineStore;
-use super::editable_selection_rows;
+use super::MAX_SELECTION_BASELINE_ROWS;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
@@ -960,131 +958,13 @@ pub fn close_search(
     reset_scan(search);
 }
 
-/// Original searchable cells for mutable rows of a search-promoted selection.
-/// Copy text alone does not distinguish reserved cells or a hard line break
-/// from a soft wrap. Stored in a bounded, length-prefixed byte buffer so large
-/// regex matches stay compact and responsive on close.
-#[derive(Debug, Default)]
-pub(crate) struct SearchSelectionCells {
-    store: RowBaselineStore,
-}
-
-impl SearchSelectionCells {
-    pub(crate) fn capture(
-        selection: &Selection,
-        screen: &Screen,
-        viewport: &Viewport,
-    ) -> Option<Self> {
-        let (start, end) = selection.ordered();
-        selected_search_row(screen, start.row, start, end, viewport.cols)?;
-        if end.row != start.row {
-            selected_search_row(screen, end.row, start, end, viewport.cols)?;
-        }
-        let mut cells = Self::default();
-        let Some(editable) = editable_selection_rows(screen, viewport, selection) else {
-            return Some(cells);
-        };
-        let editable_start = *editable.start();
-        for id in editable.rev() {
-            let selected = selected_search_row(screen, id, start, end, viewport.cols)?;
-            let row_bytes = encoded_search_cells_len(selected);
-            if !cells.store.push_row(id, editable_start, row_bytes, |data| {
-                encode_search_cells(selected, data);
-            }) {
-                break;
-            }
-        }
-        Some(cells)
-    }
-
-    pub(crate) fn rebase_rows(
-        &mut self,
-        from: u64,
-        subtract: u64,
-    ) {
-        self.store.rebase_rows(from, subtract);
-    }
-
-    pub(crate) fn uncaptured_rows(&self) -> Option<&std::ops::RangeInclusive<u64>> {
-        self.store.uncaptured_rows()
-    }
-
-    pub(crate) fn contains_row(
-        &self,
-        row: u64,
-    ) -> bool {
-        self.store.contains_row(row)
-    }
-
-    pub(crate) fn matches_row(
-        &self,
-        selection: &Selection,
-        screen: &Screen,
-        cols: u32,
-        id: u64,
-        scratch: &mut Vec<u8>,
-    ) -> bool {
-        let Some(expected) = self.store.row_bytes(id) else {
-            return false;
-        };
-        let (start, end) = selection.ordered();
-        let Some(selected) = selected_search_row(screen, id, start, end, cols) else {
-            return false;
-        };
-        scratch.clear();
-        encode_search_cells(selected, scratch);
-        expected == scratch.as_slice()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_capacity(&self) -> usize {
-        self.store.retained_capacity()
-    }
-}
-
-fn encoded_search_cells_len(cells: &[SmolStr]) -> usize {
-    let mut total = 0usize;
-    for cell in cells {
-        let mut len = cell.len();
-        let mut prefix_bytes = 1usize;
-        while len >= 0x80 {
-            len >>= 7;
-            prefix_bytes += 1;
-        }
-        total = total
-            .saturating_add(prefix_bytes)
-            .saturating_add(cell.len());
-    }
-    total
-}
-
-fn encode_search_cells(
-    cells: &[SmolStr],
-    out: &mut Vec<u8>,
-) {
-    for cell in cells {
-        let mut len = cell.len();
-        loop {
-            let byte = (len & 0x7f) as u8;
-            len >>= 7;
-            if len == 0 {
-                out.push(byte);
-                break;
-            }
-            out.push(byte | 0x80);
-        }
-        out.extend_from_slice(cell.as_bytes());
-    }
-}
-
-fn selected_search_row(
-    screen: &Screen,
+pub(super) fn selected_search_row_from(
+    row: &Row,
     id: u64,
     start: SelectionPoint,
     end: SelectionPoint,
     cols: u32,
 ) -> Option<&[SmolStr]> {
-    let row = super::document::rendered_row_ref(screen, id)?;
     if id < end.row && !row.wrapped {
         return None;
     }
@@ -3707,20 +3587,12 @@ mod tests {
 
         term.update_search(SearchAction::Close);
         assert!(term.selection().is_some());
-        let search_cap = term
-            .view
-            .search_selection_cells
-            .as_ref()
-            .expect("search selection tracked")
-            .retained_capacity();
-        let text_cap = term.view.selected_text_baseline.retained_capacity();
+        assert!(term.view.is_search_selection);
+        let retained = term.view.selection_baseline.retained_bytes();
+        let cap = MAX_SELECTION_BASELINE_ROWS * std::mem::size_of::<(u64, u128)>();
         assert!(
-            search_cap <= MAX_SELECTION_BASELINE_BYTES,
-            "search cell baseline capacity exceeded cap: {search_cap}"
-        );
-        assert!(
-            text_cap <= MAX_SELECTION_BASELINE_BYTES,
-            "selection text baseline capacity exceeded cap: {text_cap}"
+            retained <= cap,
+            "selection hash baseline exceeded cap: {retained} > {cap}"
         );
 
         // Redrawing identical text on the live viewport preserves the
@@ -3734,7 +3606,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_oversized_single_row_regex_match_retains_zero_baseline_capacity() {
+    fn closing_oversized_single_row_regex_match_retains_constant_row_hash() {
         let mut term = TestTerm::new(120, 4, 100, 16, 8);
         let big_cell: SmolStr = "a".repeat(4_096).into();
         for cell in &mut term.pane.active.grid.rows[0].cells[..120] {
@@ -3748,17 +3620,13 @@ mod tests {
 
         term.update_search(SearchAction::Close);
         assert!(term.selection().is_some());
+        assert!(term.view.is_search_selection);
         assert_eq!(
-            term.view
-                .search_selection_cells
-                .as_ref()
-                .expect("search selection tracked")
-                .retained_capacity(),
-            0
+            term.view.selection_baseline.retained_bytes(),
+            std::mem::size_of::<(u64, u128)>()
         );
-        assert_eq!(term.view.selected_text_baseline.retained_capacity(), 0);
 
-        // Any edit to an uncaptured oversized row conservatively clears it.
+        // Overwriting the oversized cell with different text clears it.
         term.process(b"\x1b[1;1Ha");
         assert!(term.selection().is_none());
     }

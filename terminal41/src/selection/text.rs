@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::ops::Range;
 use std::ops::RangeInclusive;
 
@@ -15,10 +18,10 @@ use crate::Viewport;
 use crate::screen;
 use crate::screen::row::RowText;
 
-/// Upper bound on retained per-row baseline bytes for edit invalidation.
+/// Upper bound on retained per-row hashes for edit invalidation.
 /// Rows outside the live editable viewport or beyond this cap are treated as
 /// changed if damaged, keeping close-search and selection capture bounded.
-pub(crate) const MAX_SELECTION_BASELINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SELECTION_BASELINE_ROWS: usize = 2048;
 
 /// Document rows in `selection` that live in mutable screen storage (the live
 /// viewport plus one wrap predecessor row, or all active pages in page memory).
@@ -48,56 +51,149 @@ pub(crate) fn editable_selection_rows(
     (from <= to).then_some(from..=to)
 }
 
-/// Grow a baseline buffer in powers of two without exceeding `max_bytes`,
-/// preventing `Vec` doubling from retaining more than the cap.
-fn reserve_bounded(
-    buf_len: usize,
-    buf_cap: usize,
-    additional: usize,
-    max_bytes: usize,
-    reserve_exact: impl FnOnce(usize),
-) {
-    let needed = buf_len.saturating_add(additional);
-    if needed <= buf_cap {
-        return;
-    }
-    let target = needed.next_power_of_two().min(max_bytes);
-    reserve_exact(target - buf_len);
+struct RowHasher {
+    lo: DefaultHasher,
+    hi: DefaultHasher,
 }
 
-/// Bounded per-row byte store shared by selection text and search cell
-/// edit-invalidation baselines.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct RowBaselineStore {
-    data: Vec<u8>,
-    rows: HashMap<u64, Range<usize>>,
-    /// Editable rows that did not fit within the byte budget.
-    uncaptured_rows: Option<RangeInclusive<u64>>,
-}
-
-impl RowBaselineStore {
-    pub(crate) fn push_row(
-        &mut self,
-        id: u64,
-        editable_start: u64,
-        row_bytes: usize,
-        append: impl FnOnce(&mut Vec<u8>),
-    ) -> bool {
-        if self.data.len().saturating_add(row_bytes) > MAX_SELECTION_BASELINE_BYTES {
-            self.uncaptured_rows = Some(editable_start..=id);
-            return false;
+impl RowHasher {
+    fn new(states: &(RandomState, RandomState)) -> Self {
+        Self {
+            lo: states.0.build_hasher(),
+            hi: states.1.build_hasher(),
         }
-        reserve_bounded(
-            self.data.len(),
-            self.data.capacity(),
-            row_bytes,
-            MAX_SELECTION_BASELINE_BYTES,
-            |additional| self.data.reserve_exact(additional),
-        );
-        let offset = self.data.len();
-        append(&mut self.data);
-        self.rows.insert(id, offset..self.data.len());
-        true
+    }
+
+    fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+    ) {
+        self.lo.write(bytes);
+        self.hi.write(bytes);
+    }
+
+    fn write_usize(
+        &mut self,
+        value: usize,
+    ) {
+        self.lo.write_usize(value);
+        self.hi.write_usize(value);
+    }
+
+    fn write_u8(
+        &mut self,
+        value: u8,
+    ) {
+        self.lo.write_u8(value);
+        self.hi.write_u8(value);
+    }
+
+    fn finish(self) -> u128 {
+        (u128::from(self.hi.finish()) << 64) | u128::from(self.lo.finish())
+    }
+}
+
+fn hash_selection_row(
+    hashers: &(RandomState, RandomState),
+    selection: &Selection,
+    is_search: bool,
+    cols: u32,
+    id: u64,
+    row: &Row,
+) -> Option<u128> {
+    let (start, end) = selection.ordered();
+    let mut hasher = RowHasher::new(hashers);
+    let row_text = row.text();
+    let (columns, trim, newline) = selected_row_span(row_text, selection.mode, id, start, end);
+    if let Some(columns) = columns {
+        for cell in row_text.text_slice(columns, trim) {
+            hasher.write_bytes(font41::drcs_cell_text(cell).as_bytes());
+        }
+    }
+    if newline {
+        hasher.write_u8(b'\n');
+    }
+    if is_search {
+        let selected = super::search::selected_search_row_from(row, id, start, end, cols)?;
+        // 0xff cannot appear in valid UTF-8 text, separating copy text from
+        // length-prefixed searchable cells.
+        hasher.write_u8(0xff);
+        hasher.write_usize(selected.len());
+        for cell in selected {
+            hasher.write_usize(cell.len());
+            hasher.write_bytes(cell.as_bytes());
+        }
+    }
+    Some(hasher.finish())
+}
+
+/// Bounded per-row 128-bit hashes for selection and search-selection edit
+/// invalidation.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SelectionRowHashes {
+    hashers: (RandomState, RandomState),
+    /// Sorted ascending by document row ID.
+    rows: Vec<(u64, u128)>,
+}
+
+impl SelectionRowHashes {
+    pub(crate) fn capture(
+        selection: Option<&Selection>,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> Self {
+        let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
+            return Self::default();
+        };
+        Self::capture_inner(selection, false, screen, viewport).unwrap_or_default()
+    }
+
+    pub(crate) fn capture_search(
+        selection: &Selection,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> Option<Self> {
+        let (start, end) = selection.ordered();
+        let start_row = rendered_row_ref(screen, start.row)?;
+        super::search::selected_search_row_from(start_row, start.row, start, end, viewport.cols)?;
+        if end.row != start.row {
+            let end_row = rendered_row_ref(screen, end.row)?;
+            super::search::selected_search_row_from(end_row, end.row, start, end, viewport.cols)?;
+        }
+        Self::capture_inner(selection, true, screen, viewport)
+    }
+
+    fn capture_inner(
+        selection: &Selection,
+        is_search: bool,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> Option<Self> {
+        let mut baseline = Self::default();
+        let Some(editable) = editable_selection_rows(screen, viewport, selection) else {
+            return Some(baseline);
+        };
+        let active_base = screen::active_block_document_base(screen);
+        let first_editable = (*editable.start() - active_base) as usize;
+        let last = (*editable.end() - active_base) as usize;
+        // Keep the newest mutable rows closest to the live viewport if the
+        // editable region exceeds MAX_SELECTION_BASELINE_ROWS.
+        let first = first_editable.max(last.saturating_sub(MAX_SELECTION_BASELINE_ROWS - 1));
+        baseline.rows.reserve_exact(last - first + 1);
+        for local in first..=last {
+            let id = active_base + local as u64;
+            let row = &screen.grid.rows[local];
+            let digest = hash_selection_row(
+                &baseline.hashers,
+                selection,
+                is_search,
+                viewport.cols,
+                id,
+                row,
+            )?;
+            baseline.rows.push((id, digest));
+        }
+        Some(baseline)
     }
 
     pub(crate) fn rebase_rows(
@@ -108,33 +204,21 @@ impl RowBaselineStore {
         if subtract == 0 {
             return;
         }
-        let rebase = |row: u64| if row >= from { row - subtract } else { row };
-        self.rows = self
-            .rows
-            .drain()
-            .map(|(row, range)| (rebase(row), range))
-            .collect();
-        if let Some(uncaptured) = self.uncaptured_rows.take() {
-            self.uncaptured_rows = Some(rebase(*uncaptured.start())..=rebase(*uncaptured.end()));
+        for (row, _) in &mut self.rows {
+            if *row >= from {
+                *row -= subtract;
+            }
         }
-    }
-
-    pub(crate) fn uncaptured_rows(&self) -> Option<&RangeInclusive<u64>> {
-        self.uncaptured_rows.as_ref()
+        if !self.rows.is_sorted_by_key(|&(row, _)| row) {
+            self.rows.sort_unstable_by_key(|&(row, _)| row);
+        }
     }
 
     pub(crate) fn contains_row(
         &self,
         row: u64,
     ) -> bool {
-        self.rows.contains_key(&row)
-    }
-
-    pub(crate) fn row_bytes(
-        &self,
-        row: u64,
-    ) -> Option<&[u8]> {
-        self.rows.get(&row).map(|range| &self.data[range.clone()])
+        self.rows.binary_search_by_key(&row, |&(id, _)| id).is_ok()
     }
 
     pub(crate) fn captured_row_count(&self) -> usize {
@@ -142,111 +226,37 @@ impl RowBaselineStore {
     }
 
     pub(crate) fn row_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.rows.keys().copied()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn retained_capacity(&self) -> usize {
-        self.data.capacity()
-    }
-}
-
-/// Copy text by document row so a write only needs to compare affected rows.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct SelectionTextBaseline {
-    store: RowBaselineStore,
-}
-
-impl SelectionTextBaseline {
-    pub(crate) fn capture(
-        selection: Option<&Selection>,
-        screen: &Screen,
-        viewport: &Viewport,
-    ) -> Self {
-        let mut baseline = Self::default();
-        let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
-            return baseline;
-        };
-        let Some(editable) = editable_selection_rows(screen, viewport, selection) else {
-            return baseline;
-        };
-        let (start, end) = selection.ordered();
-        let active_base = screen::active_block_document_base(screen);
-        let first = (*editable.start() - active_base) as usize;
-        let last = (*editable.end() - active_base) as usize;
-        let editable_start = *editable.start();
-        let mut scratch = String::new();
-        for local in (first..=last).rev() {
-            let id = active_base + local as u64;
-            let row = &screen.grid.rows[local];
-            let row_bytes = selected_row_byte_len(row, selection.mode, id, start, end);
-            if !baseline
-                .store
-                .push_row(id, editable_start, row_bytes, |data| {
-                    scratch.clear();
-                    append_selected_row(&mut scratch, row, selection.mode, id, start, end);
-                    data.extend_from_slice(scratch.as_bytes());
-                })
-            {
-                break;
-            }
-        }
-        baseline
-    }
-
-    pub(crate) fn rebase_rows(
-        &mut self,
-        from: u64,
-        subtract: u64,
-    ) {
-        self.store.rebase_rows(from, subtract);
-    }
-
-    pub(crate) fn uncaptured_rows(&self) -> Option<&RangeInclusive<u64>> {
-        self.store.uncaptured_rows()
-    }
-
-    pub(crate) fn contains_row(
-        &self,
-        row: u64,
-    ) -> bool {
-        self.store.contains_row(row)
-    }
-
-    pub(crate) fn captured_row_count(&self) -> usize {
-        self.store.captured_row_count()
-    }
-
-    pub(crate) fn row_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.store.row_ids()
+        self.rows.iter().map(|&(id, _)| id)
     }
 
     pub(crate) fn matches_row(
         &self,
         selection: &Selection,
+        is_search: bool,
         screen: &Screen,
+        cols: u32,
         id: u64,
-        text: &mut String,
     ) -> bool {
         #[cfg(test)]
         ROWS_COMPARED.set(ROWS_COMPARED.get() + 1);
 
-        let baseline = self.store.row_bytes(id);
+        let expected = self
+            .rows
+            .binary_search_by_key(&id, |&(row, _)| row)
+            .ok()
+            .map(|index| self.rows[index].1);
         let Some(row) = rendered_row_ref(screen, id) else {
-            return baseline.is_none();
+            return expected.is_none();
         };
-        let Some(expected) = baseline else {
+        let Some(expected) = expected else {
             return false;
         };
-        let (start, end) = selection.ordered();
-        text.clear();
-        append_selected_row(text, row, selection.mode, id, start, end);
-        expected == text.as_bytes()
+        hash_selection_row(&self.hashers, selection, is_search, cols, id, row) == Some(expected)
     }
 
     #[cfg(test)]
-    pub(crate) fn retained_capacity(&self) -> usize {
-        self.store.retained_capacity()
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.rows.capacity() * std::mem::size_of::<(u64, u128)>()
     }
 }
 
@@ -308,19 +318,6 @@ pub(crate) fn append_selected_row(
     end: SelectionPoint,
 ) {
     append_selected_text(out, row.text(), mode, abs_row, start, end);
-}
-
-fn selected_row_byte_len(
-    row: &Row,
-    mode: SelectionMode,
-    abs_row: u64,
-    start: SelectionPoint,
-    end: SelectionPoint,
-) -> usize {
-    let row = row.text();
-    let (columns, trim, newline) = selected_row_span(row, mode, abs_row, start, end);
-    let text_len = columns.map_or(0, |range| row.text_byte_len(range, trim));
-    text_len.saturating_add(usize::from(newline))
 }
 
 fn selected_row_span(

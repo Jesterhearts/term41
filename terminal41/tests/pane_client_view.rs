@@ -754,8 +754,41 @@ fn height_shrink_clears_only_selection_on_erased_sized_text() {
 
 #[test]
 fn large_selection_clears_when_uncaptured_baseline_row_is_edited() {
-    // 200 editable rows x 400 cols = 80,000 bytes, exceeding the 64 KiB
-    // SelectionTextBaseline budget so upper editable rows remain uncaptured.
+    // 2,100 editable rows exceed the 2,048-row SelectionRowHashes budget so
+    // upper editable rows remain uncaptured.
+    let mut session = new_session(4, 2100, 100);
+    let mut processor = TerminalProcessor::new();
+    let mut init = String::with_capacity(6 * 2100);
+    for row in 0..2100 {
+        if row + 1 == 2100 {
+            init.push_str("AAAA");
+        } else {
+            init.push_str("AAAA\r\n");
+        }
+    }
+    processor.process_bytes_into_session(&mut session, init.as_bytes());
+
+    let v1 = session.attach_view();
+    let v2 = session.attach_view();
+    let huge = make_selection(
+        SelectionPoint { row: 0, col: 0 },
+        SelectionPoint { row: 2099, col: 3 },
+        SelectionMode::Line,
+    );
+    session.set_selection(v1, Some(huge.clone()));
+    session.set_selection(v2, Some(huge));
+
+    // Repaint row 0 (an uncaptured upper editable row) with identical text.
+    // Ordinary captured rows preserve identical repaints, so clearing proves
+    // conservative uncaptured-row invalidation ran on both views.
+    processor.process_bytes_into_session(&mut session, b"\x1b[1;1HA");
+    assert!(!session.view(v1).unwrap().has_selection());
+    assert!(!session.view(v2).unwrap().has_selection());
+}
+
+#[test]
+fn wide_selection_hashes_preserve_identical_repaints_and_clear_on_change() {
+    // 200 editable rows x 400 cols fits comfortably inside SelectionRowHashes.
     let mut session = new_session(400, 200, 100);
     let mut processor = TerminalProcessor::new();
     let line = format!("{}\r\n", "A".repeat(400));
@@ -779,10 +812,11 @@ fn large_selection_clears_when_uncaptured_baseline_row_is_edited() {
     session.set_selection(v1, Some(huge.clone()));
     session.set_selection(v2, Some(huge));
 
-    // Repaint row 0 (an uncaptured upper editable row) with identical text.
-    // Ordinary captured rows preserve identical repaints, so clearing proves
-    // conservative uncaptured-row invalidation ran on both views.
     processor.process_bytes_into_session(&mut session, b"\x1b[1;1HA");
+    assert!(session.view(v1).unwrap().has_selection());
+    assert!(session.view(v2).unwrap().has_selection());
+
+    processor.process_bytes_into_session(&mut session, b"\x1b[1;1HB");
     assert!(!session.view(v1).unwrap().has_selection());
     assert!(!session.view(v2).unwrap().has_selection());
 }
