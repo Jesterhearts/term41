@@ -728,8 +728,8 @@ impl LaunchState {
         if advance_window_launch(
             server,
             Some(&requester),
-            LaunchStage::Queued,
-            LaunchStage::Preparing,
+            LaunchStage::BeforeStart,
+            LaunchStage::BeforeStart,
         ) {
             let task = PreparationDeadline::new(id.deadline);
             match Self::submit_preparation(
@@ -979,8 +979,8 @@ impl LaunchState {
         Ok(advance_window_launch(
             server,
             requester,
-            LaunchStage::Configuring,
-            LaunchStage::StartingSession,
+            LaunchStage::BeforeStart,
+            LaunchStage::PossiblyStarted,
         )
         .then_some(lifetime))
     }
@@ -1231,8 +1231,8 @@ impl LaunchState {
         Ok(advance_window_launch(
             server,
             requester.as_ref(),
-            LaunchStage::StartingSession,
-            LaunchStage::Presenting,
+            LaunchStage::PossiblyStarted,
+            LaunchStage::PossiblyStarted,
         )
         .then_some((surface, requester)))
     }

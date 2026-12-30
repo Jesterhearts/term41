@@ -41,6 +41,7 @@ use crate::session::unconfirmed_launch_message;
 
 const LAUNCH_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_VERSION_BYTES: usize = 256;
+const MAX_ENDPOINT_BYTES: usize = 1024;
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const PROOF_TIMEOUT: Duration = Duration::from_millis(500);
@@ -49,7 +50,6 @@ const ELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(55);
 const TOKEN_BYTES: usize = 16;
-const ENDPOINT_HEADER_BYTES: usize = 2 + 2 * TOKEN_BYTES + 2;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const REQUEST_FRAME_BUDGET: usize = 64 * 1024 * 1024;
@@ -90,6 +90,7 @@ where
 
 // Only the wire type can carry a version or command, so rejected requests
 // cannot reach the app's forwarded window path.
+#[cfg_attr(test, derive(Debug))]
 #[derive(Serialize, Deserialize)]
 struct WireLaunch<Shell, Version = Option<String>> {
     #[serde(default)]
@@ -184,24 +185,18 @@ impl LaunchId {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaunchStage {
-    Queued,
-    Preparing,
-    Configuring,
-    StartingSession,
-    Presenting,
+    BeforeStart,
+    PossiblyStarted,
 }
 
 impl LaunchStage {
     fn timeout(self) -> LaunchReply {
         match self {
-            Self::Queued | Self::Preparing | Self::Configuring => LaunchReply::Failed(
+            Self::BeforeStart => LaunchReply::Failed(
                 "Timed out preparing the window before starting the command".into(),
             ),
-            Self::StartingSession => {
-                LaunchReply::PossiblyStarted("Timed out during session setup".into())
-            }
-            Self::Presenting => {
-                LaunchReply::PossiblyStarted("Timed out waiting for the first frame".into())
+            Self::PossiblyStarted => {
+                LaunchReply::PossiblyStarted("Timed out while starting the window".into())
             }
         }
     }
@@ -437,8 +432,8 @@ fn version_paths(
     // Keep each version in its own lock and endpoint slot so a new release
     // elects its own master instead of forwarding to an older running process.
     (
-        dir.join(format!("master-v3-{slot}.lock")),
-        dir.join(format!("endpoint-v3-{slot}")),
+        dir.join(format!("master-v4-{slot}.lock")),
+        dir.join(format!("endpoint-v4-{slot}")),
     )
 }
 
@@ -601,6 +596,7 @@ impl Master {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(Debug))]
 struct Endpoint {
     port: u16,
@@ -632,49 +628,43 @@ fn encode_endpoint(
             "invalid term41 version for launch endpoint",
         ));
     }
-    let mut bytes = Vec::with_capacity(ENDPOINT_HEADER_BYTES + version.len());
-    bytes.extend_from_slice(&port.to_be_bytes());
-    bytes.extend_from_slice(&client_token);
-    bytes.extend_from_slice(&server_token);
-    bytes.extend_from_slice(&(version.len() as u16).to_be_bytes());
-    bytes.extend_from_slice(version.as_bytes());
+    let bytes = serde_json::to_vec(&Endpoint {
+        port,
+        client_token,
+        server_token,
+        version: version.to_owned(),
+    })?;
+    if bytes.len() > MAX_ENDPOINT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid term41 version for launch endpoint",
+        ));
+    }
     Ok(bytes)
 }
 
 fn decode_endpoint(bytes: &[u8]) -> io::Result<Endpoint> {
-    if bytes.len() < ENDPOINT_HEADER_BYTES {
-        return Err(io::Error::other("incomplete term41 endpoint"));
+    if bytes.len() > MAX_ENDPOINT_BYTES {
+        return Err(io::Error::other("invalid term41 endpoint"));
     }
-    let port = u16::from_be_bytes([bytes[0], bytes[1]]);
-    let client_token = bytes[2..2 + TOKEN_BYTES].try_into().unwrap();
-    let server_token = bytes[2 + TOKEN_BYTES..2 + 2 * TOKEN_BYTES]
-        .try_into()
-        .unwrap();
-    let version_len_offset = 2 + 2 * TOKEN_BYTES;
-    let version_len =
-        u16::from_be_bytes([bytes[version_len_offset], bytes[version_len_offset + 1]]) as usize;
-    if version_len == 0
-        || version_len > MAX_VERSION_BYTES
-        || bytes.len() != ENDPOINT_HEADER_BYTES + version_len
-    {
-        return Err(io::Error::other("incomplete term41 endpoint"));
+    let endpoint: Endpoint = serde_json::from_slice(bytes).map_err(|error| {
+        if error.is_eof() {
+            io::Error::other("incomplete term41 endpoint")
+        } else {
+            io::Error::other("invalid term41 endpoint")
+        }
+    })?;
+    if endpoint.version.is_empty() || endpoint.version.len() > MAX_VERSION_BYTES {
+        return Err(io::Error::other("invalid term41 endpoint"));
     }
-    let version = std::str::from_utf8(&bytes[ENDPOINT_HEADER_BYTES..])
-        .map_err(|_| io::Error::other("invalid term41 endpoint"))?
-        .to_owned();
-    Ok(Endpoint {
-        port,
-        client_token,
-        server_token,
-        version,
-    })
+    Ok(endpoint)
 }
 
 fn read_endpoint(path: &Path) -> io::Result<Endpoint> {
     let file = File::open(path)?;
-    let max_bytes = ENDPOINT_HEADER_BYTES + MAX_VERSION_BYTES;
-    let mut bytes = Vec::with_capacity(ENDPOINT_HEADER_BYTES + LAUNCH_VERSION.len());
-    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_ENDPOINT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
     decode_endpoint(&bytes)
 }
 
@@ -865,8 +855,8 @@ async fn serve_launch(
         return Ok(());
     }
     timeout(HANDSHAKE_TIMEOUT, stream.write_all(server_token)).await??;
-    let request = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, request_budget)).await??;
-    let mut reply = launch_request(request, expected_version, admission, notify).await?;
+    let frame = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, request_budget)).await??;
+    let mut reply = launch_request(frame, expected_version, admission, notify).await?;
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
         // JSON can use six bytes for a single control byte.
         let limit = (MAX_REPLY_BYTES - 128) / 6;
@@ -918,7 +908,7 @@ async fn launch_request(
         )
     };
     // A running blocking task cannot be aborted. Keep its reservation with the
-    // frame.
+    // frame so bytes drop before the permit is released.
     let mut decoding = tokio::task::spawn_blocking(move || request.decode());
     let launch = tokio::select! {
         biased;
@@ -930,7 +920,7 @@ async fn launch_request(
             Ok(launch) => launch??,
             Err(_) => {
                 decoding.abort();
-                return Ok(LaunchStage::Queued.timeout());
+                return Ok(LaunchStage::BeforeStart.timeout());
             }
         },
     };
@@ -972,10 +962,8 @@ fn admit(
     if state.closed {
         return Err(LaunchReply::Retry);
     }
-    // The decoder can finish as its timer fires, or admission can be delayed by
-    // the lock.
     if Instant::now() >= deadline {
-        return Err(LaunchStage::Queued.timeout());
+        return Err(LaunchStage::BeforeStart.timeout());
     }
     let id = LaunchId {
         sequence: state.next_id,
@@ -985,7 +973,7 @@ fn admit(
     state.pending.insert(
         id,
         PendingLaunch {
-            stage: LaunchStage::Queued,
+            stage: LaunchStage::BeforeStart,
             reply: reply_tx,
         },
     );
@@ -1614,7 +1602,7 @@ mod tests {
         let Election::Master(master) = elect_in(&dir.0, launch(0).borrowed()).unwrap() else {
             panic!("fresh election did not elect a master");
         };
-        fs::write(&master.endpoint_path, b"short").unwrap();
+        fs::write(&master.endpoint_path, b"{").unwrap();
         assert!(matches!(
             elect_before(&dir.0, launch(1).borrowed(), Instant::now()).unwrap(),
             Election::Independent { warning: Some(warning) }
@@ -2045,21 +2033,21 @@ mod tests {
         admission.pending.insert(
             id,
             PendingLaunch {
-                stage: LaunchStage::Configuring,
+                stage: LaunchStage::BeforeStart,
                 reply,
             },
         );
 
         assert!(!admission.advance(
             id,
-            LaunchStage::Configuring,
-            LaunchStage::StartingSession,
+            LaunchStage::BeforeStart,
+            LaunchStage::PossiblyStarted,
             deadline
         ));
         assert!(!admission.advance(
             id,
-            LaunchStage::Configuring,
-            LaunchStage::StartingSession,
+            LaunchStage::BeforeStart,
+            LaunchStage::PossiblyStarted,
             deadline
         ));
         admission.complete(id, Some(LaunchReply::Opened), deadline);
@@ -2074,48 +2062,35 @@ mod tests {
 
     #[test]
     fn completion_at_the_deadline_uses_the_current_stage_and_cannot_retry() {
-        for (stage, detail) in [
-            (LaunchStage::StartingSession, "session setup"),
-            (LaunchStage::Presenting, "first frame"),
-        ] {
-            let before = Instant::now();
-            let deadline = before + Duration::from_secs(1);
-            let id = LaunchId::with_deadline(deadline);
-            let (reply, mut result) = oneshot::channel();
-            let mut admission = Admission::default();
-            admission.pending.insert(
-                id,
-                PendingLaunch {
-                    stage: LaunchStage::Configuring,
-                    reply,
-                },
-            );
-            assert!(admission.advance(
-                id,
-                LaunchStage::Configuring,
-                LaunchStage::StartingSession,
-                before
-            ));
-            assert!(!admission.advance(
-                id,
-                LaunchStage::Configuring,
-                LaunchStage::StartingSession,
-                before
-            ));
-            if stage == LaunchStage::Presenting {
-                assert!(admission.advance(
-                    id,
-                    LaunchStage::StartingSession,
-                    LaunchStage::Presenting,
-                    before
-                ));
-            }
-            admission.complete(id, Some(LaunchReply::Opened), deadline);
-            assert!(
-                matches!(result.try_recv(), Ok(LaunchReply::PossiblyStarted(error)) if error.contains(detail))
-            );
-            assert!(admission.pending.is_empty());
-        }
+        let before = Instant::now();
+        let deadline = before + Duration::from_secs(1);
+        let id = LaunchId::with_deadline(deadline);
+        let (reply, mut result) = oneshot::channel();
+        let mut admission = Admission::default();
+        admission.pending.insert(
+            id,
+            PendingLaunch {
+                stage: LaunchStage::BeforeStart,
+                reply,
+            },
+        );
+        assert!(admission.advance(
+            id,
+            LaunchStage::BeforeStart,
+            LaunchStage::PossiblyStarted,
+            before
+        ));
+        assert!(!admission.advance(
+            id,
+            LaunchStage::BeforeStart,
+            LaunchStage::PossiblyStarted,
+            before
+        ));
+        admission.complete(id, Some(LaunchReply::Opened), deadline);
+        assert!(
+            matches!(result.try_recv(), Ok(LaunchReply::PossiblyStarted(error)) if error.contains("starting the window"))
+        );
+        assert!(admission.pending.is_empty());
     }
 
     #[test]
@@ -2128,7 +2103,7 @@ mod tests {
         admission.pending.insert(
             id,
             PendingLaunch {
-                stage: LaunchStage::Presenting,
+                stage: LaunchStage::PossiblyStarted,
                 reply,
             },
         );
@@ -2169,7 +2144,7 @@ mod tests {
         ));
         assert!(server.close_if_idle());
         server.complete(id, LaunchReply::Opened);
-        assert!(!server.advance(id, LaunchStage::Queued, LaunchStage::Preparing));
+        assert!(!server.advance(id, LaunchStage::BeforeStart, LaunchStage::PossiblyStarted));
     }
 
     #[test]

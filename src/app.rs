@@ -547,8 +547,8 @@ impl AppHost {
         if launch::advance_window_launch(
             self.server.as_ref(),
             Some(&requester),
-            LaunchStage::Preparing,
-            LaunchStage::Configuring,
+            LaunchStage::BeforeStart,
+            LaunchStage::BeforeStart,
         ) {
             match prepared {
                 Ok(prepared) => {
