@@ -971,7 +971,7 @@ struct VirtualImage {
     source_rect: [u32; 4],
     id: u64,
     pixel_revision: u64,
-    layout: crate::image::ImageLayout,
+    layout: crate::graphics::layout::ImageLayout,
     next_frame_in: Option<std::time::Duration>,
 }
 
@@ -990,7 +990,7 @@ fn virtual_image(
     ];
     let image = presentation.image;
     let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
-    let layout = crate::image::kitty_image_layout(
+    let layout = crate::graphics::layout::kitty_image_layout(
         (width, height),
         (placement.columns, placement.rows),
         cell_size,

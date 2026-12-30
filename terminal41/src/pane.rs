@@ -837,8 +837,12 @@ impl PaneCore {
         self.sync_view_tracking(views);
         let size = (image.width, image.height);
         let baseline = crate::snapshot_dirty::ProtocolBaseline::capture(self, views, true);
-        let hint =
-            crate::graphics::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
+        let hint = crate::graphics::place_sixel_image(
+            self,
+            image,
+            size,
+            crate::graphics::SixelPlan::Replace,
+        );
         baseline.reconcile(self, views, hint);
         self.settle_scrollback_with_views(views);
     }

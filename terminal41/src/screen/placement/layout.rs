@@ -4,9 +4,9 @@ use std::time::Duration;
 use image41::DecodedImage;
 
 use super::PlacedImage;
-use crate::image::ImageLayout;
-use crate::image::ItermCellFit;
-use crate::image::kitty_image_layout;
+use crate::graphics::layout::ImageLayout;
+use crate::graphics::layout::ItermCellFit;
+use crate::graphics::layout::kitty_image_layout;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KittyPlacementGeometry {

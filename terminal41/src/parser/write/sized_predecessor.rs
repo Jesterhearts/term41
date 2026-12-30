@@ -111,7 +111,7 @@ fn grow_predecessor(
     for (offset, row) in rows.enumerate() {
         screen.grid.track_command_cell_edit(row, extra.clone());
         grid::sized::erase_intersecting(&mut screen.grid, row, extra.clone(), false);
-        crate::image::clear_anchored_cells(
+        crate::screen::placement::clear_anchored_cells(
             &mut screen.images,
             row,
             row + 1,

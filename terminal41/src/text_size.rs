@@ -80,7 +80,7 @@ fn visible_base_after_prepend(text: &str) -> &str {
 fn is_single_column_tiled_symbol(text: &str) -> bool {
     let base = visible_base_after_prepend(text);
     // Image tiles, box drawing, and block elements must tile in adjacent cells.
-    crate::image::is_kitty_unicode_placeholder_cell(base)
+    crate::screen::placement::is_kitty_unicode_placeholder_cell(base)
         || matches!(base.chars().next(), Some('\u{2500}'..='\u{259F}'))
 }
 

@@ -39,19 +39,20 @@ use crate::Screen;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::conformance;
-use crate::image::PlacementParent;
-use crate::image::RelativePlacement;
-use crate::image::VirtualAnchors;
-use crate::image::screen_images;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
+use crate::screen::placement::PlacementParent;
+use crate::screen::placement::RelativePlacement;
+use crate::screen::placement::VirtualAnchors;
+use crate::screen::placement::screen_images;
 
 mod animation;
 mod deletion;
 mod file;
 mod iterm;
+pub(crate) mod layout;
 mod placement;
-mod sixel;
+pub(crate) mod sixel;
 mod spatial;
 mod upload;
 
@@ -65,6 +66,8 @@ pub(crate) use self::file::apply_kitty_file_with_access;
 pub(crate) use self::file::deny_kitty_file_request;
 pub(crate) use self::file::reject_kitty_file;
 pub(crate) use self::iterm::handle_iterm_graphics;
+pub use self::layout::ItermCellFit;
+pub(crate) use self::sixel::SixelPlan;
 pub(crate) use self::sixel::place_sixel_image;
 pub(crate) use self::sixel::render_and_place_sixel;
 
@@ -632,10 +635,8 @@ fn store_kitty_image(
     let replaces_image = store.image_generation(id) != 0;
     let needs_space = !store.can_store(id, &image, limits.kitty_graphics_storage_bytes);
     let result = if needs_space {
-        let mut referenced = crate::image::screen_images::referenced_kitty_image_ids(screen, store);
-        referenced.extend(crate::image::screen_images::referenced_kitty_image_ids(
-            stash, store,
-        ));
+        let mut referenced = screen_images::referenced_kitty_image_ids(screen, store);
+        referenced.extend(screen_images::referenced_kitty_image_ids(stash, store));
         protected.extend(store.resolve_existing_id(identity));
         store.store_with_eviction(
             id,
@@ -718,7 +719,7 @@ fn validate_virtual_placement(
         return Err("EINVAL");
     }
     let [_, _, width, height] = image41::kitty::source_rect(image, cmd.source_rect);
-    crate::image::kitty_image_layout(
+    layout::kitty_image_layout(
         (width, height),
         (cmd.columns, cmd.rows),
         (cell_size.width, cell_size.height),
@@ -1116,6 +1117,8 @@ mod tests {
     use config41::TerminalLimits;
     use utils41::Instant;
 
+    use super::sixel;
+    use crate::screen::placement::screen_images;
     use crate::settings;
     use crate::test_support::TestTerm;
 
@@ -1179,7 +1182,7 @@ mod tests {
         for switch_screens in [false, true] {
             let mut term = TestTerm::new_80x24();
             term.pane.protocol.limits.inline_graphics_decoded_bytes =
-                crate::image::PlacementCharge::BYTES;
+                crate::screen::placement::PlacementCharge::BYTES;
             if switch_screens {
                 term.process(b"\x1b[?47h");
             }
@@ -1611,7 +1614,7 @@ mod tests {
         let placement = term.pane.active.images.values().next().unwrap();
         assert!(matches!(
             placement.kind,
-            crate::image::PlacementKind::Sixel(..)
+            crate::screen::placement::PlacementKind::Sixel(..)
         ));
         term.process(b"\x1b[2G");
         term.process(ITERM_PIXEL);
@@ -1640,7 +1643,7 @@ mod tests {
                 .active
                 .images
                 .values()
-                .any(|p| matches!(p.kind, crate::image::PlacementKind::Sixel(..)))
+                .any(|p| matches!(p.kind, crate::screen::placement::PlacementKind::Sixel(..)))
         );
     }
 
@@ -1673,7 +1676,7 @@ mod tests {
     #[test]
     fn iterm_redraw_needs_room_for_metadata_and_pixels() {
         let mut term = TestTerm::new_80x24();
-        let limit = crate::image::PlacementCharge::BYTES + 4;
+        let limit = crate::screen::placement::PlacementCharge::BYTES + 4;
         term.pane.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(ITERM_PIXEL);
         let old = *term.pane.active.images.keys().next().unwrap();
@@ -1690,7 +1693,7 @@ mod tests {
     fn sixel_budget_before_render_only_credits_replaceable_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
         term.pane.protocol.limits.inline_graphics_decoded_bytes =
-            crate::image::PlacementCharge::BYTES + 16;
+            crate::screen::placement::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7q\"1;1;2;2@\x1b\\");
         for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
             let mut parser = vtepp::Parser::new();
@@ -1733,7 +1736,7 @@ mod tests {
     #[test]
     fn transparent_sixel_reserves_the_composite_before_replacing_the_base() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        let limit = crate::image::PlacementCharge::BYTES + 16;
+        let limit = crate::screen::placement::PlacementCharge::BYTES + 16;
         term.pane.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\\x1b[H");
         let original = visible_images(&term).pop().unwrap();
@@ -1782,16 +1785,16 @@ mod tests {
         term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");
         let original = plan(&term);
         assert!(!empty.same_source(&original));
-        let rendered = crate::image::render_sixel(raster.clone(), &original).unwrap();
+        let rendered = sixel::render_sixel(raster.clone(), &original).unwrap();
         term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
         let retry =
             super::sixel::try_place_sixel(&mut term.inner.pane, &raster, rendered, original)
                 .err()
                 .unwrap();
         assert!(retry.same_source(&plan(&term)));
-        let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
+        let rendered = sixel::render_sixel(raster.clone(), &retry).unwrap();
         term.pane.protocol.limits.inline_graphics_decoded_bytes =
-            crate::image::PlacementCharge::BYTES + 16;
+            crate::screen::placement::PlacementCharge::BYTES + 16;
         let base = term.pane.active.images.values().next().unwrap().clone();
         assert!(
             super::sixel::try_place_sixel(&mut term.inner.pane, &raster, rendered, retry).is_ok()
@@ -1818,7 +1821,8 @@ mod tests {
             &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: 4,
-                inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 48,
+                inline_graphics_decoded_bytes: crate::screen::placement::PlacementCharge::BYTES
+                    + 48,
                 ..TerminalLimits::default()
             },
         );
@@ -1953,7 +1957,7 @@ mod tests {
     fn transparent_sixel_redraw_reuses_the_budget_and_preserves_unpainted_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
         term.pane.protocol.limits.inline_graphics_decoded_bytes =
-            crate::image::PlacementCharge::BYTES + 16;
+            crate::screen::placement::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\");
         let original = visible_images(&term).pop().unwrap();
         assert_eq!((original.image.width, original.image.height), (2, 2));
@@ -2220,7 +2224,7 @@ mod tests {
             .pane
             .protocol
             .limits
-            .inline_graphics_decoded_bytes = crate::image::PlacementCharge::BYTES + 4;
+            .inline_graphics_decoded_bytes = crate::screen::placement::PlacementCharge::BYTES + 4;
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;/wAA/w==\x1b\\");
         let first = visible_images(&term).pop().unwrap();
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AP8A/w==\x1b\\");
@@ -2364,7 +2368,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process(&kitty_virtual_rgba(7, &[255; 8]));
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=8,q=2;AP8A/w==\x1b\\");
-        let limit = crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
+        let limit = crate::screen::placement::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
         for placement in 1..=limit {
             term.process(format!("\x1b_Ga=p,i=8,p={placement},P=7,q=2\x1b\\").as_bytes());
         }
@@ -2832,11 +2836,8 @@ mod tests {
         term.process(kitty_placeholder(1).as_bytes());
         assert_eq!(visible_images(&term).len(), 1);
         assert!(
-            crate::image::screen_images::referenced_kitty_image_ids(
-                term.active(),
-                term.kitty_images()
-            )
-            .contains(&1)
+            screen_images::referenced_kitty_image_ids(term.active(), term.kitty_images())
+                .contains(&1)
         );
 
         term.process(b"\r \r");

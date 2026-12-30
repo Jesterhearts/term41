@@ -112,7 +112,7 @@ pub(crate) fn place_test_image(
         id,
         crate::PlacedImage {
             placement_charge,
-            kind: crate::image::PlacementKind::TestInline(image),
+            kind: crate::screen::placement::PlacementKind::TestInline(image),
             name: None,
             id,
             relative_to: None,

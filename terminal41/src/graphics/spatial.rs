@@ -5,12 +5,14 @@ use image41::kitty::SpatialSelector;
 
 use super::CellDimensions;
 use super::SpatialPlacementDelete;
+use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
-use crate::image::RelativePlacement;
-use crate::image::positioned_kitty_anchor;
-use crate::image::screen_images;
 use crate::screen;
+use crate::screen::placement::KittyPlacementGeometry;
+use crate::screen::placement::RelativePlacement;
+use crate::screen::placement::positioned_kitty_anchor;
+use crate::screen::placement::screen_images;
 
 pub(super) struct SpatialDelete {
     rows: Option<Range<i64>>,
@@ -131,6 +133,32 @@ impl SpatialDeleteHit {
                 .columns
                 .as_ref()
                 .is_none_or(|cols| overlaps(cols, left, left + width))
+    }
+
+    pub(super) fn intersects_placement(
+        &self,
+        image: &PlacedImage,
+    ) -> bool {
+        self.intersects(image.pixel_rect(self.cell_size.width, self.cell_size.height as f32))
+    }
+
+    pub(super) fn intersects_geometry(
+        &self,
+        geometry: KittyPlacementGeometry,
+    ) -> bool {
+        let Some(layout) = geometry.layout((self.cell_size.width, self.cell_size.height)) else {
+            return false;
+        };
+        self.intersects(
+            geometry
+                .pixel_rect(self.cell_size.width, self.cell_size.height as f32)
+                .unwrap_or((
+                    layout.x as f32,
+                    layout.y as f32,
+                    layout.width as f32,
+                    layout.height as f32,
+                )),
+        )
     }
 }
 

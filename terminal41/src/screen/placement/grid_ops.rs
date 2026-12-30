@@ -7,7 +7,7 @@ use super::PlacementKind;
 use super::retain_image_roots;
 use crate::Screen;
 use crate::Viewport;
-use crate::image::MAX_PLACEMENT_CELLS;
+use crate::graphics::layout::MAX_PLACEMENT_CELLS;
 use crate::screen;
 use crate::screen::scroll::ScrollRegion;
 use crate::screen::scroll::{

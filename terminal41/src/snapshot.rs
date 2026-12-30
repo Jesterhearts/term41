@@ -434,7 +434,7 @@ fn capture_visuals(
         nominal_height as f32
     };
     snapshot.visuals.image_pitch = Some(row_pitch);
-    snapshot.visuals.images = crate::image::screen_images::visible_images(
+    snapshot.visuals.images = crate::screen::placement::screen_images::visible_images(
         screen,
         pane.viewport(),
         view.viewport_offset(pane),

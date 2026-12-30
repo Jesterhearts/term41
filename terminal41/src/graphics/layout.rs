@@ -1,5 +1,3 @@
-use super::ItermPlacementState;
-
 pub(crate) const MAX_PLACEMENT_CELLS: u32 = 4096;
 const MAX_PLACEMENT_PIXELS: u32 = 32_768;
 
@@ -232,6 +230,17 @@ impl ItermPlacementGeometry {
             crop,
         })
     }
+}
+
+/// iTerm geometry and clipping history for one placement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ItermPlacementState {
+    geometry: Option<ItermPlacementGeometry>,
+    pub(crate) cell_height: u32,
+    pub(crate) clipped_top_px: u32,
+    pub(crate) clip_rows: Option<usize>,
+    trimmed_rows: u32,
+    crop: Option<(u32, u32)>,
 }
 
 pub(crate) enum ItermResize {

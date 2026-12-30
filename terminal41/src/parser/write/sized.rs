@@ -289,7 +289,7 @@ impl SizedWriter<'_> {
             grid::sized::erase_intersecting(&mut screen.grid, row, columns.clone(), false);
         }
         let style = screen_style(screen);
-        crate::image::clear_anchored_cells(
+        crate::screen::placement::clear_anchored_cells(
             &mut screen.images,
             top,
             end,

@@ -40,15 +40,15 @@ use crate::TerminalEffects;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::effects::KittyFileDenials;
-use crate::image::KittyPlacementGeometry;
-use crate::image::PlacementAnchor;
-use crate::image::PlacementParent;
-use crate::image::RelativePlacement;
-use crate::image::VirtualParent;
-use crate::image::resolve_placement_anchor;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 use crate::screen;
+use crate::screen::placement::KittyPlacementGeometry;
+use crate::screen::placement::PlacementAnchor;
+use crate::screen::placement::PlacementParent;
+use crate::screen::placement::RelativePlacement;
+use crate::screen::placement::VirtualParent;
+use crate::screen::placement::resolve_placement_anchor;
 use crate::snapshot_dirty::DirtyHint;
 use crate::snapshot_dirty::ProtocolBaseline;
 
@@ -389,7 +389,7 @@ pub(super) fn record_spatial_delete(
             return true;
         };
         if let Some(geometry) = display.raw_geometry {
-            return !hit_intersects_geometry(&hit, geometry);
+            return !hit.intersects_geometry(geometry);
         }
         if !hit.can_hit_untrimmed() || display.spatial_hits.contains(&hit) {
             return true;
@@ -401,26 +401,6 @@ pub(super) fn record_spatial_delete(
         }
         true
     });
-}
-
-fn hit_intersects_geometry(
-    hit: &SpatialDeleteHit,
-    geometry: KittyPlacementGeometry,
-) -> bool {
-    let cell_size = hit.cell_size;
-    let Some(layout) = geometry.layout((cell_size.width, cell_size.height)) else {
-        return false;
-    };
-    hit.intersects(
-        geometry
-            .pixel_rect(cell_size.width, cell_size.height as f32)
-            .unwrap_or((
-                layout.x as f32,
-                layout.y as f32,
-                layout.width as f32,
-                layout.height as f32,
-            )),
-    )
 }
 
 fn pending_display_error(
@@ -445,7 +425,7 @@ fn pending_display_error(
         let [_, _, width, height] = image41::kitty::source_rect(image, placement.source_rect);
         if display.spatial_hits.iter().any(|hit| {
             let geometry = kitty_placement_geometry(placement, (width, height), hit.cell_size);
-            hit_intersects_geometry(hit, geometry)
+            hit.intersects_geometry(geometry)
         }) {
             return Err("ENOENT");
         }

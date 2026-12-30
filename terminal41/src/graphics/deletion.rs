@@ -10,9 +10,9 @@ use super::animation;
 use super::spatial::resolve_spatial_hit;
 use crate::PlacedImage;
 use crate::Screen;
-use crate::image::kitty_placement_is_current;
-use crate::image::resolve_placement_anchor;
-use crate::image::screen_images;
+use crate::screen::placement::kitty_placement_is_current;
+use crate::screen::placement::resolve_placement_anchor;
+use crate::screen::placement::screen_images;
 
 pub(super) fn handle_kitty_delete(
     target: KittyDeleteTarget,
@@ -168,7 +168,6 @@ pub(super) fn delete_spatial_placements(
     store: &image41::kitty::KittyImageStore,
     delete: &SpatialPlacementDelete,
 ) {
-    let cell_size = delete.cell_size;
     let index = store.placement_index();
     let removed: Vec<_> = screen
         .images
@@ -189,8 +188,7 @@ pub(super) fn delete_spatial_placements(
                 (image.row as i64, i64::from(image.col)),
                 image.z_index,
             )?;
-            hit.intersects(image.pixel_rect(cell_size.width, cell_size.height as f32))
-                .then_some(image.id)
+            hit.intersects_placement(image).then_some(image.id)
         })
         .collect();
     for id in removed {

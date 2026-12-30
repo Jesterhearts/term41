@@ -131,7 +131,7 @@ fn place_iterm_image(
     } else {
         Dimension::Cells(remaining)
     };
-    let geometry = crate::image::ItermPlacementGeometry {
+    let geometry = super::layout::ItermPlacementGeometry {
         width: cmd.width,
         height: cmd.height,
         viewport_size: (viewport.cols, viewport.rows),
@@ -142,7 +142,7 @@ fn place_iterm_image(
     else {
         return;
     };
-    let Some((image, placement_charge)) = crate::image::retain_inline_replacement(
+    let Some((image, placement_charge)) = crate::screen::placement::retain_inline_replacement(
         screen,
         image,
         inline_limit,
@@ -160,9 +160,9 @@ fn place_iterm_image(
         id,
         PlacedImage {
             placement_charge,
-            kind: crate::image::PlacementKind::Iterm(
+            kind: crate::screen::placement::PlacementKind::Iterm(
                 image,
-                crate::image::ItermPlacementState::new(geometry, cell_height),
+                super::layout::ItermPlacementState::new(geometry, cell_height),
             ),
             name: cmd
                 .name
@@ -182,7 +182,11 @@ fn place_iterm_image(
     );
 
     if !cmd.do_not_move_cursor {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, layout.rows - 1);
+        crate::screen::placement::advance_cursor_after_inline_image(
+            screen,
+            viewport,
+            layout.rows - 1,
+        );
         screen.last_char = None;
         screen.cursor.col =
             (col + layout.cols).min(crate::screen::current_row_display_cols(screen, viewport));
@@ -282,7 +286,7 @@ mod tests {
             &mut term.inner.pane.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: PNG.len(),
-                inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 4,
+                inline_graphics_decoded_bytes: crate::screen::placement::PlacementCharge::BYTES + 4,
                 ..TerminalLimits::default()
             },
         );

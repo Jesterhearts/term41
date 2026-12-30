@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use utils41::Instant;
 
-use crate::image::ItermPlacementState;
-use crate::image::ItermResize;
+use crate::graphics::layout::ItermPlacementState;
+use crate::graphics::layout::ItermResize;
 
 mod anchors;
 pub(crate) mod budget;

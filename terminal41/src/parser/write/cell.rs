@@ -69,7 +69,7 @@ pub(super) fn write_styled_glyph(
         clear_overlapping_cells(row, col, col + width, style);
     }
     row.cells[col] = s.clone();
-    if s.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER) {
+    if s.starts_with(crate::screen::placement::KITTY_UNICODE_PLACEHOLDER) {
         row.note_kitty_placeholder();
     }
     if width > 1 {

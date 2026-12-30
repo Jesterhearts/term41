@@ -8,15 +8,21 @@ use super::deletion::remove_detached_screen_placements;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
-use crate::image::PlacementAnchor;
-use crate::image::PlacementKind;
-use crate::image::PlacementParent;
-use crate::image::RelativePlacement;
-use crate::image::kitty_placement_is_current;
-use crate::image::resolve_placement_anchor;
-use crate::image::resolve_placement_anchor_with_depth;
-use crate::image::validate_descendant_depth;
 use crate::screen;
+use crate::screen::placement::KittyPlacementGeometry;
+use crate::screen::placement::MAX_DIRECT_PLACEMENTS_PER_CELL;
+use crate::screen::placement::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
+use crate::screen::placement::PlacementAnchor;
+use crate::screen::placement::PlacementKind;
+use crate::screen::placement::PlacementParent;
+use crate::screen::placement::RelativePlacement;
+use crate::screen::placement::advance_cursor_after_inline_image;
+use crate::screen::placement::kitty_placement_is_current;
+use crate::screen::placement::move_relative_descendants;
+use crate::screen::placement::resolve_placement_anchor;
+use crate::screen::placement::resolve_placement_anchor_with_depth;
+use crate::screen::placement::retain_inline_kitty;
+use crate::screen::placement::validate_descendant_depth;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KittyPlacementAnchor {
@@ -78,7 +84,7 @@ pub(super) fn prepare_kitty_placement(
                     && Some(placement.id) != existing
                     && !(replace_root && placement.shared_kitty_image_id() == Some(kitty_image_id))
             })
-            .nth(crate::image::MAX_DIRECT_PLACEMENTS_PER_CELL - 1)
+            .nth(MAX_DIRECT_PLACEMENTS_PER_CELL - 1)
             .is_some()
     {
         return Err("ENOSPC");
@@ -107,7 +113,7 @@ pub(super) fn prepare_kitty_placement(
         }
         let replaced_image = replace_root.then_some(kitty_image_id);
         if virtual_descendants_after_placement(screen, store, existing, replaced_image)
-            >= crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN
+            >= MAX_VIRTUAL_DESCENDANTS_PER_SCREEN
         {
             return Err("ENOSPC");
         }
@@ -148,7 +154,7 @@ pub(super) fn prepare_kitty_placement(
         };
         (kind, placement_charge)
     } else {
-        let (pixels, placement_charge) = crate::image::retain_inline_kitty(
+        let (pixels, placement_charge) = retain_inline_kitty(
             screen,
             image41::kitty::crop_source_rect(image.clone(), cmd.source_rect),
             inline_limit,
@@ -187,8 +193,8 @@ pub(super) fn kitty_placement_geometry(
     cmd: &image41::kitty::PlacementParams,
     source_size: (u32, u32),
     cell_size: CellDimensions,
-) -> crate::image::KittyPlacementGeometry {
-    crate::image::KittyPlacementGeometry {
+) -> KittyPlacementGeometry {
+    KittyPlacementGeometry {
         source_size,
         cell_span: (cmd.columns, cmd.rows),
         offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
@@ -222,7 +228,7 @@ pub(super) fn commit_kitty_placement(
                 .rev()
                 .find(|images| images.contains_key(&parent))
         {
-            crate::image::move_relative_descendants(images, &mut screen.images, parent);
+            move_relative_descendants(images, &mut screen.images, parent);
         }
         remove_kitty_physical_placement(screen, kitty_image_id, placement_id);
         if store
@@ -261,7 +267,7 @@ pub(super) fn commit_kitty_placement(
             config41::KittyCursorMovement::Kitty => rows.saturating_sub(1),
             config41::KittyCursorMovement::Spec => rows,
         };
-        crate::image::advance_cursor_after_inline_image(screen, viewport, down);
+        advance_cursor_after_inline_image(screen, viewport, down);
         let right = crate::screen::current_row_display_cols(screen, viewport) - 1;
         screen.cursor.col = col.saturating_add(cols).min(right);
     }
@@ -438,6 +444,7 @@ mod tests {
     #[cfg(feature = "file-media")]
     use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
+    use crate::screen::placement::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
     use crate::test_support::TestTerm;
 
     #[test]
@@ -502,7 +509,7 @@ mod tests {
     fn kitty_retransmission_counts_only_surviving_virtual_descendants() {
         let pixels = [0, 0, 255, 255];
         let path = write_temp_payload("replace-virtual-descendant", &pixels);
-        let limit = crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
+        let limit = MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
         for file in [None, Some(path.as_path())] {
             let mut term = TestTerm::new_80x24();
             term.process(&kitty_virtual_rgba(7, &[255; 8]));

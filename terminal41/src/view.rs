@@ -547,7 +547,7 @@ pub fn visible_image_sources_at_pitch(
     _palette: &crate::ColorPalette,
     now: Instant,
 ) -> impl Iterator<Item = VisibleImage> {
-    crate::image::screen_images::visible_images(
+    crate::screen::placement::screen_images::visible_images(
         screen,
         viewport,
         offset,
