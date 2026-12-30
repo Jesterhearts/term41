@@ -18,16 +18,13 @@ use crate::ClipboardImage;
 use crate::ClipboardKind;
 use crate::mime::Formats;
 use crate::mime::Operation;
-use crate::subprocess::ChildScope;
 use crate::subprocess::WorkerChildren;
-use crate::subprocess::close_clipboard_helpers;
 use crate::subprocess::kill_and_reap;
 use crate::subprocess::stop_children;
 mod formats;
 mod native;
 mod wire;
 
-#[cfg(any(target_os = "macos", windows))]
 pub(super) use native::encoded_image;
 pub(super) use native::native_formats;
 pub(super) use native::native_get;
@@ -47,12 +44,11 @@ struct WorkerChild {
 }
 
 pub(super) fn shutdown_platform_workers(deadline: Instant) {
-    shutdown_children(&CHILDREN, close_clipboard_helpers(), deadline);
+    shutdown_children(&CHILDREN, deadline);
 }
 
 fn shutdown_children(
     registry: &WorkerChildren<WorkerChild>,
-    raw_children: Vec<Child>,
     deadline: Instant,
 ) {
     let mut platform_children = Vec::new();
@@ -63,13 +59,13 @@ fn shutdown_children(
         let _ = worker.exchanges.try_send((vec![SHUTDOWN], reply, deadline));
         platform_children.push(child);
     }
-    stop_children(platform_children, raw_children, deadline);
+    stop_children(platform_children, deadline);
 }
 
 fn stop_child(child: &WorkerChild) {
     let child = child.child.lock().unwrap().take();
     if let Some(child) = child {
-        kill_and_reap(child, ChildScope::PlatformWorker);
+        kill_and_reap(child);
     }
 }
 
@@ -175,7 +171,6 @@ impl ProcessClipboard {
         self.exchange_before(request, deadline).map(|_| ())
     }
 
-    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn encoded_image(
         &mut self,
         deadline: Instant,
@@ -269,7 +264,7 @@ fn start_child(
 ) -> Result<Child, ClipboardError> {
     ClipboardError::check_deadline(deadline)?;
     // On Linux, isolate the platform worker in its own process group so a
-    // timed-out native call also stops any xclip helper it launched.
+    // timed-out native call can be terminated cleanly.
     utils41::worker_process::configure_command(command, cfg!(target_os = "linux"));
     prepare_platform_worker_environment(command);
     command.spawn().map_err(ClipboardError::backend)
@@ -367,11 +362,7 @@ mod tests {
         let pid = start.recv_timeout(Duration::from_secs(3)).unwrap();
         let (completed, done) = mpsc::channel();
         let shutdown = std::thread::spawn(move || {
-            shutdown_children(
-                &registry,
-                Vec::new(),
-                Instant::now() + Duration::from_millis(300),
-            );
+            shutdown_children(&registry, Instant::now() + Duration::from_millis(300));
             completed.send(()).unwrap();
         });
         let completed_before_spawn = done.recv_timeout(Duration::from_secs(1)).is_ok();

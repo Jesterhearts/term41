@@ -367,7 +367,6 @@ impl WorkerBackend {
         self.finish_read(ClipboardKind::Clipboard, result, deadline)
     }
 
-    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn get_encoded_image(
         &mut self,
         deadline: Instant,
@@ -379,11 +378,6 @@ impl WorkerBackend {
             None => Err(ClipboardError::ContentNotAvailable),
         };
         self.finish_read(ClipboardKind::Clipboard, result, deadline)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn record_system_image(&mut self) {
-        self.fallback[ClipboardKind::Clipboard.index()] = FallbackText::System;
     }
 
     fn finish_read<T>(

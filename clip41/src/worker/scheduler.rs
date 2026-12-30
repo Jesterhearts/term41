@@ -1,7 +1,6 @@
 //! Admit, order and coalesce requests independently of platform execution.
 
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -30,16 +29,62 @@ impl Request {
             ],
         })
     }
+
+    fn read_info(&self) -> Option<(ClipboardKind, Instant)> {
+        match self {
+            Self::GetText(kind, _, deadline)
+            | Self::Paste(kind, _, _, deadline)
+            | Self::Formats(kind, Operation::Read(_) | Operation::List, _, deadline) => {
+                Some((*kind, *deadline))
+            }
+            _ => None,
+        }
+    }
+
+    fn active_info(&self) -> ActiveInfo {
+        if let Some(write) = self.write_info() {
+            ActiveInfo::Write(write)
+        } else if let Self::GetEncodedImage(_, deadline) | Self::GetImage(_, deadline) = self {
+            ActiveInfo::Image(*deadline)
+        } else {
+            ActiveInfo::Other
+        }
+    }
 }
 
+#[derive(Clone, Copy)]
 struct WriteInfo {
     deadline: Instant,
     selections: [bool; 2],
 }
 
-struct DeferredRead {
+#[derive(Clone, Copy, Default)]
+enum ActiveInfo {
+    #[default]
+    Other,
+    Write(WriteInfo),
+    Image(Instant),
+}
+
+impl ActiveInfo {
+    fn write(self) -> Option<WriteInfo> {
+        match self {
+            Self::Write(write) => Some(write),
+            Self::Other | Self::Image(_) => None,
+        }
+    }
+
+    fn queueable_deadline(self) -> Option<Instant> {
+        match self {
+            Self::Write(write) => Some(write.deadline),
+            Self::Image(deadline) => Some(deadline),
+            Self::Other => None,
+        }
+    }
+}
+
+struct QueuedEntry {
     request: Request,
-    deadline: Instant,
     ordered_after_copy: bool,
 }
 
@@ -53,15 +98,16 @@ pub(super) struct Scheduler {
 enum ActiveRequest {
     #[default]
     Idle,
-    Ready(Request, Option<WriteInfo>),
-    Running(Option<WriteInfo>),
+    Ready(Request),
+    Running(ActiveInfo),
 }
 
 impl ActiveRequest {
-    fn write(&self) -> Option<&WriteInfo> {
+    fn info(&self) -> ActiveInfo {
         match self {
-            Self::Idle => None,
-            Self::Ready(_, write) | Self::Running(write) => write.as_ref(),
+            Self::Idle => ActiveInfo::Other,
+            Self::Ready(request) => request.active_info(),
+            Self::Running(info) => *info,
         }
     }
 }
@@ -72,15 +118,10 @@ pub(super) type ScheduledRequest = (Request, bool);
 struct SchedulerState {
     active: ActiveRequest,
     closed: bool,
-    // Automatic primary copies are coalesced until an ordered request
-    // takes their slot. After that they must keep their place in the queue.
-    selection_before_write: Option<(String, Instant)>,
-    queued_write: Option<Request>,
-    selection_before_read: Option<(String, Instant)>,
-    read: Option<DeferredRead>,
-    primary_selection: Option<(String, Instant)>,
-    #[cfg(target_os = "linux")]
-    raw_image: RawImageState,
+    // Bounded FIFO holding at most one queued ordered write, one deferred
+    // read, and trailing coalesced automatic primary-selection copies between
+    // them (max length 5).
+    queue: VecDeque<QueuedEntry>,
 }
 
 impl SchedulerState {
@@ -92,19 +133,17 @@ impl SchedulerState {
     }
 
     fn pending_write_deadline(&self) -> Option<Instant> {
-        [
-            self.active.write().map(|write| write.deadline),
-            self.selection_before_write.as_ref().map(|(_, at)| *at),
-            self.queued_write
-                .as_ref()
-                .and_then(Request::write_info)
-                .map(|write| write.deadline),
-            self.selection_before_read.as_ref().map(|(_, at)| *at),
-            self.primary_selection.as_ref().map(|(_, at)| *at),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
+        self.active
+            .info()
+            .write()
+            .into_iter()
+            .chain(
+                self.queue
+                    .iter()
+                    .filter_map(|entry| entry.request.write_info()),
+            )
+            .map(|write| write.deadline)
+            .max()
     }
 
     fn admit(
@@ -116,73 +155,80 @@ impl SchedulerState {
         if self.closed {
             return Err((WriteAdmissionError::Stopped, request));
         }
-        let write = request.write_info();
         let ordered_write = matches!(
             request,
             Request::SetSelections(..) | Request::Formats(_, Operation::Write(_), ..)
         );
-        if ordered_write && write.as_ref().is_some_and(|info| now >= info.deadline) {
+        if ordered_write
+            && request
+                .write_info()
+                .is_some_and(|info| now >= info.deadline)
+        {
             return Err((WriteAdmissionError::Expired, request));
         }
-        #[cfg(target_os = "linux")]
-        if matches!(request, Request::BeginRawImage(..))
-            && matches!(
-                self.raw_image,
-                RawImageState::Reading | RawImageState::Superseded
-            )
-        {
-            return Err((WriteAdmissionError::Busy, request));
-        }
         if matches!(self.active, ActiveRequest::Idle) {
-            self.active = ActiveRequest::Ready(request, write);
+            self.active = ActiveRequest::Ready(request);
             return Ok(());
         }
-        if let Request::SetPrimarySelection(text, deadline) = request {
-            self.primary_selection = Some((text, deadline));
+        if matches!(request, Request::SetPrimarySelection(..)) {
+            if let Some(back) = self.queue.back_mut()
+                && matches!(back.request, Request::SetPrimarySelection(..))
+            {
+                back.request = request;
+            } else {
+                self.queue.push_back(QueuedEntry {
+                    request,
+                    ordered_after_copy: false,
+                });
+            }
             return Ok(());
         }
         if ordered_write
             && self
                 .active
-                .write()
-                .is_some_and(|write| now < write.deadline)
-            && self.queued_write.is_none()
-            && self.read.is_none()
+                .info()
+                .queueable_deadline()
+                .is_some_and(|deadline| now < deadline)
+            && !self
+                .queue
+                .iter()
+                .any(|entry| !matches!(entry.request, Request::SetPrimarySelection(..)))
         {
-            self.selection_before_write = self.primary_selection.take();
-            self.queued_write = Some(request);
+            self.queue.push_back(QueuedEntry {
+                request,
+                ordered_after_copy: false,
+            });
             return Ok(());
         }
+        let read_queueable_deadline = self
+            .pending_write_deadline()
+            .into_iter()
+            .chain(self.active.info().queueable_deadline())
+            .max();
         if read_after_write
-            && self.read.is_none()
-            && self
-                .pending_write_deadline()
-                .is_some_and(|deadline| now < deadline)
-            && let Request::GetText(kind, _, _, deadline)
-            | Request::ReadText(kind, _, deadline)
-            | Request::Paste(kind, _, _, deadline)
-            | Request::Formats(kind, Operation::Read(_) | Operation::List, _, deadline) =
-                &request
+            && let Some((kind, _)) = request.read_info()
+            && !self
+                .queue
+                .iter()
+                .any(|entry| entry.request.read_info().is_some())
+            && read_queueable_deadline.is_some_and(|deadline| now < deadline)
         {
-            let deadline = *deadline;
             let index = kind.index();
             // Waiting for unrelated writes must not carry over the outcome
             // of a copy that finished before this read was admitted.
             let ordered_after_copy = self
                 .active
+                .info()
                 .write()
-                .is_some_and(|write| write.selections[index])
-                || self
-                    .queued_write
-                    .as_ref()
-                    .and_then(Request::write_info)
-                    .is_some_and(|write| write.selections[index])
-                || (*kind == ClipboardKind::Primary
-                    && (self.selection_before_write.is_some() || self.primary_selection.is_some()));
-            self.selection_before_read = self.primary_selection.take();
-            self.read = Some(DeferredRead {
+                .into_iter()
+                .chain(
+                    self.queue
+                        .iter()
+                        .filter_map(|entry| entry.request.write_info()),
+                )
+                .any(|write| write.selections[index]);
+            self.queue.push_back(QueuedEntry {
                 request,
-                deadline,
                 ordered_after_copy,
             });
             return Ok(());
@@ -194,10 +240,10 @@ impl SchedulerState {
         if !matches!(self.active, ActiveRequest::Ready(..)) {
             return None;
         }
-        let ActiveRequest::Ready(request, write) = std::mem::take(&mut self.active) else {
+        let ActiveRequest::Ready(request) = std::mem::take(&mut self.active) else {
             unreachable!();
         };
-        self.active = ActiveRequest::Running(write);
+        self.active = ActiveRequest::Running(request.active_info());
         Some(request)
     }
 
@@ -205,31 +251,19 @@ impl SchedulerState {
         &mut self,
         now: Instant,
     ) -> (Option<ScheduledRequest>, Option<Request>) {
-        let primary_request = |(text, deadline)| Request::SetPrimarySelection(text, deadline);
-        let next_write = self
-            .selection_before_write
-            .take()
-            .map(primary_request)
-            .or_else(|| self.queued_write.take())
-            .or_else(|| self.selection_before_read.take().map(primary_request));
-        if let Some(write) = next_write {
-            self.active = ActiveRequest::Running(write.write_info());
-            return (Some((write, false)), None);
-        }
-        let expired = match self.read.take() {
-            Some(read) if now < read.deadline => {
-                self.active = ActiveRequest::Running(None);
-                return (Some((read.request, read.ordered_after_copy)), None);
+        let mut expired = None;
+        while let Some(entry) = self.queue.pop_front() {
+            if let Some((_, deadline)) = entry.request.read_info()
+                && now >= deadline
+            {
+                expired = Some(entry.request);
+                continue;
             }
-            Some(read) => Some(read.request),
-            None => None,
-        };
-        let next = self.primary_selection.take().map(primary_request);
-        self.active = match &next {
-            Some(write) => ActiveRequest::Running(write.write_info()),
-            None => ActiveRequest::Idle,
-        };
-        (next.map(|write| (write, false)), expired)
+            self.active = ActiveRequest::Running(entry.request.active_info());
+            return (Some((entry.request, entry.ordered_after_copy)), expired);
+        }
+        self.active = ActiveRequest::Idle;
+        (None, expired)
     }
 }
 
@@ -277,31 +311,6 @@ impl Scheduler {
         self.state.lock().unwrap().take_ready()
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn take_image_observation(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if matches!(state.raw_image, RawImageState::Observed) {
-            state.raw_image = RawImageState::Idle;
-            return true;
-        }
-        false
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn note_copy(
-        &self,
-        kind: ClipboardKind,
-    ) {
-        if kind == ClipboardKind::Clipboard {
-            // A read started before this copy cannot invalidate its text.
-            let mut state = self.state.lock().unwrap();
-            state.raw_image = match state.raw_image {
-                RawImageState::Reading | RawImageState::Superseded => RawImageState::Superseded,
-                RawImageState::Idle | RawImageState::Observed => RawImageState::Idle,
-            };
-        }
-    }
-
     pub(super) fn wait_for_request(&self) -> Option<Request> {
         let mut state = self
             .ready
@@ -310,52 +319,5 @@ impl Scheduler {
             })
             .unwrap();
         state.take_ready()
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-enum RawImageState {
-    #[default]
-    Idle,
-    Reading,
-    Superseded,
-    Observed,
-}
-
-#[cfg(target_os = "linux")]
-// The reservation stays with the helper until it stops, even if its caller
-// times out.
-pub(super) struct RawImageRead {
-    scheduler: Arc<Scheduler>,
-    pub(super) observed: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl RawImageRead {
-    pub(super) fn begin(
-        scheduler: &Arc<Scheduler>,
-        deadline: Instant,
-    ) -> Option<Self> {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        scheduler.state.lock().unwrap().raw_image = RawImageState::Reading;
-        Some(Self {
-            scheduler: scheduler.clone(),
-            observed: false,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for RawImageRead {
-    fn drop(&mut self) {
-        let mut state = self.scheduler.state.lock().unwrap();
-        state.raw_image = if self.observed && matches!(state.raw_image, RawImageState::Reading) {
-            RawImageState::Observed
-        } else {
-            RawImageState::Idle
-        };
     }
 }

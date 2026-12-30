@@ -45,8 +45,38 @@ mod x11_selection;
 #[cfg(target_os = "linux")]
 pub(super) use extended::shutdown as shutdown_extended;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "linux")]
+const ENCODED_IMAGE_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(700);
+#[cfg(target_os = "linux")]
+const ENCODED_IMAGE_TARGET_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
+
+// Design note (Linux encoded images): Linux routes `READ_ENCODED_IMAGE`
+// through the same in-process Wayland (`wl-clipboard-rs`, gated by the
+// `wayland-data-control` feature) and X11 (`x11_selection`) backends used by
+// `native_formats` and `arboard`, rather than shelling out to `wl-paste` or
+// `xclip`. This gives cross-platform parity with macOS and Windows and removes
+// the separate `wl-paste`/`xclip` subprocess manager and helper thread. As
+// accepted tradeoffs matching all other `clip41` operations:
+// - Builds that disable `wayland-data-control` disable Wayland clipboard access
+//   across text, MIME, and images and fall back to X11/XWayland when `DISPLAY`
+//   is set.
+// - Deadline isolation against stalled display servers and stripping an
+//   inherited `WAYLAND_SOCKET` rely on `configure_platform_worker` (which
+//   `term41` configures at startup); unconfigured direct mode shares the same
+//   blocking and `WAYLAND_SOCKET` behavior as `open_native` and
+//   `native_formats`.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn encoded_image() -> Result<Vec<u8>, ClipboardError> {
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + ENCODED_IMAGE_TOTAL_BUDGET;
+        #[cfg(feature = "wayland-data-control")]
+        if let Some(result) = wayland_encoded_image(deadline) {
+            return result;
+        }
+        x11_encoded_image(deadline)
+    }
+    #[cfg(any(target_os = "macos", windows))]
     image_targets(&extended::offered())
         .filter_map(|name| {
             extended::read(name, crate::MAX_CLIPBOARD_IMAGE_BYTES)
@@ -57,7 +87,124 @@ pub(crate) fn encoded_image() -> Result<Vec<u8>, ClipboardError> {
         .ok_or(ClipboardError::ContentNotAvailable)
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(target_os = "linux")]
+fn x11_encoded_image(deadline: std::time::Instant) -> Result<Vec<u8>, ClipboardError> {
+    if !DisplayEnv::current().has_x11() {
+        return Err(ClipboardError::ContentNotAvailable);
+    }
+    x11_selection::read_encoded_image(
+        &["image/gif", "image/png"],
+        crate::MAX_CLIPBOARD_IMAGE_BYTES,
+        deadline,
+        ENCODED_IMAGE_TARGET_BUDGET,
+        is_encoded_image,
+    )
+    .ok_or(ClipboardError::ContentNotAvailable)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn encoded_image() -> Result<Vec<u8>, ClipboardError> {
+    Err(ClipboardError::NotSupported)
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+fn read_bounded_pipe(
+    mut pipe: impl Read + std::os::fd::AsFd,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Option<Vec<u8>> {
+    use std::io::ErrorKind;
+    use std::time::Instant;
+
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::event::Timespec;
+    use rustix::event::poll;
+    use rustix::fs::OFlags;
+    use rustix::fs::fcntl_getfl;
+    use rustix::fs::fcntl_setfl;
+
+    let flags = fcntl_getfl(&pipe).ok()?;
+    fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).ok()?;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match pipe.read(&mut buf) {
+            Ok(0) => return Some(bytes),
+            Ok(len) => {
+                if len > max_bytes.saturating_sub(bytes.len()) {
+                    return None;
+                }
+                bytes.extend_from_slice(&buf[..len]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let ts = Timespec {
+                    tv_sec: remaining.as_secs() as i64,
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                match poll(&mut [PollFd::new(&pipe, PollFlags::IN)], Some(&ts)) {
+                    Ok(0) => return None,
+                    Ok(_) => continue,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return None,
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+fn wayland_encoded_image(deadline: std::time::Instant) -> Option<Result<Vec<u8>, ClipboardError>> {
+    use std::time::Instant;
+
+    use wl_clipboard_rs::paste;
+
+    let display = DisplayEnv::current();
+    if !display.has_wayland() || display.has_inherited_wayland_socket() {
+        return None;
+    }
+    let selection = paste::ClipboardType::Regular;
+    let seat = paste::Seat::Unspecified;
+    let offered = match paste::get_mime_types_ordered(selection, seat) {
+        Ok(names) => names,
+        Err(paste::Error::ClipboardEmpty) => return Some(Err(ClipboardError::ContentNotAvailable)),
+        Err(_) => return None,
+    };
+    let targets: Vec<_> = image_targets(&offered).collect();
+    for (index, name) in targets.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let target_deadline = if index + 1 == targets.len() {
+            deadline
+        } else {
+            deadline.min(now + ENCODED_IMAGE_TARGET_BUDGET)
+        };
+        let pipe = match paste::get_contents(selection, seat, paste::MimeType::Specific(name)) {
+            Ok((pipe, _)) => pipe,
+            Err(paste::Error::NoMimeType | paste::Error::ClipboardEmpty) => continue,
+            Err(_) => return Some(Err(ClipboardError::ConversionFailed)),
+        };
+        if let Some(bytes) =
+            read_bounded_pipe(pipe, crate::MAX_CLIPBOARD_IMAGE_BYTES, target_deadline)
+            && is_encoded_image(&bytes)
+        {
+            return Some(Ok(bytes));
+        }
+    }
+    Some(Err(ClipboardError::ContentNotAvailable))
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "wayland-data-control"),
+    target_os = "macos",
+    windows,
+    test
+))]
 fn image_targets(offered: &[String]) -> impl Iterator<Item = &str> {
     // A static preview often accompanies a GIF. Try the original first.
     [
@@ -73,7 +220,7 @@ fn image_targets(offered: &[String]) -> impl Iterator<Item = &str> {
     .map(String::as_str)
 }
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn is_encoded_image(bytes: &[u8]) -> bool {
     bytes.len() <= crate::MAX_CLIPBOARD_IMAGE_BYTES
         && [b"GIF89a".as_slice(), b"GIF87a", b"\x89PNG\r\n\x1a\n"]
@@ -248,7 +395,7 @@ pub(crate) fn native_formats(
     #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
     {
         let display = DisplayEnv::current();
-        if display.has_mime_wayland()
+        if display.has_wayland()
             && !display.has_inherited_wayland_socket()
             && let Some(result) = wayland(kind, &op)
         {
@@ -403,7 +550,7 @@ fn native_png_preserves_transparency_and_enforces_the_transfer_budget() {
 #[ignore = "requires an isolated Xvfb display with TERM41_TEST_X11 set"]
 fn mixed_x11_selection_round_trip() {
     assert!(std::env::var_os("TERM41_TEST_X11").is_some());
-    assert!(!DisplayEnv::current().has_raw_image_wayland());
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()));
     let mut cb = super::native::open_native().unwrap();
     let kind = ClipboardKind::Clipboard;
     let parts: Formats = vec![
@@ -623,4 +770,42 @@ fn rich_text_does_not_stand_in_for_plain_text() {
     names.push(mime::UTF8.into());
     assert_eq!(select_format(&names, mime::TEXT), Some(mime::UTF8));
     assert_eq!(select_format(&names, "text/html"), Some("text/html"));
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland-data-control"))]
+#[test]
+fn bounded_pipe_read_enforces_size_and_timeout_limits() {
+    use std::io::Write;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"GIF89a").unwrap();
+    drop(writer);
+    assert_eq!(
+        read_bounded_pipe(reader, 6, Instant::now() + Duration::from_secs(1)).as_deref(),
+        Some(b"GIF89a".as_slice())
+    );
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"too-long").unwrap();
+    drop(writer);
+    assert_eq!(
+        read_bounded_pipe(reader, 4, Instant::now() + Duration::from_secs(1)),
+        None
+    );
+
+    let (reader, _stalled_writer) = std::io::pipe().unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        read_bounded_pipe(reader, 64, started + Duration::from_millis(40)),
+        None
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // Already-expired deadline rejects even a readable pipe.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"ready").unwrap();
+    drop(writer);
+    assert_eq!(read_bounded_pipe(reader, 64, Instant::now()), None);
 }

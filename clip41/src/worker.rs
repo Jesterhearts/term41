@@ -25,8 +25,6 @@ mod backend;
 mod scheduler;
 
 use backend::WorkerBackend;
-#[cfg(target_os = "linux")]
-use scheduler::RawImageRead;
 use scheduler::ScheduledRequest;
 use scheduler::Scheduler;
 
@@ -40,19 +38,20 @@ type FormatCallback = Box<dyn FnOnce(Response) + Send>;
 type PasteCallback = Box<dyn FnOnce(Option<PasteFormats>) + Send>;
 pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
 
+enum TextSink {
+    Reply(Reply<String>, Option<ReadWake>),
+    Callback(TextCallback),
+}
+
 enum Request {
     Paste(ClipboardKind, PasteScope, PasteCallback, Instant),
     Formats(ClipboardKind, Operation, FormatCallback, Instant),
-    GetText(ClipboardKind, Reply<String>, Option<ReadWake>, Instant),
-    ReadText(ClipboardKind, TextCallback, Instant),
+    GetText(ClipboardKind, TextSink, Instant),
     SetText(ClipboardKind, String, Reply<()>, Instant),
     SetSelections(ClipboardWrite, Instant),
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>, Instant),
-    #[cfg(any(target_os = "macos", windows))]
     GetEncodedImage(Reply<Vec<u8>>, Instant),
-    #[cfg(target_os = "linux")]
-    BeginRawImage(SyncSender<RawImageRead>, Instant),
 }
 
 #[derive(Default)]
@@ -111,11 +110,7 @@ fn run(
                 (request, false)
             }
         };
-        #[cfg(target_os = "linux")]
-        if scheduler.take_image_observation() {
-            backend.record_system_image();
-        }
-        let completion = execute_request(&mut backend, scheduler, request, ordered_after_copy);
+        let completion = execute_request(&mut backend, request, ordered_after_copy);
         // Publish the next state before any completion can submit more work.
         let expired;
         (next, expired) = finish_request(scheduler);
@@ -128,22 +123,14 @@ enum Completion {
     None,
     Paste(PasteCallback, Option<PasteFormats>),
     Formats(FormatCallback, Response),
-    GetText(
-        Reply<String>,
-        Option<ReadWake>,
-        Result<String, ClipboardError>,
-    ),
-    ReadText(TextCallback, Option<String>),
+    Text(TextSink, Result<String, ClipboardError>),
     SetText(Reply<()>, Result<(), ClipboardError>),
     SetSelections(Box<dyn FnOnce(WriteOutcome) + Send>, WriteOutcome),
     Image(
         Reply<ClipboardImage>,
         Result<ClipboardImage, ClipboardError>,
     ),
-    #[cfg(any(target_os = "macos", windows))]
     EncodedImage(Reply<Vec<u8>>, Result<Vec<u8>, ClipboardError>),
-    #[cfg(target_os = "linux")]
-    RawImage(SyncSender<RawImageRead>, Option<RawImageRead>),
 }
 
 impl Completion {
@@ -151,11 +138,8 @@ impl Completion {
         match request {
             Request::Paste(_, _, callback, _) => Self::Paste(callback, None),
             Request::Formats(_, _, callback, _) => Self::Formats(callback, Response::Failed),
-            Request::ReadText(_, callback, _) => Self::ReadText(callback, None),
-            Request::GetText(_, reply, wake, _) => {
-                Self::GetText(reply, wake, Err(ClipboardError::TimedOut))
-            }
-            _ => unreachable!("only ordered reads can use the deferred read slot"),
+            Request::GetText(_, sink, _) => Self::Text(sink, Err(ClipboardError::TimedOut)),
+            _ => unreachable!("only deferred reads expire in the queue"),
         }
     }
 
@@ -164,9 +148,11 @@ impl Completion {
             Self::None => {}
             Self::Paste(callback, result) => complete_callback(callback, result),
             Self::Formats(callback, result) => complete_callback(callback, result),
-            Self::ReadText(callback, result) => complete_callback(callback, result),
             Self::SetSelections(callback, result) => complete_callback(callback, result),
-            Self::GetText(reply, wake, result) => {
+            Self::Text(TextSink::Callback(callback), result) => {
+                complete_callback(callback, result.ok())
+            }
+            Self::Text(TextSink::Reply(reply, wake), result) => {
                 let _ = reply.send(result);
                 if let Some(wake) = wake {
                     complete_callback(|()| wake(), ());
@@ -178,15 +164,8 @@ impl Completion {
             Self::Image(reply, result) => {
                 let _ = reply.send(result);
             }
-            #[cfg(any(target_os = "macos", windows))]
             Self::EncodedImage(reply, result) => {
                 let _ = reply.send(result);
-            }
-            #[cfg(target_os = "linux")]
-            Self::RawImage(reply, result) => {
-                if let Some(read) = result {
-                    let _ = reply.send(read);
-                }
             }
         }
     }
@@ -194,7 +173,6 @@ impl Completion {
 
 fn execute_request(
     backend: &mut WorkerBackend,
-    scheduler: &Arc<Scheduler>,
     request: Request,
     ordered_after_copy: bool,
 ) -> Completion {
@@ -203,37 +181,27 @@ fn execute_request(
             callback,
             backend.paste(kind, scope, ordered_after_copy, deadline),
         ),
-        Request::Formats(kind, operation, callback, deadline) => {
-            let result = backend.formats(kind, operation, ordered_after_copy, deadline);
-            if matches!(result, Response::Written(_)) {
-                note_copy(scheduler, kind);
-            }
-            Completion::Formats(callback, result)
-        }
-        Request::GetText(kind, reply, wake, deadline) => Completion::GetText(
-            reply,
-            wake,
-            backend.get_before(kind, ordered_after_copy, deadline),
-        ),
-        Request::ReadText(kind, callback, deadline) => Completion::ReadText(
+        Request::Formats(kind, operation, callback, deadline) => Completion::Formats(
             callback,
-            backend.get_before(kind, ordered_after_copy, deadline).ok(),
+            backend.formats(kind, operation, ordered_after_copy, deadline),
         ),
-        Request::SetText(kind, text, reply, deadline) => Completion::SetText(
-            reply,
-            apply_copy(backend, scheduler, kind, &text, deadline).map(|_| ()),
-        ),
+        Request::GetText(kind, sink, deadline) => {
+            Completion::Text(sink, backend.get_before(kind, ordered_after_copy, deadline))
+        }
+        Request::SetText(kind, text, reply, deadline) => {
+            Completion::SetText(reply, backend.set(kind, &text, deadline).map(|_| ()))
+        }
         Request::SetSelections(write, deadline) => {
             let outcome = write
                 .kinds
                 .into_iter()
                 .map(|kind| {
-                    apply_copy(backend, scheduler, kind, &write.text, deadline).unwrap_or_else(
-                        |error| {
+                    backend
+                        .set(kind, &write.text, deadline)
+                        .unwrap_or_else(|error| {
                             log::warn!("clipboard set failed: {error}");
                             WriteOutcome::Failed
-                        },
-                    )
+                        })
                 })
                 .reduce(WriteOutcome::combine)
                 .unwrap_or(WriteOutcome::System);
@@ -247,35 +215,10 @@ fn execute_request(
             Completion::None
         }
         Request::GetImage(reply, deadline) => Completion::Image(reply, backend.get_image(deadline)),
-        #[cfg(any(target_os = "macos", windows))]
         Request::GetEncodedImage(reply, deadline) => {
             Completion::EncodedImage(reply, backend.get_encoded_image(deadline))
         }
-        #[cfg(target_os = "linux")]
-        Request::BeginRawImage(reply, deadline) => {
-            Completion::RawImage(reply, RawImageRead::begin(scheduler, deadline))
-        }
     }
-}
-
-fn apply_copy(
-    backend: &mut WorkerBackend,
-    scheduler: &Scheduler,
-    kind: ClipboardKind,
-    text: &str,
-    deadline: Instant,
-) -> Result<WriteOutcome, ClipboardError> {
-    let outcome = backend.set(kind, text, deadline)?;
-    note_copy(scheduler, kind);
-    Ok(outcome)
-}
-
-fn note_copy(
-    _scheduler: &Scheduler,
-    _kind: ClipboardKind,
-) {
-    #[cfg(target_os = "linux")]
-    _scheduler.note_copy(_kind);
 }
 
 fn complete_callback<T>(
@@ -405,7 +348,7 @@ pub(super) fn begin_get_text_before(
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     admit(
         worker,
-        Request::GetText(kind, reply_tx, wake, deadline),
+        Request::GetText(kind, TextSink::Reply(reply_tx, wake), deadline),
         read_after_write,
     )?;
     Ok(reply_rx)
@@ -418,7 +361,11 @@ pub(super) fn read_text_async(
 ) -> bool {
     admit(
         worker,
-        Request::ReadText(kind, callback, Instant::now() + REQUEST_TIMEOUT),
+        Request::GetText(
+            kind,
+            TextSink::Callback(callback),
+            Instant::now() + REQUEST_TIMEOUT,
+        ),
         true,
     )
     .is_ok()
@@ -470,49 +417,17 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
     receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+/// Read raw encoded GIF/PNG bytes through the shared clipboard worker on all
+/// platforms. Unifying Linux onto `READ_ENCODED_IMAGE` removes external
+/// `wl-paste`/`xclip` subprocess management and raw-image concurrency hooks;
+/// bounded queuing in `Scheduler` allows ordered copies and async pastes to
+/// wait behind an in-flight image read rather than failing with `Busy`.
 pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
     check_blocking_request().ok()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     send(worker, Request::GetEncodedImage(tx, deadline)).ok()?;
     receive(rx, deadline.saturating_duration_since(Instant::now())).ok()
-}
-
-#[cfg(target_os = "linux")]
-fn begin_raw_image(
-    worker: &ClipboardWorker,
-    deadline: Instant,
-) -> Option<RawImageRead> {
-    check_blocking_request().ok()?;
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    send(worker, Request::BeginRawImage(reply_tx, deadline)).ok()?;
-    reply_rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
-    // Each of the two backends can try both formats.
-    let deadline =
-        Instant::now() + 4 * super::subprocess::RAW_CLIPBOARD_HELPER_TIMEOUT + REQUEST_TIMEOUT;
-    let mut read = begin_raw_image(worker, deadline)?;
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("clipboard-raw-image".into())
-        .spawn(move || {
-            let bytes = (Instant::now() < deadline)
-                .then(crate::linux::read_raw_image_bytes)
-                .flatten();
-            read.observed = bytes.is_some();
-            drop(read);
-            let _ = reply_tx.send(bytes);
-        })
-        .ok()?;
-    reply_rx
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?
 }
 
 #[cfg(test)]
@@ -789,94 +704,75 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_raw_image_read_cannot_overtake_an_accepted_copy() {
-        let worker = ClipboardWorker::default();
-        let (completed, result) = mpsc::channel();
-        let clipboard = ClipboardKind::Clipboard;
-        begin_set_selections(
-            &worker,
-            vec![clipboard],
-            "copied text".into(),
-            Box::new(move |outcome| completed.send(outcome).unwrap()),
-        )
-        .unwrap();
-
-        assert!(begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT).is_none());
-
-        let server = run_local_worker(&worker);
-        assert_eq!(
-            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
-            WriteOutcome::LocalOnly
-        );
-        assert_eq!(get_text(&worker, clipboard).unwrap(), "copied text");
-        drop(worker);
-        server.join().unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn raw_images_invalidate_only_ordinary_clipboard_fallback_text() {
-        let worker = ClipboardWorker::default();
-        let server = run_local_worker(&worker);
-        let clipboard = ClipboardKind::Clipboard;
+    fn encoded_image_read_supersedes_local_clipboard_text_but_preserves_primary() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x01primary", b"\x06"),
+            (b"\x02\x00older", b"\x06"),
+            (b"\x06", b"\x00GIF89a"),
+            (b"\x01\x00", b"\x02lost"),
+        ]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
         let primary = ClipboardKind::Primary;
-        set_text(&worker, clipboard, "copied text").unwrap();
-        set_text(&worker, primary, "selected text").unwrap();
-
-        let begin = || begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT);
-        drop(begin().unwrap());
-        assert_eq!(get_text(&worker, clipboard).unwrap(), "copied text");
-
-        let mut raw_read = begin().unwrap();
-        raw_read.observed = true;
-        drop(raw_read);
-        assert_eq!(
-            get_text(&worker, clipboard).unwrap_err(),
-            ClipboardError::ContentNotAvailable.to_string()
-        );
-        assert_eq!(get_text(&worker, primary).unwrap(), "selected text");
-
-        set_text(&worker, clipboard, "new copy").unwrap();
-        assert_eq!(get_text(&worker, clipboard).unwrap(), "new copy");
-        drop(worker);
-        server.join().unwrap();
+        let clipboard = ClipboardKind::Clipboard;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        backend.set(primary, "primary", deadline).unwrap();
+        backend.set(clipboard, "older", deadline).unwrap();
+        assert_eq!(backend.get_encoded_image(deadline).unwrap(), b"GIF89a");
+        assert!(backend.get(clipboard, false).is_err());
+        assert!(backend.clipboard.is_none());
+        assert!(matches!(
+            backend.get(clipboard, false),
+            Err(ClipboardError::ContentNotAvailable)
+        ));
+        assert_eq!(backend.get(primary, false).unwrap(), "primary");
+        peer.join().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn text_copy_and_paste_complete_while_a_raw_image_read_is_active() {
+    fn ordered_copy_and_paste_queue_behind_live_encoded_image_read() {
         let worker = ClipboardWorker::default();
-        let server = run_local_worker(&worker);
         let kind = ClipboardKind::Clipboard;
-        set_text(&worker, kind, "previous copy").unwrap();
+        let (image_tx, _image_rx) = mpsc::sync_channel(1);
+        let live_deadline = Instant::now() + Duration::from_secs(60);
+        send(&worker, Request::GetEncodedImage(image_tx, live_deadline)).unwrap();
+        assert!(matches!(
+            take_ready(&worker),
+            Some(Request::GetEncodedImage(..))
+        ));
+        assert!(worker.pending_write_deadline().is_none());
 
-        let begin = || begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT);
-        let mut raw_read = begin().unwrap();
-        assert!(begin().is_none());
-        assert_eq!(get_text(&worker, kind).unwrap(), "previous copy");
+        begin_set_selections(&worker, vec![kind], "copied".into(), Box::new(|_| {})).unwrap();
+        let _read = begin_get_text(&worker, kind, None, true).unwrap();
 
-        let (completed, result) = mpsc::channel();
-        begin_set_selections(
+        assert!(matches!(
+            finish_request(&worker.scheduler).0,
+            Some((Request::SetSelections(ClipboardWrite { text, .. }, _), false)) if text == "copied"
+        ));
+        assert!(matches!(
+            finish_request(&worker.scheduler).0,
+            Some((Request::GetText(ClipboardKind::Clipboard, ..), true))
+        ));
+        assert!(finish_request(&worker.scheduler).0.is_none());
+
+        // An expired encoded image read must not admit queued copies or reads.
+        let (expired_tx, _expired_rx) = mpsc::sync_channel(1);
+        send(
             &worker,
-            vec![kind],
-            "new copy".into(),
-            Box::new(move |outcome| completed.send(outcome).unwrap()),
+            Request::GetEncodedImage(expired_tx, Instant::now()),
         )
         .unwrap();
-        let paste = begin_get_text(&worker, kind, None, true).unwrap();
+        assert!(matches!(
+            take_ready(&worker),
+            Some(Request::GetEncodedImage(..))
+        ));
         assert_eq!(
-            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
-            WriteOutcome::LocalOnly
+            begin_set_selections(&worker, vec![kind], "late".into(), Box::new(|_| {})).unwrap_err(),
+            WriteAdmissionError::Busy
         );
-        assert_eq!(receive(paste, REQUEST_TIMEOUT).unwrap(), "new copy");
-
-        assert!(begin().is_none());
-        raw_read.observed = true;
-        drop(raw_read);
-        assert_eq!(get_text(&worker, kind).unwrap(), "new copy");
-        assert!(begin().is_some());
-        drop(worker);
-        server.join().unwrap();
+        assert!(begin_get_text(&worker, kind, None, true).is_err());
     }
 
     #[test]
@@ -1010,12 +906,12 @@ mod tests {
         set_primary_selection(&worker, "first".into()).unwrap();
         admit(
             &worker,
-            Request::ReadText(
+            Request::GetText(
                 kind,
-                Box::new(move |text| {
+                TextSink::Callback(Box::new(move |text| {
                     completed.send(text).unwrap();
                     panic!("expired read callback failed");
-                }),
+                })),
                 Instant::now(),
             ),
             true,
@@ -1044,7 +940,11 @@ mod tests {
         };
         let (wake, notified) = mpsc::channel();
         let ClipboardRead::Pending(read) = clipboard
-            .begin_read_with_wake(kind, Some(move || wake.send(()).unwrap()))
+            .begin_shared_read_before(
+                kind,
+                Some(move || wake.send(()).unwrap()),
+                Instant::now() + REQUEST_TIMEOUT,
+            )
             .unwrap()
         else {
             panic!("expected an asynchronous worker read");
@@ -1071,8 +971,10 @@ mod tests {
             &worker,
             Request::GetText(
                 kind,
-                reply,
-                Some(Box::new(move || wake.send(result.try_recv()).unwrap())),
+                TextSink::Reply(
+                    reply,
+                    Some(Box::new(move || wake.send(result.try_recv()).unwrap())),
+                ),
                 Instant::now(),
             ),
             true,
@@ -1179,7 +1081,7 @@ mod tests {
 
         let (clipboard, peer) = scripted_test_worker(&[(b"\x01\x00", b"\x00external")]);
         backend.clipboard = Some(PlatformClipboard::Process(clipboard));
-        let Some((Request::GetText(kind, reply, _, deadline), ordered_after_copy)) =
+        let Some((Request::GetText(kind, TextSink::Reply(reply, _), deadline), ordered_after_copy)) =
             finish_request(&worker.scheduler).0
         else {
             panic!("expected the queued read");
@@ -1488,7 +1390,7 @@ mod tests {
         backend
             .set(kind, &second, Instant::now() + REQUEST_TIMEOUT)
             .unwrap();
-        let Some((Request::GetText(kind, reply, _, _), ordered_after_copy)) =
+        let Some((Request::GetText(kind, TextSink::Reply(reply, _), _), ordered_after_copy)) =
             finish_request(&worker.scheduler).0
         else {
             panic!("read")
@@ -1559,7 +1461,7 @@ mod tests {
         primary("before paste");
         admit(
             &worker,
-            Request::ReadText(kind, Box::new(|_| {}), deadline),
+            Request::GetText(kind, TextSink::Callback(Box::new(|_| {})), deadline),
             true,
         )
         .unwrap();
@@ -1581,7 +1483,10 @@ mod tests {
         ));
         assert!(matches!(
             finish(),
-            Some((Request::ReadText(ClipboardKind::Clipboard, ..), true))
+            Some((
+                Request::GetText(ClipboardKind::Clipboard, TextSink::Callback(_), _),
+                true
+            ))
         ));
         assert!(matches!(
             finish(),
@@ -1648,7 +1553,7 @@ mod tests {
                 Instant::now() + REQUEST_TIMEOUT,
             )
             .unwrap();
-        let Some((Request::ReadText(kind, callback, _), ordered_after_copy)) =
+        let Some((Request::GetText(kind, TextSink::Callback(callback), _), ordered_after_copy)) =
             finish_request(&worker.scheduler).0
         else {
             panic!("paste must run after the copy");
@@ -1787,13 +1692,14 @@ mod tests {
             &worker,
             Request::GetText(
                 ClipboardKind::Clipboard,
-                reply_tx,
-                None,
+                TextSink::Reply(reply_tx, None),
                 Instant::now() + REQUEST_TIMEOUT,
             ),
         )
         .unwrap();
-        let Request::GetText(_, stalled_reply, _, _) = take_ready(&worker).unwrap() else {
+        let Request::GetText(_, TextSink::Reply(stalled_reply, _), _) =
+            take_ready(&worker).unwrap()
+        else {
             panic!("expected text request");
         };
 
@@ -1815,7 +1721,9 @@ mod tests {
         complete(&worker.scheduler, stalled_reply, Ok("stale text".into()));
         let scheduler = worker.scheduler.clone();
         let server = thread::spawn(move || {
-            let Request::GetText(kind, reply, _, _) = scheduler.wait_for_request().unwrap() else {
+            let Request::GetText(kind, TextSink::Reply(reply, _), _) =
+                scheduler.wait_for_request().unwrap()
+            else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Primary);
@@ -1840,7 +1748,9 @@ mod tests {
             assert_eq!(kind, ClipboardKind::Clipboard);
             assert_eq!(text, "copied text");
             complete(&scheduler, reply, Ok(()));
-            let Request::GetText(kind, reply, _, _) = scheduler.wait_for_request().unwrap() else {
+            let Request::GetText(kind, TextSink::Reply(reply, _), _) =
+                scheduler.wait_for_request().unwrap()
+            else {
                 panic!("expected text request");
             };
             assert_eq!(kind, ClipboardKind::Clipboard);
@@ -1871,12 +1781,7 @@ mod tests {
         backend.fallback[kind.index()] = FallbackText::Local("previous".into());
         let scheduler = worker.scheduler.clone();
         let (wake, ready) = mpsc::channel();
-        let completion = execute_request(
-            &mut backend,
-            &scheduler,
-            take_ready(&worker).unwrap(),
-            false,
-        );
+        let completion = execute_request(&mut backend, take_ready(&worker).unwrap(), false);
         assert!(finish_request(&scheduler).0.is_none());
         completion.run();
         let read = begin_get_text(
@@ -1911,7 +1816,8 @@ mod tests {
         else {
             panic!("expected write request");
         };
-        let Some((Request::GetText(kind, reply, _, _), true)) = finish_request(&worker.scheduler).0
+        let Some((Request::GetText(kind, TextSink::Reply(reply, _), _), true)) =
+            finish_request(&worker.scheduler).0
         else {
             panic!("expected the deferred read");
         };
@@ -1985,7 +1891,7 @@ mod tests {
             panic!("expected the copy first");
         };
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let Some((Request::ReadText(selected, callback, _), true)) =
+        let Some((Request::GetText(selected, TextSink::Callback(callback), _), true)) =
             finish_request(&worker.scheduler).0
         else {
             panic!("expected a pending paste");

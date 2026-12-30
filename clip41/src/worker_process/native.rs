@@ -7,12 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::Duration;
-use std::time::Instant;
 
 use arboard::Clipboard as ArboardClipboard;
 
-#[cfg(any(target_os = "macos", windows))]
 pub(crate) use super::formats::encoded_image;
 pub(crate) use super::formats::native_formats;
 pub(crate) use super::formats::native_image;
@@ -22,8 +19,6 @@ use super::wire::*;
 use crate::ClipboardError;
 use crate::ClipboardKind;
 use crate::WORKER_ARG;
-use crate::subprocess::close_clipboard_helpers;
-use crate::subprocess::stop_children;
 
 #[cfg(any(target_os = "linux", windows))]
 const NATIVE_WORKER_MEMORY_LIMIT: usize = 768 * 1024 * 1024;
@@ -34,7 +29,7 @@ pub(crate) fn open_native() -> Result<ArboardClipboard, ClipboardError> {
     #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
     {
         let display = crate::linux::DisplayEnv::current();
-        if display.has_mime_wayland() && display.has_inherited_wayland_socket() {
+        if display.has_wayland() && display.has_inherited_wayland_socket() {
             return Err(ClipboardError::NotSupported);
         }
     }
@@ -128,10 +123,10 @@ impl OwnerRequests {
                 let mut input = io::stdin().lock();
                 while let Ok(request) = read_frame(&mut input) {
                     if send.try_send(request).is_err() {
-                        exit_for_owner(1);
+                        std::process::exit(1);
                     }
                 }
-                exit_for_owner(i32::from(!owner_initialized.load(Ordering::Acquire)));
+                std::process::exit(i32::from(!owner_initialized.load(Ordering::Acquire)));
             })?;
         Ok(Self {
             requests,
@@ -205,13 +200,6 @@ fn run_worker() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn exit_for_owner(code: i32) -> ! {
-    // The native call can still be blocked on a helper when its owner exits.
-    let deadline = Instant::now() + Duration::from_millis(25);
-    stop_children(Vec::new(), close_clipboard_helpers(), deadline);
-    std::process::exit(code);
-}
-
 fn run_request(
     clipboard: &mut ArboardClipboard,
     request: &[u8],
@@ -240,7 +228,6 @@ fn run_request(
             native_set(clipboard, decode_selection(*selection), text)?;
             WorkerReply::status(OK)
         }
-        #[cfg(any(target_os = "macos", windows))]
         [READ_ENCODED_IMAGE] => WorkerReply::with_payload(OK, encoded_image()?),
         [READ_IMAGE] => {
             let image = native_image(clipboard, ClipboardKind::Clipboard)?;

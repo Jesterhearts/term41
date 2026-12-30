@@ -1,4 +1,4 @@
-//! Child process ownership, bounded output, and cleanup.
+//! Platform worker child registry and bounded cleanup.
 
 use std::process::Child;
 use std::sync::Arc;
@@ -6,16 +6,6 @@ use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
-
-#[cfg(target_os = "linux")]
-pub(super) const RAW_CLIPBOARD_HELPER_TIMEOUT: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy)]
-pub(super) enum ChildScope {
-    PlatformWorker,
-    #[cfg(target_os = "linux")]
-    Helper,
-}
 
 pub(super) struct WorkerChildren<T> {
     children: Mutex<Option<Vec<Weak<T>>>>,
@@ -64,16 +54,11 @@ fn wait_for_next_poll(deadline: Instant) -> bool {
 
 pub(super) fn stop_children(
     mut platform_children: Vec<Child>,
-    mut raw_children: Vec<Child>,
     deadline: Instant,
 ) {
-    for child in &mut raw_children {
-        let _ = child.kill();
-    }
     loop {
         platform_children.retain_mut(child_still_running);
-        raw_children.retain_mut(child_still_running);
-        if platform_children.is_empty() && raw_children.is_empty() {
+        if platform_children.is_empty() {
             return;
         }
         if !wait_for_next_poll(deadline) {
@@ -81,10 +66,9 @@ pub(super) fn stop_children(
         }
     }
     for child in &mut platform_children {
-        kill_child(child, ChildScope::PlatformWorker);
+        kill_child(child);
     }
-    raw_children.extend(platform_children);
-    reap_children(raw_children);
+    reap_children(platform_children);
 }
 
 fn reap_children(mut children: Vec<Child>) {
@@ -106,246 +90,13 @@ fn child_still_running(child: &mut Child) -> bool {
     !matches!(child.try_wait(), Ok(Some(_)))
 }
 
-fn kill_child(
-    child: &mut Child,
-    scope: ChildScope,
-) {
-    let own_process_group =
-        cfg!(target_os = "linux") && matches!(scope, ChildScope::PlatformWorker);
-    utils41::worker_process::kill_process_tree(child, own_process_group);
+fn kill_child(child: &mut Child) {
+    utils41::worker_process::kill_process_tree(child, cfg!(target_os = "linux"));
 }
 
-pub(super) fn kill_and_reap(
-    mut child: Child,
-    scope: ChildScope,
-) {
-    kill_child(&mut child, scope);
+pub(super) fn kill_and_reap(mut child: Child) {
+    kill_child(&mut child);
     reap_children(vec![child]);
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_helper(
-    child: &Mutex<Option<Child>>,
-    deadline: Instant,
-) -> Option<std::process::ExitStatus> {
-    loop {
-        if let Some(status) = child.lock().unwrap().as_mut()?.try_wait().ok()? {
-            return Some(status);
-        }
-        if !wait_for_next_poll(deadline) {
-            return None;
-        }
-    }
-}
-
-pub(super) fn close_clipboard_helpers() -> Vec<Child> {
-    #[cfg(target_os = "linux")]
-    return raw_children::close();
-    #[cfg(not(target_os = "linux"))]
-    Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum RawClipboardRead {
-    Bytes(Vec<u8>),
-    NoData,
-    Unavailable,
-}
-
-#[cfg(target_os = "linux")]
-fn wayland_clipboard_declined(stderr: &[u8]) -> bool {
-    stderr.split(|&byte| byte == b'\n').any(|line| {
-        matches!(
-            line,
-            b"Nothing is copied" | b"No selection" | b"No suitable type of content copied"
-        ) || line.starts_with(b"Clipboard content is not available as requested type ")
-    })
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboardRead {
-    use std::fs::File;
-    use std::io::ErrorKind;
-    use std::io::Read;
-    use std::os::fd::OwnedFd;
-
-    use rustix::event::PollFd;
-    use rustix::event::PollFlags;
-    use rustix::event::Timespec;
-    use rustix::event::poll;
-    use rustix::fs::OFlags;
-    use rustix::fs::fcntl_getfl;
-    use rustix::fs::fcntl_setfl;
-
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
-    const MAX_STDERR: usize = 8 * 1024;
-    let deadline = Instant::now() + RAW_CLIPBOARD_HELPER_TIMEOUT;
-    let Some((child, stdout, stderr)) = raw_children::spawn(command) else {
-        return RawClipboardRead::Unavailable;
-    };
-    let result = (|| {
-        let mut streams = [
-            Some(File::from(OwnedFd::from(stdout))),
-            Some(File::from(OwnedFd::from(stderr))),
-        ];
-        for stream in streams.iter().flatten() {
-            fcntl_setfl(stream, fcntl_getfl(stream).ok()? | OFlags::NONBLOCK).ok()?;
-        }
-        let mut bytes = Vec::new();
-        let mut diagnostic = Vec::new();
-        let mut buf = [0; 16 * 1024];
-        loop {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            let timeout = Timespec {
-                tv_sec: remaining.as_secs() as i64,
-                tv_nsec: remaining.subsec_nanos().into(),
-            };
-            let ready = match &streams {
-                [Some(stdout), Some(stderr)] => poll(
-                    &mut [
-                        PollFd::new(stdout, PollFlags::IN),
-                        PollFd::new(stderr, PollFlags::IN),
-                    ],
-                    Some(&timeout),
-                ),
-                [Some(pipe), None] | [None, Some(pipe)] => {
-                    poll(&mut [PollFd::new(pipe, PollFlags::IN)], Some(&timeout))
-                }
-                [None, None] => break,
-            };
-            match ready {
-                Ok(0) => return None,
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => return None,
-                Ok(_) => {}
-            }
-            for (index, stream) in streams.iter_mut().enumerate() {
-                let Some(pipe) = stream.as_mut() else {
-                    continue;
-                };
-                match pipe.read(&mut buf) {
-                    Ok(0) => *stream = None,
-                    Ok(len) if index == 1 => {
-                        diagnostic
-                            .extend_from_slice(&buf[..len.min(MAX_STDERR - diagnostic.len())]);
-                    }
-                    Ok(len) if len <= MAX_BYTES - bytes.len() => {
-                        bytes.extend_from_slice(&buf[..len])
-                    }
-                    Ok(_) => return Some(RawClipboardRead::NoData),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::Interrupted | ErrorKind::WouldBlock
-                        ) => {}
-                    Err(_) => return None,
-                }
-            }
-        }
-        let status = wait_for_helper(&child, deadline)?;
-        if status.success() && !bytes.is_empty() {
-            Some(RawClipboardRead::Bytes(bytes))
-        } else if status.success()
-            || (status.code() == Some(1) && wayland_clipboard_declined(&diagnostic))
-        {
-            Some(RawClipboardRead::NoData)
-        } else {
-            None
-        }
-    })();
-    raw_children::reap(&child);
-    result.unwrap_or(RawClipboardRead::Unavailable)
-}
-
-#[cfg(target_os = "linux")]
-mod raw_children {
-    use std::io;
-    use std::process::Child;
-    use std::process::ChildStderr;
-    use std::process::ChildStdout;
-    use std::process::Command;
-    use std::process::Stdio;
-    use std::sync::Arc;
-    use std::sync::Mutex;
-
-    use super::ChildScope;
-    use super::WorkerChildren;
-    use super::kill_and_reap;
-
-    type RawChild = Arc<Mutex<Option<Child>>>;
-    // Each process owns its own helper registry, including the IPC worker.
-    static CHILDREN: WorkerChildren<Mutex<Option<Child>>> = WorkerChildren::new();
-
-    pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout, ChildStderr)> {
-        if CHILDREN.is_closed() {
-            return None;
-        }
-        register_child(&CHILDREN, spawn_child(command).ok()?)
-    }
-
-    fn spawn_child(command: &mut Command) -> io::Result<Child> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-    }
-
-    fn register_child(
-        registry: &WorkerChildren<Mutex<Option<Child>>>,
-        mut child: Child,
-    ) -> Option<(RawChild, ChildStdout, ChildStderr)> {
-        let stdout = child.stdout.take().expect("piped clipboard stdout");
-        let stderr = child.stderr.take().expect("piped clipboard stderr");
-        let child = Arc::new(Mutex::new(Some(child)));
-        if !registry.register(&child) {
-            reap(&child);
-            return None;
-        }
-        Some((child, stdout, stderr))
-    }
-
-    pub(super) fn reap(child: &RawChild) {
-        let child = child.lock().unwrap().take();
-        if let Some(child) = child {
-            kill_and_reap(child, ChildScope::Helper);
-        }
-    }
-
-    pub(super) fn close() -> Vec<Child> {
-        CHILDREN
-            .close()
-            .iter()
-            .filter_map(|child| child.lock().unwrap().take())
-            .collect()
-    }
-
-    #[test]
-    fn shutdown_closes_the_registry_while_a_raw_helper_is_starting() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let registry = Arc::new(WorkerChildren::new());
-        let (started, start_result) = mpsc::channel();
-        let (resume, paused) = mpsc::channel();
-        let opener_registry = registry.clone();
-        let opener = std::thread::spawn(move || {
-            let child = spawn_child(Command::new("/bin/sleep").arg("30")).unwrap();
-            started.send(child.id()).unwrap();
-            let _ = paused.recv();
-            register_child(&opener_registry, child)
-        });
-        let pid = start_result.recv_timeout(Duration::from_secs(3)).unwrap();
-        let (completed, done) = mpsc::channel();
-        let shutdown = std::thread::spawn(move || completed.send(registry.close().is_empty()));
-        let closed_before_spawn = done.recv_timeout(Duration::from_secs(1)) == Ok(true);
-        resume.send(()).unwrap();
-        let _ = shutdown.join().unwrap();
-        assert!(opener.join().unwrap().is_none());
-        assert!(closed_before_spawn);
-        super::assert_child_reaped(pid);
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

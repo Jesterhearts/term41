@@ -473,6 +473,7 @@ fn selection_atom(
 }
 
 pub(super) fn read_targets(kind: ClipboardKind) -> Option<Vec<String>> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let (connection, screen) = x11rb::connect(None).ok()?;
     let atoms = Atoms::new(&connection).ok()?.reply().ok()?;
     let selection = selection_atom(&atoms, kind);
@@ -483,6 +484,7 @@ pub(super) fn read_targets(kind: ClipboardKind) -> Option<Vec<String>> {
         selection,
         atoms.TARGETS,
         MAX_TARGETS_BYTES,
+        deadline,
     )
     .ok()??;
     if format != 32 {
@@ -513,11 +515,65 @@ pub(super) fn read_targets(kind: ClipboardKind) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// Probe preferred encoded image targets on a single X11 connection within
+/// `deadline`, avoiding `TARGETS` round-trips, timeouts, and atom-limit
+/// truncation while preserving GIF-before-PNG preference.
+pub(super) fn read_encoded_image(
+    targets: &[&str],
+    max_bytes: usize,
+    deadline: Instant,
+    target_budget: Duration,
+    is_valid: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let atoms = Atoms::new(&connection).ok()?.reply().ok()?;
+    if selection_owner(&connection, atoms.CLIPBOARD).ok()? == x11rb::NONE {
+        return None;
+    }
+    for (index, name) in targets.iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let target = match connection
+            .intern_atom(false, name.as_bytes())
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom)
+        {
+            Some(atom) if atom != x11rb::NONE => atom,
+            _ => continue,
+        };
+        let target_deadline = if index + 1 == targets.len() {
+            deadline
+        } else {
+            deadline.min(now + target_budget)
+        };
+        if let Ok(Some((bytes, _))) = read_property(
+            &connection,
+            screen,
+            &atoms,
+            atoms.CLIPBOARD,
+            target,
+            max_bytes,
+            target_deadline,
+        ) && is_valid(&bytes)
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 pub(super) fn read_target(
     kind: ClipboardKind,
     name: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ClipboardError> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let Ok((connection, screen)) = x11rb::connect(None) else {
         return Ok(None);
     };
@@ -539,10 +595,16 @@ pub(super) fn read_target(
     if target == x11rb::NONE {
         return Ok(None);
     }
-    Ok(
-        read_property(&connection, screen, &atoms, selection, target, max_bytes)?
-            .map(|(bytes, _)| bytes),
-    )
+    Ok(read_property(
+        &connection,
+        screen,
+        &atoms,
+        selection,
+        target,
+        max_bytes,
+        deadline,
+    )?
+    .map(|(bytes, _)| bytes))
 }
 
 fn read_property(
@@ -552,6 +614,7 @@ fn read_property(
     selection: Atom,
     target: Atom,
     max_bytes: usize,
+    deadline: Instant,
 ) -> Result<Option<(Vec<u8>, u8)>, ClipboardError> {
     let Ok(owner) = selection_owner(connection, selection) else {
         return Ok(None);
@@ -580,7 +643,6 @@ fn read_property(
     {
         return Ok(None);
     }
-    let deadline = Instant::now() + READ_TIMEOUT;
     let reply_property = loop {
         let Ok(Some(event)) = wait_event_until(connection, deadline) else {
             return Ok(None);

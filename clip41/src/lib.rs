@@ -5,8 +5,7 @@
 //! Wraps [`arboard`] and, when initialization fails (headless systems, CI,
 //! disabled Wayland protocols), falls back to a per-process buffer so
 //! OSC 52 round-trips still behave sensibly without producing runtime errors.
-//! Platform calls have a bounded wait. Text requests and native image reads
-//! share a worker, while raw image helpers can run alongside text requests.
+//! Platform calls have a bounded wait and share a single worker process.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -379,19 +378,6 @@ impl Clipboard {
         }
     }
 
-    /// Begin an ordered read and call `wake` on the clipboard worker once its
-    /// pending result is available. Inline and rejected reads do not call it.
-    pub fn begin_read_with_wake(
-        &self,
-        kind: ClipboardKind,
-        wake: Option<impl FnOnce() + Send + 'static>,
-    ) -> Option<ClipboardRead> {
-        match self.begin_shared_read_before(kind, wake, Instant::now() + REQUEST_TIMEOUT)? {
-            ClipboardRead::Ready(text) => Some(ClipboardRead::Ready(text.as_ref().clone())),
-            ClipboardRead::Pending(text) => Some(ClipboardRead::Pending(text)),
-        }
-    }
-
     /// Begin a read with a deadline that includes time already spent waiting
     /// in the caller's queue.
     pub fn begin_shared_read_before(
@@ -536,18 +522,6 @@ impl Clipboard {
         }
     }
 
-    /// Read the system clipboard as raw RGBA pixel data. Returns `None`
-    /// when the clipboard doesn't hold an image (the common case - most
-    /// pastes are text), the in-memory test fallback is in use, or the
-    /// platform backend reports an error. Errors get a `debug!` log
-    /// rather than `warn!` because "no image on the clipboard" lands here
-    /// too, and that's the expected path for a regular paste.
-    pub fn get_image(&self) -> Option<ClipboardImage> {
-        self.read_image()
-            .inspect_err(|e| debug!("clipboard image not available: {e}"))
-            .ok()
-    }
-
     /// Read the image, retaining the platform or size error for callers that
     /// need to explain why the operation failed. The 128 MiB limit applies to
     /// returned RGBA pixels. Arboard cannot inspect image dimensions before
@@ -567,16 +541,11 @@ impl Clipboard {
     ///
     /// Tries `image/gif` first so animated content is preserved when
     /// available, then falls back to `image/png`. Returns `None` when
-    /// neither format is on the clipboard or the platform tools aren't
-    /// installed.
-    ///
-    /// On Linux this reserves a raw read while the clipboard worker is idle,
-    /// then runs `wl-paste` (Wayland) or `xclip` (X11) separately. Returns
-    /// `None` if either worker is busy or the platform is unsupported. The
-    /// caller can fall back to [`Clipboard::read_image`].
+    /// neither format is on the clipboard, the worker is busy, or the
+    /// platform is unsupported. The caller can fall back to
+    /// [`Clipboard::read_image`].
     #[cfg(feature = "system-clipboard")]
     pub fn get_raw_image_bytes(&self) -> Option<Vec<u8>> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Backend::Real(worker) = self.backend.as_ref() {
             return worker::get_raw_image(worker);
         }
@@ -651,35 +620,6 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn clipboard_helper_timeout_kills_and_reaps_the_child() {
-        use std::time::Duration;
-        use std::time::SystemTime;
-
-        use utils41::Instant;
-
-        let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-        let pid_file =
-            std::env::temp_dir().join(format!("clip41-timeout-{}-{stamp}", std::process::id()));
-        std::fs::File::create_new(&pid_file).unwrap();
-        let started = Instant::now();
-        let result = super::subprocess::bounded_clipboard_output(
-            Command::new("/bin/sh")
-                .args([
-                    "-c",
-                    "printf '%s' \"$$\" > \"$1\"; exec sleep 30",
-                    "clipboard-helper",
-                ])
-                .arg(&pid_file),
-        );
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        std::fs::remove_file(pid_file).unwrap();
-        assert_eq!(result, super::subprocess::RawClipboardRead::Unavailable);
-        assert!(started.elapsed() >= Duration::from_secs(1));
-        super::subprocess::assert_child_reaped(pid.parse().unwrap());
     }
 
     #[test]

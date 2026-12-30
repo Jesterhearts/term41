@@ -25,7 +25,6 @@ pub(super) const WRITE_TEXT: u8 = 2;
 pub(super) const READ_IMAGE: u8 = 3;
 pub(super) const SHUTDOWN: u8 = 4;
 pub(super) const FORMATS: u8 = 5;
-#[cfg(any(target_os = "macos", windows))]
 pub(super) const READ_ENCODED_IMAGE: u8 = 6;
 pub(super) const OK: u8 = 0;
 pub(super) const UNAVAILABLE: u8 = 1;
