@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
+#[cfg(any(test, feature = "test-support"))]
+use std::num::NonZeroUsize;
 use std::ops::Range;
 #[cfg(all(unix, test))]
 use std::os::unix::net::UnixStream;
@@ -706,6 +708,43 @@ impl PtyWriter {
         Ok(Self { queue, pump })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn spawn_memory(capacity: usize) -> io::Result<(Self, MemoryPtySink)> {
+        if capacity > usize::MAX - INTERRUPT_HEADROOM {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let runtime = super::runtime::io_runtime()?;
+        let queue = Arc::new(parking_lot::Mutex::new(WriterQueue {
+            capacity,
+            ..WriterQueue::default()
+        }));
+        let pump = Arc::new(Notify::new());
+        let state = Arc::new(MemorySinkState::default());
+        let output = MemoryOutput {
+            state: Arc::clone(&state),
+        };
+        runtime.spawn(pump_writer(
+            output,
+            WriterQueueReader(Arc::clone(&queue)),
+            Arc::clone(&pump),
+            true,
+        ));
+        Ok((
+            Self {
+                queue,
+                pump,
+                #[cfg(all(test, windows))]
+                worker: None,
+            },
+            MemoryPtySink { state },
+        ))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn default_capacity() -> usize {
+        MAX_QUEUED_INPUT
+    }
+
     #[cfg(test)]
     pub(super) fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
         Self::spawn_with_capacity(writer, MAX_QUEUED_INPUT)
@@ -1101,6 +1140,219 @@ impl<W: Write + std::os::fd::AsRawFd> Output for AsyncFd<W> {
         // We reach this only after WouldBlock. Retry the syscall immediately
         // after consuming readiness, including any stale notification.
         self.writable_mut().await?.clear_ready();
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct MemorySinkInner {
+    bytes: Vec<u8>,
+    version: u64,
+    blocked: bool,
+    max_write_chunk: Option<NonZeroUsize>,
+    next_error: Option<io::ErrorKind>,
+    closed: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct MemorySinkState {
+    inner: parking_lot::Mutex<MemorySinkInner>,
+    changed: parking_lot::Condvar,
+    writable: Notify,
+}
+
+/// In-memory output sink paired with a [`PtyWriter`] for tests that do not
+/// need a real OS PTY or shell process.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub struct MemoryPtySink {
+    state: Arc<MemorySinkState>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl MemoryPtySink {
+    /// Snapshot all bytes delivered to the sink so far.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.state.inner.lock().bytes.clone()
+    }
+
+    /// Drain and return all bytes delivered to the sink so far.
+    pub fn take_bytes(&self) -> Vec<u8> {
+        let drained = {
+            let mut inner = self.state.inner.lock();
+            let drained = std::mem::take(&mut inner.bytes);
+            if !drained.is_empty() {
+                inner.version = inner.version.wrapping_add(1);
+            }
+            drained
+        };
+        if !drained.is_empty() {
+            self.state.changed.notify_all();
+        }
+        drained
+    }
+
+    /// Wait until `predicate` matches the collected bytes, the writer pump
+    /// closes, or `timeout` expires, then return a snapshot of the collected
+    /// bytes.
+    pub fn wait_until(
+        &self,
+        timeout: std::time::Duration,
+        mut predicate: impl FnMut(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let (snapshot, version, closed) = {
+                let inner = self.state.inner.lock();
+                (inner.bytes.clone(), inner.version, inner.closed)
+            };
+            // Evaluate caller code outside the sink lock so predicates cannot
+            // deadlock by calling sink methods or acquiring the writer queue.
+            if predicate(&snapshot) || closed || std::time::Instant::now() >= deadline {
+                return snapshot;
+            }
+            let mut inner = self.state.inner.lock();
+            while inner.version == version && !inner.closed {
+                if self
+                    .state
+                    .changed
+                    .wait_until(&mut inner, deadline)
+                    .timed_out()
+                {
+                    return inner.bytes.clone();
+                }
+            }
+        }
+    }
+
+    /// Wait until at least `min_len` bytes have been written, the writer pump
+    /// closes, or `timeout` expires.
+    pub fn wait_for_len(
+        &self,
+        min_len: usize,
+        timeout: std::time::Duration,
+    ) -> Vec<u8> {
+        self.wait_until(timeout, |bytes| bytes.len() >= min_len)
+    }
+
+    /// Wait until `expected` appears as a subslice in the collected bytes,
+    /// the writer pump closes, or `timeout` expires.
+    pub fn wait_for_bytes(
+        &self,
+        expected: &[u8],
+        timeout: std::time::Duration,
+    ) -> Vec<u8> {
+        self.wait_until(timeout, |bytes| {
+            expected.is_empty()
+                || bytes
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+        })
+    }
+
+    /// Wait until the writer pump exits, returning `true` if it closed before
+    /// `timeout`.
+    pub fn wait_closed(
+        &self,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.state.inner.lock();
+        while !inner.closed {
+            if self
+                .state
+                .changed
+                .wait_until(&mut inner, deadline)
+                .timed_out()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pause acceptance of writes so subsequent pump attempts receive
+    /// `WouldBlock`, simulating a backpressured child process.
+    pub fn pause(&self) {
+        self.state.inner.lock().blocked = true;
+    }
+
+    /// Resume accepting writes after [`Self::pause`].
+    pub fn resume(&self) {
+        self.state.inner.lock().blocked = false;
+        self.state.writable.notify_one();
+    }
+
+    /// Limit each individual write call to at most `limit` bytes.
+    pub fn set_max_write_chunk(
+        &self,
+        limit: Option<NonZeroUsize>,
+    ) {
+        self.state.inner.lock().max_write_chunk = limit;
+    }
+
+    /// Inject a write error on the next pump write attempt.
+    pub fn fail_next_write(
+        &self,
+        kind: io::ErrorKind,
+    ) {
+        self.state.inner.lock().next_error = Some(kind);
+        self.state.writable.notify_one();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct MemoryOutput {
+    state: Arc<MemorySinkState>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for MemoryOutput {
+    fn drop(&mut self) {
+        let mut inner = self.state.inner.lock();
+        inner.closed = true;
+        inner.version = inner.version.wrapping_add(1);
+        drop(inner);
+        self.state.changed.notify_all();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Output for MemoryOutput {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        let mut inner = self.state.inner.lock();
+        if let Some(kind) = inner.next_error.take() {
+            return Err(kind.into());
+        }
+        if inner.blocked {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let len = inner
+            .max_write_chunk
+            .map_or(bytes.len(), |limit| limit.get().min(bytes.len()));
+        inner.bytes.extend_from_slice(&bytes[..len]);
+        inner.version = inner.version.wrapping_add(1);
+        drop(inner);
+        self.state.changed.notify_all();
+        Ok(len)
+    }
+
+    async fn wait_writable(&mut self) -> io::Result<()> {
+        let notified = self.state.writable.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let inner = self.state.inner.lock();
+            if !inner.blocked || inner.next_error.is_some() {
+                return Ok(());
+            }
+        }
+        notified.await;
         Ok(())
     }
 }
