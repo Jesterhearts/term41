@@ -694,17 +694,13 @@ mod tests {
             let (tab, _endpoint, _reader) = test_tab_pty(original, "exec cat");
             #[cfg(feature = "hardware-accelerated")]
             let mut painted_rows = {
-                assert!(
-                    !renderer
-                        .hardware
-                        .can_present_empty_window(&renderer.session)
-                );
+                assert!(!renderer.hardware.presenter.can_present_empty_window());
                 let mut rows = renderer41::row_cache::SnapshotRows::default();
                 rows.update(original, tab.snapshot_output.lock().read());
                 assert!(!rows.rows().is_empty());
                 renderer.session.input_state.lock().last_presented_tab = Some(original);
-                renderer.hardware.last_rendered_tab_id = Some(original);
-                renderer.hardware.terminal_area_suspended = true;
+                renderer.hardware.presenter.last_rendered_tab_id = Some(original);
+                renderer.hardware.presenter.terminal_area_suspended = true;
                 rows
             };
             renderer.accept_startup_tabs(vec![tab]);
@@ -726,13 +722,11 @@ mod tests {
 
             #[cfg(feature = "hardware-accelerated")]
             {
-                assert!(
-                    renderer
-                        .hardware
-                        .can_present_empty_window(&renderer.session)
+                assert!(renderer.hardware.presenter.can_present_empty_window());
+                let snapshot = crate::renderer::frame_prep::empty_window_snapshot(
+                    &renderer.session.config.palette,
+                    renderer.session.config.cursor_style,
                 );
-                let snapshot =
-                    crate::renderer::frame_prep::empty_window_snapshot(&renderer.session.config);
                 assert!(matches!(
                     painted_rows.update(original, &snapshot),
                     renderer41::row_cache::RowChanges::Reset
@@ -740,9 +734,7 @@ mod tests {
                 assert!(painted_rows.rows().is_empty());
                 assert!(snapshot.cursor.is_none());
                 assert!(snapshot.status_line_row.is_none());
-                renderer
-                    .hardware
-                    .record_empty_presentation(&renderer.session);
+                renderer.hardware.presenter.record_empty_presentation();
                 assert!(
                     renderer
                         .session
@@ -751,8 +743,8 @@ mod tests {
                         .last_presented_tab
                         .is_none()
                 );
-                assert!(renderer.hardware.last_rendered_tab_id.is_none());
-                assert!(!renderer.hardware.terminal_area_suspended);
+                assert!(renderer.hardware.presenter.last_rendered_tab_id.is_none());
+                assert!(!renderer.hardware.presenter.terminal_area_suspended);
                 assert!(renderer.session.tab_launches.pending.is_some());
             }
 

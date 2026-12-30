@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -6,17 +8,26 @@ use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use config41::ColorPalette;
 use config41::Config;
+use config41::CursorStyle;
+use parking_lot::Mutex;
 use renderer_hw41::AcquiredFrame;
 use renderer_hw41::PreparedRenderer;
 use renderer_hw41::PresentedScene;
 use renderer_hw41::Renderer;
 use renderer41::TAB_SPARK_INTERVAL;
+use renderer41::compute_gutter_width;
 use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::terminal_cursor_blinks;
+use smol_str::SmolStr;
+use terminal41::TermSnapshotOutput;
+use terminal41::Terminal;
+use terminal41::TerminalThread;
 use terminal41::VisibleImage;
+use view41::ViewMetrics;
 use view41::ViewRect;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
@@ -32,12 +43,14 @@ use super::frame_prep::PaneFrameSource;
 use super::frame_prep::PendingPaneFrame;
 use super::frame_prep::PendingWindowFrame;
 use super::frame_prep::WindowFrameSource;
+use super::frame_prep::WindowSnapshots;
 use super::frame_prep::collect_window_snapshots;
 use super::frame_prep::commit_window_frame;
 use super::frame_prep::empty_window_snapshot;
 #[cfg(all(test, unix))]
 use super::frame_prep::prepare_terminal_frame;
 use super::frame_prep::prepare_window_frame;
+use super::pasted_background::PreparedWallpaperPaste;
 use super::pasted_background::ResolvedBackground;
 use super::pasted_background::effective_background;
 use super::run_session_tick;
@@ -48,7 +61,12 @@ use super::tab_presentation::PresentedTabBar;
 use super::test_support;
 use super::wait_for_work;
 use crate::app_events::WindowProxy;
+use crate::scripting::StatusText;
+use crate::session::SessionRoute;
+use crate::split_state::TabSplits;
+use crate::split_state::layout_constraints;
 use crate::tab_transfer::Tab;
+use crate::window_host::InputState;
 use crate::window_host::SoftwareRendererUpdate;
 #[cfg(feature = "hardware-accelerated")]
 use crate::window_host::SurfaceMessage;
@@ -57,9 +75,200 @@ use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]
 use crate::window_host::headless_host;
 
+/// Render-only handle for a single terminal pane. The GPU presenter reads
+/// snapshots and route presentation state through this handle without touching
+/// PTY ownership, recording, or command-editor state. Holds a weak reference
+/// to `TerminalThread` so closing a tab stops the parser before dropping its
+/// PTY even if a scene sync has not been drained yet.
+#[derive(Clone)]
+pub(crate) struct PaneRenderHandle {
+    pub(crate) id: ViewId,
+    pub(crate) terminal: Arc<Mutex<Terminal>>,
+    pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+    pub(crate) terminal_thread: Weak<TerminalThread>,
+    pub(crate) route: Arc<SessionRoute>,
+}
+
+impl PaneRenderHandle {
+    fn from_tab(tab: &Tab) -> Self {
+        Self {
+            id: tab.id,
+            terminal: tab.terminal.clone(),
+            snapshot_output: tab.snapshot_output.clone(),
+            terminal_thread: Arc::downgrade(&tab.terminal_thread),
+            route: tab.route.clone(),
+        }
+    }
+}
+
+/// Authoritative scene snapshot pushed from the session owner to the GPU
+/// presenter whenever tabs, splits, focus, or render config change.
+#[derive(Clone)]
+pub(crate) struct GpuSceneState {
+    pub(crate) panes: Vec<PaneRenderHandle>,
+    pub(crate) splits: TabSplits,
+    pub(crate) active_pane_id: ViewId,
+    pub(crate) gutter: bool,
+    pub(crate) divider_width: u32,
+    pub(crate) inactive_dim: f32,
+    pub(crate) new_tab_text: SmolStr,
+    pub(crate) palette: ColorPalette,
+    pub(crate) cursor_style: CursorStyle,
+}
+
+impl GpuSceneState {
+    fn from_config(
+        config: &Config,
+        active_pane_id: ViewId,
+    ) -> Self {
+        Self {
+            panes: Vec::new(),
+            splits: TabSplits::default(),
+            active_pane_id,
+            gutter: config.gutter,
+            divider_width: config.panes.divider_width,
+            inactive_dim: config.panes.inactive_dim,
+            new_tab_text: config.new_tab_text.clone(),
+            palette: config.palette.clone(),
+            cursor_style: config.cursor_style,
+        }
+    }
+
+    pub(super) fn from_session(session: &SessionState) -> Self {
+        Self {
+            panes: session
+                .tabs
+                .iter()
+                .map(PaneRenderHandle::from_tab)
+                .collect(),
+            splits: session.splits.clone(),
+            active_pane_id: session.active_tab_id,
+            gutter: session.config.gutter,
+            divider_width: session.config.panes.divider_width,
+            inactive_dim: session.config.panes.inactive_dim,
+            new_tab_text: session.config.new_tab_text.clone(),
+            palette: session.config.palette.clone(),
+            cursor_style: session.config.cursor_style,
+        }
+    }
+
+    fn matches_session(
+        &self,
+        session: &SessionState,
+    ) -> bool {
+        self.active_pane_id == session.active_tab_id
+            && self.gutter == session.config.gutter
+            && self.divider_width == session.config.panes.divider_width
+            && self.inactive_dim.to_bits() == session.config.panes.inactive_dim.to_bits()
+            && self.new_tab_text == session.config.new_tab_text
+            && self.cursor_style == session.config.cursor_style
+            && self.palette == session.config.palette
+            && self.splits == session.splits
+            && self.panes.len() == session.tabs.len()
+            && self
+                .panes
+                .iter()
+                .zip(&session.tabs)
+                .all(|(pane, tab)| pane.id == tab.id && Arc::ptr_eq(&pane.route, &tab.route))
+    }
+
+    fn active_pane(&self) -> Option<&PaneRenderHandle> {
+        self.panes
+            .iter()
+            .find(|pane| pane.id == self.active_pane_id)
+    }
+
+    fn visible_pane_ids(&self) -> Vec<ViewId> {
+        let visible = self.splits.visible_panes_for_pane(self.active_pane_id);
+        if visible.is_empty() && self.active_pane().is_some() {
+            vec![self.active_pane_id]
+        } else {
+            visible
+        }
+    }
+
+    fn view_metrics(
+        &self,
+        fonts: &font41::FontSystem,
+    ) -> ViewMetrics {
+        let cell_width = fonts.cell_width();
+        let cell_height = fonts.cell_height();
+        let gutter_width = if self.gutter {
+            compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        ViewMetrics {
+            cell_width,
+            cell_height,
+            gutter_width,
+        }
+    }
+
+    fn layout_constraints(
+        &self,
+        fonts: &font41::FontSystem,
+    ) -> term41::split::LayoutConstraints {
+        let metrics = self.view_metrics(fonts);
+        layout_constraints(
+            metrics.cell_width,
+            metrics.cell_height,
+            metrics.gutter_width,
+            self.divider_width,
+        )
+    }
+}
+
+/// Active-tab script title and status text sent to the GPU presenter.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ScriptDisplay {
+    pub(crate) title: Option<String>,
+    pub(crate) status: Option<StatusText>,
+    pub(crate) generation: u64,
+}
+
+/// Commands accepted by the pure GPU presenter. Dropping the sender signals
+/// shutdown.
+pub(crate) enum RenderCommand {
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    SyncScene(Box<GpuSceneState>),
+    SetFonts(Box<font41::FontSystem>),
+    SetScriptOutput(ScriptDisplay),
+    SetBackground {
+        path: Option<PathBuf>,
+        opacity: f32,
+        replace: bool,
+    },
+    CommitWallpaperPaste {
+        paste: PreparedWallpaperPaste,
+        opacity: f32,
+    },
+    SetShaders(Vec<config41::ShaderSource>),
+    Bell,
+    InvalidateFrame,
+    InvalidateImeCursorArea,
+}
+
 #[derive(Default)]
-pub(super) struct HardwareDriver {
+pub(super) struct CommandDrain {
+    pub(super) disconnected: bool,
+    pub(super) changed: bool,
+    pub(super) wallpaper_paste_results: Vec<std::io::Result<Option<u64>>>,
+}
+
+/// Pure GPU presenter state. Consumes `RenderCommand`s, terminal snapshots,
+/// and shared overlay presentation state without accessing session logic.
+pub(super) struct GpuPresenter {
     pub(super) renderer: Option<Renderer>,
+    scene: GpuSceneState,
+    font_system: Option<font41::FontSystem>,
+    script: ScriptDisplay,
+    input_state: Arc<Mutex<InputState>>,
+    proxy: WindowProxy,
+    wake: Arc<term41::RenderWake>,
     pending_tab: Option<PendingWindowFrame>,
     pub(super) last_rendered_tab_id: Option<ViewId>,
     // Whether the last presented scene freezes focused terminal contents.
@@ -69,6 +278,127 @@ pub(super) struct HardwareDriver {
     last_visible_images: Arc<[VisibleImage]>,
     ime_cursor: renderer_sw41::ImeCursorTracker,
     launch_presented: bool,
+}
+
+pub(super) struct HardwareDriver {
+    pub(super) presenter: GpuPresenter,
+    cmd_tx: mpsc::Sender<RenderCommand>,
+    cmd_rx: mpsc::Receiver<RenderCommand>,
+}
+
+impl HardwareDriver {
+    pub(super) fn new(
+        scene: GpuSceneState,
+        input_state: Arc<Mutex<InputState>>,
+        proxy: WindowProxy,
+        wake: Arc<term41::RenderWake>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        Self {
+            presenter: GpuPresenter::new(scene, input_state, proxy, wake),
+            cmd_tx,
+            cmd_rx,
+        }
+    }
+
+    pub(super) fn from_session(session: &SessionState) -> Self {
+        Self::new(
+            GpuSceneState::from_config(&session.config, session.active_tab_id),
+            session.input_state.clone(),
+            session.proxy.clone(),
+            session.render_thread_handle.clone(),
+        )
+    }
+
+    pub(super) fn send(
+        &self,
+        command: RenderCommand,
+    ) {
+        let _ = self.cmd_tx.send(command);
+    }
+
+    pub(super) fn drain_and_apply(
+        &mut self,
+        session: &mut SessionState,
+    ) -> CommandDrain {
+        let mut drain = self.presenter.drain_commands(&self.cmd_rx);
+        for result in drain.wallpaper_paste_results.drain(..) {
+            match result {
+                Ok(Some(generation)) => session.pasted_background_generation = Some(generation),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!("paste-as-background: {error}");
+                    session.fire_ui_bell();
+                }
+            }
+        }
+        drain
+    }
+
+    fn sync_from_session(
+        &mut self,
+        session: &mut SessionState,
+    ) -> CommandDrain {
+        // Drain queued commands first so scene and font updates already sent by
+        // `apply_render_updates` are not duplicated below.
+        let mut drain = self.drain_and_apply(session);
+        let mut queued = false;
+        if !self.presenter.scene.matches_session(session) {
+            self.send(RenderCommand::SyncScene(Box::new(
+                GpuSceneState::from_session(session),
+            )));
+            queued = true;
+        }
+        if self
+            .presenter
+            .font_system
+            .as_ref()
+            .map(font41::FontSystem::font_generation)
+            != Some(session.font_system.font_generation())
+        {
+            self.send(RenderCommand::SetFonts(Box::new(
+                session.font_system.fork(),
+            )));
+            queued = true;
+        }
+        if queued {
+            let synced = self.drain_and_apply(session);
+            drain.disconnected |= synced.disconnected;
+            drain.changed |= synced.changed;
+        }
+        drain
+    }
+
+    fn sync_active_script(
+        &mut self,
+        session: &mut SessionState,
+        snapshot: &terminal41::TermSnapshot,
+    ) {
+        let Some(active_idx) = session
+            .tabs
+            .iter()
+            .position(|tab| tab.id == session.active_tab_id)
+        else {
+            return;
+        };
+        let tab_position = session.active_tab_position(active_idx);
+        let output = session.script_presentation.sync_active_tab_script(
+            active_idx,
+            &session.tabs,
+            tab_position,
+            snapshot,
+            &session.proxy,
+        );
+        let display = ScriptDisplay {
+            title: output.title,
+            status: output.status_text,
+            generation: session.script_presentation.status_generation(),
+        };
+        if self.presenter.script != display {
+            self.send(RenderCommand::SetScriptOutput(display));
+            self.drain_and_apply(session);
+        }
+    }
 }
 
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
@@ -139,6 +469,7 @@ impl RenderHost {
         }
         let Some(prepared) = prepared else {
             drop(background);
+            self.hardware.presenter.release_resources();
             error!("gpu: initialization failed; continuing with software rendering");
             if !self.session.config.shaders.is_empty() {
                 warn!(
@@ -153,7 +484,7 @@ impl RenderHost {
             return Ok(());
         };
 
-        let (renderer, generation) = match HardwareDriver::initialize(
+        let (renderer, generation) = match GpuPresenter::initialize(
             prepared,
             &window,
             &self.session.config,
@@ -166,6 +497,7 @@ impl RenderHost {
             Err(HardwareStartupFailure::WindowClosed) => return Ok(()),
             #[cfg(target_os = "macos")]
             Err(HardwareStartupFailure::KeepSoftware) => {
+                self.hardware.presenter.release_resources();
                 self.session
                     .proxy
                     .send_event(WindowMessage::Software(SoftwareRendererUpdate::Use));
@@ -178,8 +510,9 @@ impl RenderHost {
             }
         };
         self.software.background_load = None;
-        self.hardware.renderer = Some(renderer);
+        self.hardware.presenter.renderer = Some(renderer);
         self.session.pasted_background_generation = generation;
+        self.hardware.sync_from_session(&mut self.session);
         if !self
             .hardware
             .run_frames(&mut self.session, &window, start_time)
@@ -197,8 +530,7 @@ impl RenderHost {
                  rendering"
             );
         }
-        self.hardware.renderer = None;
-        self.hardware.last_visible_images = Arc::new([]);
+        self.hardware.presenter.release_resources();
         self.session
             .proxy
             .send_event(WindowMessage::Software(SoftwareRendererUpdate::Restore(
@@ -247,6 +579,183 @@ enum HardwareStartupFailure {
 }
 
 impl HardwareDriver {
+    fn run_frames(
+        &mut self,
+        session: &mut SessionState,
+        window: &Window,
+        start_time: Instant,
+    ) -> bool {
+        let frame_ready = Arc::new(AtomicBool::new(false));
+        let mut frames = 0u64;
+        let mut first_frame = true;
+        let mut deferred_snapshot = false;
+        let mut last_frame_time = Instant::now();
+        loop {
+            if !first_frame {
+                let mut wait = self.presenter.next_render_wait(last_frame_time.elapsed());
+                if session.render_thread_handle.redraw_requested()
+                    || (self.presenter.presentation_ready()
+                        && (!self.presenter.scene.panes.is_empty()
+                            || self.presenter.can_present_empty_window()))
+                {
+                    wait = Some(Duration::ZERO);
+                }
+                wait_for_work(session, wait);
+                if self.presenter.take_frame_wait() && !self.wait_for_redraw(session, &frame_ready)
+                {
+                    break;
+                }
+            }
+            let start = Instant::now();
+            first_frame = false;
+            let request = session.render_thread_handle.take_request();
+            let fonts_changed = session.sync_loaded_font_metrics();
+            apply_render_updates(session, &mut FrameTarget::Hardware(self));
+            let drain = self.sync_from_session(session);
+            let font_fit_expired = session.initial_font_fit_expired();
+            if !fonts_changed
+                && !drain.changed
+                && !font_fit_expired
+                && !session.config_reload.is_pending()
+                && session.tab_launch_wait() != Some(Duration::ZERO)
+                && let Some(ready) = self
+                    .presenter
+                    .pending_surface_ready(last_frame_time.elapsed())
+            {
+                match pending_frame_action(request, deferred_snapshot, ready) {
+                    PendingFrameAction::Wait => {
+                        // present_pending polls acquisition and registers this
+                        // thread before leaving a frame pending. That wake must
+                        // read the latest snapshot even if output has stopped.
+                        deferred_snapshot = true;
+                        continue;
+                    }
+                    PendingFrameAction::Present => {
+                        self.presenter.finish_pending_frame(Some(window));
+                        continue;
+                    }
+                    PendingFrameAction::Rebuild => {}
+                }
+            }
+            let redraw = request != term41::Redraw::None || deferred_snapshot;
+            deferred_snapshot = false;
+            last_frame_time = start;
+            let wallpaper_only = !redraw
+                && !fonts_changed
+                && !drain.changed
+                && !font_fit_expired
+                && self.presenter.pending_tab.is_none()
+                && !session.config_reload.is_pending()
+                && !session.tab_launches.has_pending();
+            self.presenter.discard_pending_frame();
+
+            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
+                break;
+            }
+            let tick_drain = self.sync_from_session(session);
+            let wallpaper_only = wallpaper_only && !tick_drain.changed;
+            if self.presenter.lost_device_or_surface() {
+                return false;
+            }
+            let _frame = tracing::trace_span!(
+                target: "term41_render",
+                "hardware_frame",
+                thread = ?std::thread::current().id(),
+                frame = frames + 1,
+            )
+            .entered();
+            let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
+            let render_start = timing.then(Instant::now);
+            let background = tracing::trace_span!(target: "term41_render", "render_frame")
+                .in_scope(|| {
+                    if let Some(elapsed) =
+                        self.presenter.render_wallpaper_if_unchanged(wallpaper_only)
+                    {
+                        return Some(elapsed);
+                    }
+                    let Some(snapshots) = self.presenter.collect_snapshots() else {
+                        return self.presenter.render_empty_window_if_presentable();
+                    };
+                    self.sync_active_script(session, snapshots.active());
+                    self.presenter
+                        .render_frame_with_snapshots(Some(window), snapshots)
+                })
+                .unwrap_or_default();
+            if let Some(render) = render_start {
+                let render_time = render.elapsed().saturating_sub(background);
+                tracing::trace!(
+                    target: "term41_pacing",
+                    session_us = (render - last_frame_time).as_micros() as u64,
+                    background_us = background.as_micros() as u64,
+                    render_us = render_time.as_micros() as u64,
+                    "hardware iteration"
+                );
+            }
+
+            frames += 1;
+            if frames.is_multiple_of(100) {
+                debug!(
+                    "rendering at {:0.0} fps",
+                    frames as f64 / start_time.elapsed().as_secs_f64()
+                );
+            }
+        }
+
+        true
+    }
+
+    // A covered window can wait indefinitely. Keep handling session events,
+    // but leave redraw requests queued until winit releases the frame.
+    pub(super) fn wait_for_redraw(
+        &mut self,
+        session: &mut SessionState,
+        ready: &Arc<AtomicBool>,
+    ) -> bool {
+        ready.store(false, Ordering::Relaxed);
+        session
+            .proxy
+            .send_event(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
+                ready.clone(),
+            )));
+        loop {
+            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
+                return false;
+            }
+            self.sync_from_session(session);
+            if ready.load(Ordering::Acquire) || self.presenter.lost_device_or_surface() {
+                return true;
+            }
+            wait_for_work(session, None);
+        }
+    }
+}
+
+impl GpuPresenter {
+    pub(super) fn new(
+        scene: GpuSceneState,
+        input_state: Arc<Mutex<InputState>>,
+        proxy: WindowProxy,
+        wake: Arc<term41::RenderWake>,
+    ) -> Self {
+        Self {
+            renderer: None,
+            scene,
+            font_system: None,
+            script: ScriptDisplay::default(),
+            input_state,
+            proxy,
+            wake,
+            pending_tab: None,
+            last_rendered_tab_id: None,
+            terminal_area_suspended: false,
+            all_panes_suspended: false,
+            tab_spark_visible: false,
+            last_visible_images: Arc::new([]),
+            ime_cursor: renderer_sw41::ImeCursorTracker::default(),
+            launch_presented: false,
+        }
+    }
+
     fn initialize(
         prepared: PreparedRenderer,
         window: &Arc<Window>,
@@ -321,170 +830,198 @@ impl HardwareDriver {
         Ok((renderer, generation))
     }
 
-    fn run_frames(
+    pub(super) fn drain_commands(
         &mut self,
-        session: &mut SessionState,
-        window: &Window,
-        start_time: Instant,
-    ) -> bool {
-        let frame_ready = Arc::new(AtomicBool::new(false));
-        let mut frames = 0u64;
-        let mut first_frame = true;
-        let mut deferred_snapshot = false;
-        let mut last_frame_time = Instant::now();
+        cmd_rx: &mpsc::Receiver<RenderCommand>,
+    ) -> CommandDrain {
+        let mut drain = CommandDrain::default();
+        let mut pending_resize = None;
         loop {
-            if !first_frame {
-                let mut wait = self.next_render_wait(session, last_frame_time.elapsed());
-                if session.render_thread_handle.redraw_requested()
-                    || (self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(Renderer::presentation_ready)
-                        && (!session.tabs.is_empty() || self.can_present_empty_window(session)))
-                {
-                    wait = Some(Duration::ZERO);
-                }
-                wait_for_work(session, wait);
-                if self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(Renderer::take_frame_wait)
-                    && !self.wait_for_redraw(session, &frame_ready)
-                {
+            match cmd_rx.try_recv() {
+                Ok(command) => self.apply_command(command, &mut pending_resize, &mut drain),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    drain.disconnected = true;
                     break;
                 }
             }
-            let start = Instant::now();
-            first_frame = false;
-            let request = session.render_thread_handle.take_request();
-            let fonts_changed = session.sync_loaded_font_metrics();
-            apply_render_updates(session, &mut FrameTarget::Hardware(self));
-            let font_fit_expired = session.initial_font_fit_expired();
-            if !fonts_changed
-                && !font_fit_expired
-                && let Some(ready) = self.pending_surface_ready(session, last_frame_time.elapsed())
-            {
-                match pending_frame_action(request, deferred_snapshot, ready) {
-                    PendingFrameAction::Wait => {
-                        // present_pending polls acquisition and registers this
-                        // thread before leaving a frame pending. That wake must
-                        // read the latest snapshot even if output has stopped.
-                        deferred_snapshot = true;
-                        continue;
-                    }
-                    PendingFrameAction::Present => {
-                        self.finish_pending_frame(session, Some(window));
-                        continue;
-                    }
-                    PendingFrameAction::Rebuild => {}
-                }
-            }
-            let redraw = request != term41::Redraw::None || deferred_snapshot;
-            deferred_snapshot = false;
-            last_frame_time = start;
-            let wallpaper_only = !redraw
-                && !fonts_changed
-                && !font_fit_expired
-                && self.pending_tab.is_none()
-                && !session.config_reload.is_pending()
-                && !session.tab_launches.has_pending();
-            self.pending_tab = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.discard_pending_frame();
-            }
-
-            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
-                break;
-            }
-            if self
-                .renderer
-                .as_ref()
-                .is_some_and(Renderer::lost_device_or_surface)
-            {
-                return false;
-            }
-            let _frame = tracing::trace_span!(
-                target: "term41_render",
-                "hardware_frame",
-                thread = ?std::thread::current().id(),
-                frame = frames + 1,
-            )
-            .entered();
-            let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
-            let render_start = timing.then(Instant::now);
-            let background = tracing::trace_span!(target: "term41_render", "render_frame")
-                .in_scope(|| {
-                    if wallpaper_only
-                        && self.last_rendered_tab_id == Some(session.active_tab_id)
-                        && !self.terminal_area_suspended
-                        && !self.tab_spark_visible
-                        && !session.render_thread_handle.redraw_requested()
-                        && let Some(renderer) = self.renderer.as_mut()
-                        && let Some(elapsed) = renderer.render_wallpaper()
-                    {
-                        return Some(elapsed);
-                    }
-                    self.render_frame(session, Some(window))
-                })
-                .unwrap_or_default();
-            if let Some(render) = render_start {
-                let render_time = render.elapsed().saturating_sub(background);
-                tracing::trace!(
-                    target: "term41_pacing",
-                    session_us = (render - last_frame_time).as_micros() as u64,
-                    background_us = background.as_micros() as u64,
-                    render_us = render_time.as_micros() as u64,
-                    "hardware iteration"
-                );
-            }
-
-            frames += 1;
-            if frames.is_multiple_of(100) {
-                debug!(
-                    "rendering at {:0.0} fps",
-                    frames as f64 / start_time.elapsed().as_secs_f64()
-                );
-            }
         }
-
-        true
+        if let Some((width, height)) = pending_resize {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.resize(winit::dpi::PhysicalSize::new(width, height));
+            }
+            drain.changed = true;
+        }
+        drain
     }
 
-    // A covered window can wait indefinitely. Keep handling session events,
-    // but leave redraw requests queued until winit releases the frame.
-    pub(super) fn wait_for_redraw(
+    fn apply_command(
         &mut self,
-        session: &mut SessionState,
-        ready: &Arc<AtomicBool>,
-    ) -> bool {
-        ready.store(false, Ordering::Relaxed);
-        session
-            .proxy
-            .send_event(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
-                ready.clone(),
-            )));
-        loop {
-            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
-                return false;
+        command: RenderCommand,
+        pending_resize: &mut Option<(u32, u32)>,
+        drain: &mut CommandDrain,
+    ) {
+        match command {
+            RenderCommand::Resize { width, height } => {
+                *pending_resize = Some((width, height));
             }
-            if ready.load(Ordering::Acquire)
-                || self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(Renderer::lost_device_or_surface)
-            {
-                return true;
+            RenderCommand::SyncScene(scene) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_gutter_enabled(scene.gutter);
+                }
+                self.scene = *scene;
+                drain.changed = true;
             }
-            wait_for_work(session, None);
+            RenderCommand::SetFonts(fonts) => {
+                self.font_system = Some(*fonts);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.reset_glyph_atlas();
+                }
+                drain.changed = true;
+            }
+            RenderCommand::SetScriptOutput(script) => {
+                if self.script != script {
+                    self.script = script;
+                    drain.changed = true;
+                }
+            }
+            RenderCommand::SetBackground {
+                path,
+                opacity,
+                replace,
+            } => {
+                if let Some(renderer) = &mut self.renderer {
+                    if replace {
+                        renderer.replace_background(path.as_deref(), opacity);
+                    } else {
+                        renderer.set_background(path.as_deref(), opacity);
+                    }
+                }
+                drain.changed = true;
+            }
+            RenderCommand::CommitWallpaperPaste { paste, opacity } => {
+                let result = self.commit_wallpaper_paste(paste, opacity);
+                if matches!(result, Ok(Some(_))) {
+                    drain.changed = true;
+                }
+                drain.wallpaper_paste_results.push(result);
+            }
+            RenderCommand::SetShaders(shaders) => {
+                if let Some(renderer) = &mut self.renderer {
+                    let warnings = renderer.set_shaders(&shaders);
+                    self.last_rendered_tab_id = None;
+                    if let Some(first) = warnings.first() {
+                        self.proxy
+                            .send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
+                    }
+                }
+                drain.changed = true;
+            }
+            RenderCommand::Bell => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.notify_bell();
+                }
+                drain.changed = true;
+            }
+            RenderCommand::InvalidateFrame => {
+                self.last_rendered_tab_id = None;
+                drain.changed = true;
+            }
+            RenderCommand::InvalidateImeCursorArea => {
+                self.invalidate_ime_cursor_area();
+            }
+        }
+    }
+
+    fn commit_wallpaper_paste(
+        &mut self,
+        paste: PreparedWallpaperPaste,
+        opacity: f32,
+    ) -> std::io::Result<Option<u64>> {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return Err(std::io::Error::other("GPU renderer unavailable"));
+        };
+        let PreparedWallpaperPaste {
+            file,
+            playback,
+            first,
+        } = paste;
+        let generation = file.generation();
+        let background = renderer.prepare_background(
+            file.destination().to_path_buf(),
+            opacity,
+            playback.clone(),
+            first,
+        )?;
+        if file.save(&playback)?.is_some() {
+            background.install();
+            Ok(Some(generation))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn presentation_ready(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(Renderer::presentation_ready)
+    }
+
+    fn take_frame_wait(&mut self) -> bool {
+        self.renderer
+            .as_mut()
+            .is_some_and(Renderer::take_frame_wait)
+    }
+
+    fn lost_device_or_surface(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .is_some_and(Renderer::lost_device_or_surface)
+    }
+
+    fn discard_pending_frame(&mut self) {
+        self.pending_tab = None;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.discard_pending_frame();
+        }
+    }
+
+    pub(super) fn release_resources(&mut self) {
+        self.renderer = None;
+        self.font_system = None;
+        self.pending_tab = None;
+        self.scene.panes.clear();
+        self.scene.splits = TabSplits::default();
+        self.last_rendered_tab_id = None;
+        self.terminal_area_suspended = false;
+        self.all_panes_suspended = false;
+        self.tab_spark_visible = false;
+        self.last_visible_images = Arc::new([]);
+        self.invalidate_ime_cursor_area();
+    }
+
+    fn render_wallpaper_if_unchanged(
+        &mut self,
+        wallpaper_only: bool,
+    ) -> Option<Duration> {
+        if wallpaper_only
+            && self.last_rendered_tab_id == Some(self.scene.active_pane_id)
+            && !self.terminal_area_suspended
+            && !self.tab_spark_visible
+            && !self.wake.redraw_requested()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            renderer.render_wallpaper()
+        } else {
+            None
         }
     }
 
     pub(super) fn next_render_wait(
         &self,
-        session: &SessionState,
         last_frame_duration: Duration,
     ) -> Option<Duration> {
-        if session.tabs.is_empty() && !self.can_present_empty_window(session) {
+        if self.scene.panes.is_empty() && !self.can_present_empty_window() {
             return None;
         }
         let Some(renderer) = self.renderer.as_ref() else {
@@ -496,7 +1033,7 @@ impl HardwareDriver {
         }
         let bell = renderer.visual_bell_needs_frame();
         let shader_animates = renderer.has_animated_shaders();
-        let Some(tab) = session.active_tab() else {
+        let Some(pane) = self.scene.active_pane() else {
             // The empty window can still show wallpaper, a fading bell, or an
             // animated post-process shader.
             return animation_frame_wait(last_frame_duration, bell || shader_animates, false, None)
@@ -504,7 +1041,7 @@ impl HardwareDriver {
                 .chain(renderer.background_frame_wait())
                 .min();
         };
-        let output = tab.snapshot_output.lock();
+        let output = pane.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
         let active_synchronized = snap.synchronized_update_active;
@@ -524,16 +1061,16 @@ impl HardwareDriver {
             ),
         };
         let focused_frozen = focused_suspended || active_synchronized;
-        let visible_panes = session.visible_pane_ids();
+        let visible_panes = self.scene.visible_pane_ids();
         let all_frozen = if visible_panes.len() <= 1 {
             focused_frozen
         } else {
             all_suspended
                 || visible_panes.iter().all(|&pane_id| {
-                    session
-                        .tabs
+                    self.scene
+                        .panes
                         .iter()
-                        .find(|t| t.id == pane_id)
+                        .find(|p| p.id == pane_id)
                         .is_none_or(|pane| {
                             pane.snapshot_output
                                 .lock()
@@ -568,7 +1105,6 @@ impl HardwareDriver {
 
     fn pending_surface_ready(
         &self,
-        session: &SessionState,
         elapsed: Duration,
     ) -> Option<bool> {
         let renderer = self.renderer.as_ref()?;
@@ -577,9 +1113,7 @@ impl HardwareDriver {
         if !renderer.has_pending_frame()
             || renderer.loading_background()
             || renderer.lost_device_or_surface()
-            || session.config_reload.is_pending()
-            || session.tab_launch_wait() == Some(Duration::ZERO)
-            || self.next_render_wait(session, elapsed) == Some(Duration::ZERO)
+            || self.next_render_wait(elapsed) == Some(Duration::ZERO)
         {
             return None;
         }
@@ -588,7 +1122,6 @@ impl HardwareDriver {
 
     fn finish_pending_frame(
         &mut self,
-        session: &mut SessionState,
         window: Option<&Window>,
     ) {
         let _span = tracing::trace_span!(target: "term41_render", "present_pending").entered();
@@ -599,33 +1132,28 @@ impl HardwareDriver {
             .and_then(Renderer::present_pending_scene)
         {
             if let Some(tab) = tab {
-                self.record_tab_presentation(session, window, tab, presented);
-            } else if session.tabs.is_empty() {
-                self.record_empty_presentation(session);
+                self.record_tab_presentation(window, tab, presented);
+            } else if self.scene.panes.is_empty() {
+                self.record_empty_presentation();
             }
         }
     }
 
-    pub(super) fn can_present_empty_window(
-        &self,
-        session: &SessionState,
-    ) -> bool {
+    pub(super) fn can_present_empty_window(&self) -> bool {
         // A software frame may have been shown before the GPU took over.
-        self.launch_presented || session.input_state.lock().last_presented_tab.is_some()
+        self.launch_presented || self.input_state.lock().last_presented_tab.is_some()
     }
 
-    fn render_empty_window(
-        &mut self,
-        session: &mut SessionState,
-    ) -> Option<Duration> {
+    fn render_empty_window(&mut self) -> Option<Duration> {
         let renderer = self.renderer.as_mut()?;
+        let font_system = self.font_system.as_mut()?;
         let (acquired, background) = acquire_with_background(renderer)?;
-        let snapshot = empty_window_snapshot(&session.config);
+        let snapshot = empty_window_snapshot(&self.scene.palette, self.scene.cursor_style);
         let presented = renderer.render_frame(
             acquired,
-            &mut session.font_system,
+            font_system,
             TerminalFrame {
-                view_id: session.active_tab_id,
+                view_id: self.scene.active_pane_id,
                 snapshot: &snapshot,
                 images: &[],
                 mode: TerminalFrameMode::Live,
@@ -637,71 +1165,72 @@ impl HardwareDriver {
             Default::default(),
         );
         if presented.is_some() {
-            self.record_empty_presentation(session);
+            self.record_empty_presentation();
         } else {
             self.last_rendered_tab_id = None;
         }
         Some(background)
     }
 
-    pub(super) fn record_empty_presentation(
-        &mut self,
-        session: &SessionState,
-    ) {
+    pub(super) fn record_empty_presentation(&mut self) {
         self.terminal_area_suspended = false;
         self.all_panes_suspended = false;
         self.last_rendered_tab_id = None;
         self.last_visible_images = Arc::new([]);
         self.tab_spark_visible = false;
         self.invalidate_ime_cursor_area();
-        session.input_state.lock().clear_terminal_presentation();
+        self.input_state.lock().clear_terminal_presentation();
     }
 
     pub(super) fn invalidate_ime_cursor_area(&mut self) {
         self.ime_cursor.clear();
     }
 
-    fn render_frame(
+    fn collect_snapshots(&self) -> Option<WindowSnapshots> {
+        let active_pane = self
+            .scene
+            .active_pane()
+            .or_else(|| self.scene.panes.first())?;
+        Some(collect_window_snapshots(
+            self.scene
+                .panes
+                .iter()
+                .map(|pane| (pane.id, pane.snapshot_output.as_ref())),
+            active_pane.id,
+            &active_pane.snapshot_output,
+        ))
+    }
+
+    fn render_empty_window_if_presentable(&mut self) -> Option<Duration> {
+        if self.can_present_empty_window() {
+            self.render_empty_window()
+        } else {
+            None
+        }
+    }
+
+    fn render_frame_with_snapshots(
         &mut self,
-        session: &mut SessionState,
         window: Option<&Window>,
+        snapshots: WindowSnapshots,
     ) -> Option<Duration> {
-        if session.tabs.is_empty() {
-            if self.can_present_empty_window(session) {
-                return self.render_empty_window(session);
-            }
-            return None;
+        if self.scene.panes.is_empty() {
+            return self.render_empty_window_if_presentable();
         }
 
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_scene").entered();
-        let active_idx = session
-            .tabs
-            .iter()
-            .position(|t| t.id == session.active_tab_id)
-            .expect("active tab must exist");
-        let active_tab_id = session.tabs[active_idx].id;
-        let tab = &session.tabs[active_idx];
-        let snapshots = collect_window_snapshots(
-            session
-                .tabs
-                .iter()
-                .map(|tab| (tab.id, tab.snapshot_output.as_ref())),
-            active_tab_id,
-            &tab.snapshot_output,
-        );
-        let tab_position = session.active_tab_position(active_idx);
-        let script_output = session.script_presentation.sync_active_tab_script(
-            active_idx,
-            &session.tabs,
-            tab_position,
-            snapshots.active(),
-            &session.proxy,
-        );
+        let active_pane_id = self
+            .scene
+            .active_pane()
+            .or_else(|| self.scene.panes.first())?
+            .id;
         let renderer = self.renderer.as_mut()?;
+        let font_system = self.font_system.as_mut()?;
         let surface_width = renderer.surface_width();
         let surface_height = renderer.surface_height();
-        let cell_width = session.font_system.cell_width();
-        let cell_height = session.font_system.cell_height();
+        let view_metrics = self.scene.view_metrics(font_system);
+        let cell_width = view_metrics.cell_width;
+        let cell_height = view_metrics.cell_height;
         let tab_bar_h = renderer41::layout::tab_bar_height(cell_height);
         let content_rect = ViewRect::new(
             0,
@@ -709,28 +1238,32 @@ impl HardwareDriver {
             surface_width,
             surface_height.saturating_sub(tab_bar_h),
         );
-        let split_layout = session.splits.layout_for_pane(
-            active_tab_id,
+        let split_layout = self.scene.splits.layout_for_pane(
+            active_pane_id,
             content_rect,
-            session.layout_constraints(),
+            self.scene.layout_constraints(font_system),
         );
-        let script_status = script_output
-            .status_text
+        let script_status = self
+            .script
+            .status
             .as_ref()
-            .map(|status| (status, session.script_presentation.status_generation()));
+            .map(|status| (status, self.script.generation));
 
         let pane_sources: Vec<_> = split_layout
             .panes
             .iter()
             .filter_map(|slot| {
                 let pane_id = slot.view_id;
-                let pane = session.tabs.iter().find(|t| t.id == pane_id)?;
+                let pane = self.scene.panes.iter().find(|p| p.id == pane_id)?;
                 Some(PaneFrameSource {
                     source: WindowFrameSource {
                         id: pane.id,
                         route: &pane.route,
                         terminal: &pane.terminal,
-                        worker_failed: pane.terminal_thread.has_failed(),
+                        worker_failed: pane
+                            .terminal_thread
+                            .upgrade()
+                            .is_some_and(|worker| worker.has_failed()),
                         startup_grid: None,
                     },
                     output: &pane.snapshot_output,
@@ -739,15 +1272,15 @@ impl HardwareDriver {
             })
             .collect();
         let mut frame = prepare_window_frame(
-            active_tab_id,
+            active_pane_id,
             &pane_sources,
             &split_layout.dividers,
             snapshots,
-            cell_height,
-            Some(active_tab_id),
+            view_metrics,
+            Some(active_pane_id),
             script_status,
-            &session.input_state,
-            Some(&mut session.font_system),
+            &self.input_state,
+            Some(font_system),
         );
         drop(prepare);
         let (acquired, background) = acquire_with_background(renderer)?;
@@ -759,14 +1292,14 @@ impl HardwareDriver {
         }
         let overlays = std::mem::take(&mut frame.interaction.overlays);
         let (tab_bar, tabs) = frame.tabs(
-            &session.splits,
-            script_output.title.as_deref(),
+            &self.scene.splits,
+            self.script.title.as_deref(),
             surface_width,
             (cell_width, cell_height),
         );
         let chrome = frame.chrome(
             &tabs,
-            session.config.new_tab_text.clone(),
+            self.scene.new_tab_text.clone(),
             window.is_some_and(crate::window_host::window_is_expanded),
             window.is_none_or(Window::has_focus),
         );
@@ -774,18 +1307,12 @@ impl HardwareDriver {
         let split = SplitFrame {
             panes: &pane_frames,
             dividers: &frame.dividers,
-            inactive_dim: session.config.panes.inactive_dim,
+            inactive_dim: self.scene.inactive_dim,
         };
-        let presented = renderer.render_split_frame(
-            acquired,
-            &mut session.font_system,
-            split,
-            chrome,
-            overlays,
-        );
+        let presented = renderer.render_split_frame(acquired, font_system, split, chrome, overlays);
         let presentation = frame.into_pending(tab_bar);
         if let Some(presented) = presented {
-            self.record_tab_presentation(session, window, presentation, presented);
+            self.record_tab_presentation(window, presentation, presented);
         } else {
             // The cached layer may now differ from the last presented scene.
             self.last_rendered_tab_id = None;
@@ -796,9 +1323,8 @@ impl HardwareDriver {
         Some(background)
     }
 
-    fn record_tab_presentation(
+    pub(super) fn record_tab_presentation(
         &mut self,
-        session: &SessionState,
         window: Option<&Window>,
         tab: PendingWindowFrame,
         presented: PresentedScene,
@@ -811,9 +1337,9 @@ impl HardwareDriver {
         commit_window_frame(
             tab,
             true,
-            &session.input_state,
+            &self.input_state,
             &mut self.launch_presented,
-            &session.proxy,
+            &self.proxy,
         );
         if let Some(window) = window {
             self.ime_cursor.update(window, presented.frame.ime_anchor);
@@ -915,6 +1441,116 @@ fn render_wait_uses_the_earliest_pending_animation_frame() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn gpu_presenter_drains_commands_and_coalesces_resizes() {
+    let (host, _) = headless_host();
+    let config = Config::default();
+    let initial_fonts = font41::FontSystem::embedded(16.0, 1);
+    let mut presenter = GpuPresenter::new(
+        GpuSceneState::from_config(&config, ViewId(1)),
+        host.render.input_state.clone(),
+        host.render.event_proxy.clone(),
+        host.render.thread_handle.clone(),
+    );
+    let (tx, rx) = mpsc::channel();
+
+    // Empty drain reports no changes and connected sender.
+    let empty = presenter.drain_commands(&rx);
+    assert!(!empty.changed);
+    assert!(!empty.disconnected);
+
+    // Consecutive resizes mark changed; identical script output does not.
+    tx.send(RenderCommand::Resize {
+        width: 800,
+        height: 600,
+    })
+    .unwrap();
+    tx.send(RenderCommand::Resize {
+        width: 1024,
+        height: 768,
+    })
+    .unwrap();
+    let resized = presenter.drain_commands(&rx);
+    assert!(resized.changed);
+    assert!(!resized.disconnected);
+
+    // Font update replaces the forked font metrics.
+    let mut larger_fonts = initial_fonts.fork();
+    larger_fonts.set_scale_factor(2.0);
+    let expected_cell_height = larger_fonts.cell_height();
+    tx.send(RenderCommand::SetFonts(Box::new(larger_fonts)))
+        .unwrap();
+    let font_drain = presenter.drain_commands(&rx);
+    assert!(font_drain.changed);
+    assert_eq!(
+        presenter.font_system.as_ref().unwrap().cell_height(),
+        expected_cell_height
+    );
+
+    // Script output deduplicates identical updates.
+    let script = ScriptDisplay {
+        title: Some("Build".to_owned()),
+        status: Some(StatusText::Append("ok".to_owned())),
+        generation: 3,
+    };
+    tx.send(RenderCommand::SetScriptOutput(script.clone()))
+        .unwrap();
+    assert!(presenter.drain_commands(&rx).changed);
+    tx.send(RenderCommand::SetScriptOutput(script)).unwrap();
+    assert!(!presenter.drain_commands(&rx).changed);
+
+    // InvalidateFrame clears last_rendered_tab_id.
+    presenter.last_rendered_tab_id = Some(ViewId(1));
+    tx.send(RenderCommand::InvalidateFrame).unwrap();
+    assert!(presenter.drain_commands(&rx).changed);
+    assert_eq!(presenter.last_rendered_tab_id, None);
+
+    // Dropping the sender signals disconnect cleanly.
+    drop(tx);
+    let closed = presenter.drain_commands(&rx);
+    assert!(closed.disconnected);
+    assert!(!closed.changed);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn release_resources_drops_retained_pane_handles_and_fonts() {
+    let (host, _) = headless_host();
+    let config = Config::default();
+    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let worker = Arc::downgrade(&tab.terminal_thread);
+    let route = Arc::downgrade(&tab.route);
+    let mut presenter = GpuPresenter::new(
+        GpuSceneState::from_config(&config, ViewId(1)),
+        host.render.input_state.clone(),
+        host.render.event_proxy.clone(),
+        host.render.thread_handle.clone(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let mut scene = GpuSceneState::from_config(&config, tab.id);
+    scene.panes.push(PaneRenderHandle::from_tab(&tab));
+    tx.send(RenderCommand::SyncScene(Box::new(scene))).unwrap();
+    tx.send(RenderCommand::SetFonts(Box::new(
+        font41::FontSystem::embedded(16.0, 1),
+    )))
+    .unwrap();
+    assert!(presenter.drain_commands(&rx).changed);
+    assert!(presenter.font_system.is_some());
+
+    // Dropping the tab stops the terminal worker immediately even before the
+    // presenter drains a scene update or releases GPU resources.
+    drop(endpoint);
+    drop(tab);
+    assert!(worker.upgrade().is_none());
+    assert!(route.upgrade().is_some());
+
+    presenter.release_resources();
+    assert!(presenter.scene.panes.is_empty());
+    assert!(presenter.font_system.is_none());
+    assert!(route.upgrade().is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let incoming = {
@@ -1001,8 +1637,7 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
                 .unwrap();
             assert_eq!(released.try_recv(), Ok(()));
             assert_eq!(samples(), usize::from(software_first));
-            renderer.hardware.record_tab_presentation(
-                &renderer.session,
+            renderer.hardware.presenter.record_tab_presentation(
                 None,
                 PendingWindowFrame {
                     id: tab_id,

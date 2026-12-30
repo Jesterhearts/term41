@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(feature = "hardware-accelerated")]
-use config41::Config;
+use config41::ColorPalette;
+#[cfg(feature = "hardware-accelerated")]
+use config41::CursorStyle;
 use parking_lot::Mutex;
 use renderer41::frame_state::FrameChrome;
 use renderer41::frame_state::PaneDivider;
@@ -195,7 +197,7 @@ pub(crate) fn prepare_window_frame(
     pane_sources: &[PaneFrameSource<'_>],
     dividers: &[term41::split::Divider],
     snapshots: WindowSnapshots,
-    cell_height: u32,
+    view_metrics: view41::ViewMetrics,
     editing_tab: Option<ViewId>,
     script_status: Option<(&StatusText, u64)>,
     input: &Mutex<InputState>,
@@ -216,7 +218,7 @@ pub(crate) fn prepare_window_frame(
             incoming,
             &pane.source,
             FrameRowPitch::FitPane {
-                cell_height,
+                cell_height: view_metrics.cell_height,
                 pane_height: pane.rect.height,
             },
             focused.then_some(script_status).flatten(),
@@ -233,10 +235,9 @@ pub(crate) fn prepare_window_frame(
     let any_tooltips = panes
         .iter()
         .any(|pane| pane.terminal.image_tooltips_possible());
-    let (mut interaction, hover_ctx, view_metrics) = {
+    let (mut interaction, hover_ctx) = {
         let mut state = input.lock();
-        let hover = capture_url_hover(&state);
-        let view_metrics = capture_pane_metrics(&state);
+        let hover = capture_url_hover(&state, view_metrics);
         if editing_tab.is_some() {
             for pane in &mut panes {
                 if !pane.terminal.is_suspended_interaction() {
@@ -248,7 +249,6 @@ pub(crate) fn prepare_window_frame(
         (
             FramePresentationState::capture(&mut state, editing_tab, any_tooltips),
             hover,
-            view_metrics,
         )
     };
     let saved_hover = interaction.overlays.image_hover_pointer;
@@ -851,23 +851,18 @@ struct UrlHoverContext {
     view_metrics: view41::ViewMetrics,
 }
 
-fn capture_pane_metrics(state: &InputState) -> view41::ViewMetrics {
-    view41::ViewMetrics {
-        cell_width: state.cell_width,
-        cell_height: state.cell_height,
-        gutter_width: state.gutter_width,
-    }
-}
-
-fn capture_url_hover(state: &InputState) -> Option<UrlHoverContext> {
+fn capture_url_hover(
+    state: &InputState,
+    view_metrics: view41::ViewMetrics,
+) -> Option<UrlHoverContext> {
     let pointer = state.url_hover_pointer()?;
-    if state.cell_width == 0 || state.cell_height == 0 {
+    if view_metrics.cell_width == 0 || view_metrics.cell_height == 0 {
         return None;
     }
     Some(UrlHoverContext {
         pointer,
         modifiers: state.url_hover_modifiers,
-        view_metrics: capture_pane_metrics(state),
+        view_metrics,
     })
 }
 
@@ -1195,7 +1190,10 @@ fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
 }
 
 #[cfg(feature = "hardware-accelerated")]
-pub(super) fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
+pub(super) fn empty_window_snapshot(
+    palette: &ColorPalette,
+    cursor_style: CursorStyle,
+) -> terminal41::TermSnapshot {
     terminal41::TermSnapshot {
         visuals: Default::default(),
         generation: 0,
@@ -1209,14 +1207,14 @@ pub(super) fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot
         status_display: terminal41::StatusDisplayKind::None,
         drcs_glyphs: Default::default(),
         drcs_generation: 0,
-        dec_color: terminal41::dec_color_state_from_palette(&config.palette).into(),
-        palette: config.palette.clone().into(),
+        dec_color: terminal41::dec_color_state_from_palette(palette).into(),
+        palette: palette.clone().into(),
         runtime_colors: Default::default(),
         search_active: false,
         search: None,
         cursor: None,
         input_caret: None,
-        cursor_style: config.cursor_style,
+        cursor_style,
         screen_reverse: false,
         on_alt_screen: false,
         command_editor_hidden: true,
@@ -1274,7 +1272,11 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
             &pane_sources,
             &[],
             snapshots,
-            20,
+            view41::ViewMetrics {
+                cell_width: 10,
+                cell_height: 20,
+                gutter_width: 0,
+            },
             None,
             None,
             input,
@@ -1357,7 +1359,11 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         &contended_sources,
         &[],
         contended_snapshots,
-        20,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
         None,
         None,
         &input,
@@ -1419,7 +1425,11 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
             &pane_sources,
             &[],
             snapshots,
-            20,
+            view41::ViewMetrics {
+                cell_width: 10,
+                cell_height: 20,
+                gutter_width: 0,
+            },
             None,
             None,
             &input,
@@ -1509,7 +1519,11 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         &sticky_sources,
         &[],
         sticky_snapshots,
-        20,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
         None,
         None,
         &sticky_input,
@@ -1561,7 +1575,11 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         &frozen_sources,
         &[],
         frozen_snapshots,
-        20,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
         None,
         None,
         &sticky_input,
@@ -1659,7 +1677,11 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             &pane_sources,
             &[divider],
             snapshots,
-            20,
+            view41::ViewMetrics {
+                cell_width: 10,
+                cell_height: 20,
+                gutter_width: 0,
+            },
             None,
             None,
             &input,
@@ -1767,7 +1789,11 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         &split_sources,
         &[divider],
         split_snapshots,
-        20,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
         Some(right_tab.id),
         None,
         &unfocused_input,
@@ -1850,7 +1876,11 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
         &pane_sources,
         &[],
         snapshots,
-        20,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
         None,
         None,
         &input,

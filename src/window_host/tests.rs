@@ -1728,7 +1728,11 @@ fn frame_has_hovered_link(
         &pane_sources,
         &[],
         snapshots,
-        16,
+        view41::ViewMetrics {
+            cell_width: 8,
+            cell_height: 16,
+            gutter_width: 0,
+        },
         editor_tab,
         None,
         &host.render.input_state,

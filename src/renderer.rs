@@ -402,41 +402,44 @@ impl RenderHost {
         launch_directory: Option<PathBuf>,
     ) -> Self {
         let script_presentation = ScriptPresentation::new(&config, render_thread_handle.clone());
+        let session = SessionState {
+            render_updates: Vec::new(),
+            event_rx,
+            transfer_rx,
+            config_reload,
+            proxy,
+            tabs: Vec::new(),
+            splits: TabSplits::default(),
+            uncommitted_attachments: HashMap::new(),
+            pending_departures: 0,
+            startup_complete: false,
+            initial_tab_id: None,
+            active_tab_id: initial_tab_id,
+            launch_directory,
+            font_system,
+            requested_dpi_scale: config.dpi_scale,
+            requested_render_settings: RenderRestartSettings::from_config(&config),
+            config,
+            script_presentation,
+            window_size: (0, 0),
+            window_resize_epoch: 0,
+            initial_font_fit: InitialFontFit::Inactive,
+            render_thread_handle,
+            wallpaper_paste: None,
+            pasted_background_generation: None,
+            tab_launches: Default::default(),
+            input_state,
+            should_exit: false,
+            close: close::WindowClose::default(),
+        };
+        #[cfg(feature = "hardware-accelerated")]
+        let hardware = hardware::HardwareDriver::from_session(&session);
         Self {
             #[cfg(feature = "hardware-accelerated")]
-            hardware: hardware::HardwareDriver::default(),
+            hardware,
             software: SoftwareDriver::default(),
             window: None,
-            session: SessionState {
-                render_updates: Vec::new(),
-                event_rx,
-                transfer_rx,
-                config_reload,
-                proxy,
-                tabs: Vec::new(),
-                splits: TabSplits::default(),
-                uncommitted_attachments: HashMap::new(),
-                pending_departures: 0,
-                startup_complete: false,
-                initial_tab_id: None,
-                active_tab_id: initial_tab_id,
-                launch_directory,
-                font_system,
-                requested_dpi_scale: config.dpi_scale,
-                requested_render_settings: RenderRestartSettings::from_config(&config),
-                config,
-                script_presentation,
-                window_size: (0, 0),
-                window_resize_epoch: 0,
-                initial_font_fit: InitialFontFit::Inactive,
-                render_thread_handle,
-                wallpaper_paste: None,
-                pasted_background_generation: None,
-                tab_launches: Default::default(),
-                input_state,
-                should_exit: false,
-                close: close::WindowClose::default(),
-            },
+            session,
         }
     }
 
@@ -597,7 +600,7 @@ fn apply_render_updates(
     session: &mut SessionState,
     target: &mut FrameTarget<'_>,
 ) {
-    for update in session.render_updates.drain(..) {
+    for update in std::mem::take(&mut session.render_updates) {
         match &mut *target {
             FrameTarget::Software(driver) => match update {
                 SessionRenderUpdate::Layout => {
@@ -634,50 +637,46 @@ fn apply_render_updates(
                 | SessionRenderUpdate::InvalidateImeCursorArea => {}
             },
             #[cfg(feature = "hardware-accelerated")]
-            FrameTarget::Hardware(driver) => match (driver.renderer.as_mut(), update) {
-                (_, SessionRenderUpdate::PastedBackgroundCleared(generation)) => {
+            FrameTarget::Hardware(driver) => match update {
+                SessionRenderUpdate::PastedBackgroundCleared(generation) => {
                     session.proxy.pasted_background_cleared(generation);
                 }
-                (Some(renderer), SessionRenderUpdate::Resize(width, height)) => {
-                    renderer.resize(winit::dpi::PhysicalSize::new(width, height));
+                SessionRenderUpdate::Resize(width, height) => {
+                    driver.send(hardware::RenderCommand::Resize { width, height });
                 }
-                (Some(renderer), SessionRenderUpdate::Layout) => {
-                    renderer.set_gutter_enabled(session.config.gutter);
+                SessionRenderUpdate::Layout => {
+                    driver.send(hardware::RenderCommand::SyncScene(Box::new(
+                        hardware::GpuSceneState::from_session(session),
+                    )));
                 }
-                (Some(renderer), SessionRenderUpdate::ResetGlyphAtlas) => {
-                    renderer.reset_glyph_atlas()
+                SessionRenderUpdate::ResetGlyphAtlas => {
+                    driver.send(hardware::RenderCommand::SetFonts(Box::new(
+                        session.font_system.fork(),
+                    )));
                 }
-                (Some(_), SessionRenderUpdate::InvalidateFrame) => {
-                    driver.last_rendered_tab_id = None
+                SessionRenderUpdate::InvalidateFrame => {
+                    driver.send(hardware::RenderCommand::InvalidateFrame);
                 }
-                (_, SessionRenderUpdate::InvalidateImeCursorArea) => {
-                    driver.invalidate_ime_cursor_area();
+                SessionRenderUpdate::InvalidateImeCursorArea => {
+                    driver.send(hardware::RenderCommand::InvalidateImeCursorArea);
                 }
-                (
-                    Some(renderer),
-                    SessionRenderUpdate::Background {
+                SessionRenderUpdate::Background {
+                    path,
+                    opacity,
+                    replace,
+                } => {
+                    driver.send(hardware::RenderCommand::SetBackground {
                         path,
                         opacity,
                         replace,
-                    },
-                ) => {
-                    if replace {
-                        renderer.replace_background(path.as_deref(), opacity);
-                    } else {
-                        renderer.set_background(path.as_deref(), opacity);
-                    }
+                    });
                 }
-                (Some(renderer), SessionRenderUpdate::Shaders(shaders)) => {
-                    let warnings = renderer.set_shaders(&shaders);
-                    driver.last_rendered_tab_id = None;
-                    if let Some(first) = warnings.first() {
-                        session
-                            .proxy
-                            .send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
-                    }
+                SessionRenderUpdate::Shaders(shaders) => {
+                    driver.send(hardware::RenderCommand::SetShaders(shaders));
                 }
-                (Some(renderer), SessionRenderUpdate::Bell) => renderer.notify_bell(),
-                (None, _) => {}
+                SessionRenderUpdate::Bell => {
+                    driver.send(hardware::RenderCommand::Bell);
+                }
             },
         }
     }
@@ -787,29 +786,20 @@ fn commit_wallpaper_paste(
     target: &mut FrameTarget<'_>,
     paste: PreparedWallpaperPaste,
 ) -> std::io::Result<()> {
-    let PreparedWallpaperPaste {
-        file,
-        playback,
-        first,
-    } = paste;
-    let generation = file.generation();
     let opacity = session.config.background_opacity;
     match target {
         #[cfg(feature = "hardware-accelerated")]
         FrameTarget::Hardware(driver) => {
-            let renderer = driver.renderer.as_mut().expect("active GPU renderer");
-            let background = renderer.prepare_background(
-                file.destination().to_path_buf(),
-                opacity,
-                playback.clone(),
-                first,
-            )?;
-            if file.save(&playback)?.is_some() {
-                session.pasted_background_generation = Some(generation);
-                background.install();
-            }
+            driver.send(hardware::RenderCommand::CommitWallpaperPaste { paste, opacity });
+            driver.drain_and_apply(session);
         }
         FrameTarget::Software(driver) => {
+            let PreparedWallpaperPaste {
+                file,
+                playback,
+                first,
+            } = paste;
+            let generation = file.generation();
             if let Some(path) = file.save(&playback)? {
                 driver.background_load = None;
                 session.pasted_background_generation = Some(generation);
@@ -4487,10 +4477,14 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
     let mut renderer = test_support::connect_renderer(&mut window, id);
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     renderer.accept_startup_tabs(vec![tab]);
+    renderer
+        .hardware
+        .send(hardware::RenderCommand::SyncScene(Box::new(
+            hardware::GpuSceneState::from_session(&renderer.session),
+        )));
+    renderer.hardware.drain_and_apply(&mut renderer.session);
     assert_eq!(
-        renderer
-            .hardware
-            .next_render_wait(&renderer.session, Duration::ZERO),
+        renderer.hardware.presenter.next_render_wait(Duration::ZERO),
         Some(Duration::ZERO)
     );
 
@@ -4502,10 +4496,14 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
         .unwrap();
     assert!(renderer.session_tick());
     assert_eq!(renderer.session.pending_departures, 1);
+    renderer
+        .hardware
+        .send(hardware::RenderCommand::SyncScene(Box::new(
+            hardware::GpuSceneState::from_session(&renderer.session),
+        )));
+    renderer.hardware.drain_and_apply(&mut renderer.session);
     assert_eq!(
-        renderer
-            .hardware
-            .next_render_wait(&renderer.session, Duration::ZERO),
+        renderer.hardware.presenter.next_render_wait(Duration::ZERO),
         None
     );
 
@@ -4528,10 +4526,14 @@ fn frame_wait_pauses_until_a_replacement_tab_arrives() {
         .unwrap();
     assert!(renderer.session_tick());
     assert_eq!(renderer.active_tab_for_test(), Some(replacement));
+    renderer
+        .hardware
+        .send(hardware::RenderCommand::SyncScene(Box::new(
+            hardware::GpuSceneState::from_session(&renderer.session),
+        )));
+    renderer.hardware.drain_and_apply(&mut renderer.session);
     assert_eq!(
-        renderer
-            .hardware
-            .next_render_wait(&renderer.session, Duration::ZERO),
+        renderer.hardware.presenter.next_render_wait(Duration::ZERO),
         Some(Duration::ZERO)
     );
 }

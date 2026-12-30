@@ -243,12 +243,17 @@ pub(crate) fn present_startup_frame(
             })
         })
         .collect();
+    let view_metrics = view41::ViewMetrics {
+        cell_width: cell.0,
+        cell_height: cell.1,
+        gutter_width,
+    };
     let frame = prepare_window_frame(
         tab_id,
         &pane_sources,
         &split_layout.dividers,
         snapshots,
-        cell.1,
+        view_metrics,
         editing_tab,
         script_status,
         &host.render.input_state,
