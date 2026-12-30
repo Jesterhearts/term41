@@ -1738,7 +1738,7 @@ mod tests {
             let state = host.render.input_state.lock();
             let geometry =
                 super::super::geometry::consent_geometry(&state, host.metrics.window_size);
-            (state.permission_modal.clone().unwrap(), geometry)
+            (state.modals.permission.clone().unwrap(), geometry)
         };
         let page = |host: &WindowHost| {
             let (modal, geometry) = view(host);
@@ -2698,7 +2698,7 @@ mod tests {
         }
         finish_pending_history_filters(&mut host, &events);
         {
-            let view = host.modals.history_deletion.as_ref().unwrap();
+            let view = host.modals.history_deletion.state().unwrap();
             assert_eq!(view.query(), "caf\u{e9}");
             let [index] = view.displayed.as_slice() else {
                 panic!("expected one accented match")
@@ -2744,7 +2744,7 @@ mod tests {
         let mut history =
             super::super::history_deletion_view(history41::all_commands(&store).unwrap());
         super::super::set_history_deletion_query(&mut history, "echo".into());
-        host.modals.history_deletion = Some(history);
+        host.modals.history_deletion.open(history);
         crate::window_host::history_actions::publish_history_deletion(&mut host);
 
         let resize = |host: &mut WindowHost, width| {
@@ -2825,9 +2825,11 @@ mod tests {
             state.cell_height = 16;
             state.tab_count = 1;
         }
-        host.modals.history_deletion = Some(super::super::history_deletion_view(
-            history41::all_commands(&store).unwrap(),
-        ));
+        host.modals
+            .history_deletion
+            .open(super::super::history_deletion_view(
+                history41::all_commands(&store).unwrap(),
+            ));
         crate::window_host::history_actions::publish_history_deletion(&mut host);
         let enter = |host: &mut WindowHost, repeat| {
             let key = Key::Named(NamedKey::Enter);
@@ -2941,7 +2943,8 @@ mod tests {
         {
             let state = host.render.input_state.lock();
             state
-                .history_confirmation
+                .modals
+                .confirmation
                 .as_ref()
                 .unwrap()
                 .acknowledge_if_readable(
@@ -3172,7 +3175,7 @@ mod tests {
         load_history(&mut host);
         finish_pending_history_filters(&mut host, &events);
         {
-            let view = host.modals.history_deletion.as_ref().unwrap();
+            let view = host.modals.history_deletion.state().unwrap();
             assert!(view.load == super::super::history_deletion::HistoryDeletionLoad::Ready);
             assert_eq!(view.query(), "cargo test");
             assert_eq!(view.displayed.len(), 1);
@@ -3205,7 +3208,7 @@ mod tests {
         assert_eq!(
             host.modals
                 .history_deletion
-                .as_ref()
+                .state()
                 .unwrap()
                 .displayed
                 .len(),
@@ -4553,8 +4556,8 @@ mod tests {
                 host.render
                     .input_state
                     .lock()
-                    .command_palette
-                    .as_ref()
+                    .modals
+                    .command_palette()
                     .unwrap()
                     .query,
                 text.unwrap_or("")
@@ -4698,8 +4701,8 @@ mod tests {
             host.render
                 .input_state
                 .lock()
-                .command_palette
-                .as_ref()
+                .modals
+                .command_palette()
                 .unwrap()
                 .query,
             expected
@@ -4749,16 +4752,16 @@ mod tests {
                 combined.into(),
             );
             super::super::set_history_deletion_query(&mut history, combined.into());
-            host.modals.command_palette = Some(palette);
-            host.modals.history_deletion = Some(history);
+            host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
+            host.modals.history_deletion.open(history);
             crate::window_host::command_palette::publish_command_palette(&mut host);
             crate::window_host::history_actions::publish_history_deletion(&mut host);
             handle_command_palette_key(&mut host, ViewId(1), &backspace, ModifiersState::CONTROL);
             handle_history_deletion_key(&mut host, &backspace, ModifiersState::CONTROL);
             finish_pending_history_filters(&mut host, &events);
 
-            palette = host.modals.command_palette.take().unwrap();
-            history = host.modals.history_deletion.take().unwrap();
+            palette = host.modals.take_command_palette().unwrap();
+            history = host.modals.history_deletion.take_state().unwrap();
             assert_eq!(palette.query, "copy");
             assert_eq!(palette.render_view().labels, labels);
             assert_eq!(history.query(), "copy");
@@ -5026,17 +5029,17 @@ mod tests {
                     host.handle_message(message).unwrap();
                 }
             }
-            assert!(host.render.input_state.lock().recording_popup.is_some());
+            assert!(host.render.input_state.lock().modals.recording.is_some());
             assert_eq!(host.modals.confirmation.is_some(), with_confirmation);
             if with_confirmation {
                 press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
                 assert!(host.modals.confirmation.is_none());
-                assert!(host.render.input_state.lock().recording_popup.is_some());
+                assert!(host.render.input_state.lock().modals.recording.is_some());
                 assert!(host.input.closing_tabs.contains(&original));
             }
 
             press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
-            assert!(host.render.input_state.lock().recording_popup.is_none());
+            assert!(host.render.input_state.lock().modals.recording.is_none());
             press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
             renderer.drain_render_events();
             for event in events.try_iter() {
@@ -5181,7 +5184,7 @@ mod tests {
             let state = host.render.input_state.lock();
             let geometry =
                 super::super::geometry::consent_geometry(&state, host.metrics.window_size);
-            let view = state.history_confirmation.as_ref().unwrap();
+            let view = state.modals.confirmation.as_ref().unwrap();
             view.acknowledge_if_readable(geometry, Instant::now());
             assert!(view.was_presented_at(geometry));
         }
@@ -5311,7 +5314,8 @@ mod tests {
             let geometry =
                 super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             state
-                .history_confirmation
+                .modals
+                .confirmation
                 .as_ref()
                 .unwrap()
                 .acknowledge_if_readable(geometry, Instant::now());
@@ -5328,7 +5332,8 @@ mod tests {
             .render
             .input_state
             .lock()
-            .history_confirmation
+            .modals
+            .confirmation
             .clone()
             .unwrap();
         host.handle_resize(winit::dpi::PhysicalSize::new(640, 40));
@@ -5379,7 +5384,7 @@ mod tests {
             &mut palette,
             "Toggle output recording".into(),
         );
-        host.modals.command_palette = Some(palette);
+        host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
         crate::window_host::command_palette::publish_command_palette(&mut host);
 
         let physical = PhysicalKey::Code(KeyCode::Enter);
@@ -5389,12 +5394,19 @@ mod tests {
         let size = host.metrics.window_size;
         host.metrics.window_size.1 = 40;
         press(&mut host, false);
-        assert!(host.render.input_state.lock().recording_popup.is_none());
-        assert!(host.render.input_state.lock().command_palette.is_some());
+        assert!(host.render.input_state.lock().modals.recording.is_none());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .command_palette()
+                .is_some()
+        );
         handle_key_release(&mut host, physical);
         host.metrics.window_size = size;
         press(&mut host, false);
-        assert!(host.render.input_state.lock().recording_popup.is_some());
+        assert!(host.render.input_state.lock().modals.recording.is_some());
         let dir = tempfile::tempdir().unwrap();
         crate::window_host::recording::show_recording_start_popup(
             &mut host,
@@ -5402,13 +5414,13 @@ mod tests {
             dir.path().join("test-recording"),
         );
         press(&mut host, true);
-        assert!(host.render.input_state.lock().recording_popup.is_some());
+        assert!(host.render.input_state.lock().modals.recording.is_some());
         assert!(
             host.input.endpoints[&tab].recording_start == super::super::state::RecordingStart::Idle
         );
         handle_key_release(&mut host, physical);
         press(&mut host, false);
-        assert!(host.render.input_state.lock().recording_popup.is_some());
+        assert!(host.render.input_state.lock().modals.recording.is_some());
         handle_key_release(&mut host, physical);
         for height in [40, size.1] {
             host.metrics.window_size.1 = height;
@@ -5417,7 +5429,8 @@ mod tests {
                 let geometry =
                     super::super::geometry::consent_geometry(&state, host.metrics.window_size);
                 state
-                    .recording_popup
+                    .modals
+                    .recording
                     .as_ref()
                     .unwrap()
                     .view()
@@ -5425,11 +5438,11 @@ mod tests {
             }
             press(&mut host, false);
             if height == 40 {
-                assert!(host.render.input_state.lock().recording_popup.is_some());
+                assert!(host.render.input_state.lock().modals.recording.is_some());
                 handle_key_release(&mut host, physical);
             }
         }
-        assert!(host.render.input_state.lock().recording_popup.is_none());
+        assert!(host.render.input_state.lock().modals.recording.is_none());
         assert!(
             host.input.endpoints[&tab].recording_start
                 == super::super::state::RecordingStart::Preparing

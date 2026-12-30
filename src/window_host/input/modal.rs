@@ -127,7 +127,7 @@ pub(super) fn handle_history_deletion_key(
         }
         return true;
     }
-    if host.modals.history_deletion.is_none() {
+    if host.modals.history_deletion.state().is_none() {
         return false;
     }
 
@@ -176,7 +176,7 @@ pub(crate) fn handle_command_palette_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if host.modals.command_palette.is_none() {
+    if host.modals.command_palette().is_none() {
         return false;
     }
 

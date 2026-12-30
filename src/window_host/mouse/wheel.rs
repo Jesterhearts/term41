@@ -941,8 +941,8 @@ mod destination_tests {
             host.render
                 .input_state
                 .lock()
-                .command_palette
-                .as_ref()
+                .modals
+                .command_palette()
                 .unwrap()
                 .selected
         };
@@ -972,12 +972,12 @@ mod destination_tests {
         }
         let mut history = history_deletion_view(history41::all_commands(&store).unwrap());
         crate::window_host::scroll_history_deletion_view(&mut history, 1, visible_rows);
-        host.modals.history_deletion = Some(history);
+        host.modals.history_deletion.open(history);
         crate::window_host::history_actions::publish_history_deletion(&mut host);
         let history_scroll = |host: &WindowHost| {
             let state = host.render.input_state.lock();
             let Some(crate::window_host::state::HistoryDeletionSlot::Open(view)) =
-                &state.history_deletion
+                &state.modals.history_deletion
             else {
                 panic!("expected the history deletion view");
             };

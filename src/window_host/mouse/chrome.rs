@@ -313,7 +313,8 @@ fn permission_button_at(
     renderer41::card::ConsentGeometry,
 )> {
     state
-        .permission_modal
+        .modals
+        .permission
         .as_ref()?
         .button_at(geometry, (x as f32, y as f32), Instant::now())
         .map(|choice| (choice, geometry))
@@ -463,7 +464,7 @@ fn snapshot(
         tab_menu_open: state.tab_context_menu.is_some(),
         gutter_popup_tab: state.gutter_popup.as_ref().map(|popup| popup.view_id),
         editor_open: command_editor_view_open_for_input_tab(state, host.input.active_tab),
-        history_deletion_open: state.history_deletion.is_some(),
+        history_deletion_open: state.modals.history_deletion.is_some(),
         split_hit,
         split_tab_id,
         active_pane_rect,
@@ -597,7 +598,7 @@ pub(super) fn capture_pointer_move(
     state.pointer_in_resize_border = pointer_in_resize_border;
     if let Some(owner) = chrome.modal {
         let changed = if owner == ModalInput::Permission
-            && let Some(modal) = state.permission_modal.as_mut()
+            && let Some(modal) = state.modals.permission.as_mut()
         {
             let hovered = chrome.permission_button.map(|(choice, _)| choice);
             let changed = modal.hovered != hovered;

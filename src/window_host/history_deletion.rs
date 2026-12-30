@@ -549,7 +549,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         let input_state = Arc::clone(&host.render.input_state);
         let entries = Arc::clone(&view.entries);
-        host.modals.history_deletion = Some(view);
+        host.modals.history_deletion.open(view);
         crate::window_host::history_actions::publish_history_deletion(&mut host);
         super::super::history_actions::update_history_deletion_query(&mut host, |query| {
             assert!(input_state.try_lock().is_some());
@@ -558,9 +558,9 @@ mod tests {
         super::super::history_actions::finish_pending_history_filters(&mut host, &events);
 
         let state = input_state.lock();
-        let view = host.modals.history_deletion.as_ref().unwrap();
+        let view = host.modals.history_deletion.state().unwrap();
         let Some(super::super::state::HistoryDeletionSlot::Open(filtered)) =
-            &state.history_deletion
+            &state.modals.history_deletion
         else {
             panic!("expected history deletion results");
         };

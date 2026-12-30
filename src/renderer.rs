@@ -2578,7 +2578,8 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
         let state = window.render.input_state.lock();
         let geometry = crate::window_host::consent_geometry(&state, window.metrics.window_size);
         state
-            .history_confirmation
+            .modals
+            .confirmation
             .as_ref()
             .unwrap()
             .acknowledge_if_readable(geometry, Instant::now());
@@ -2601,7 +2602,8 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
         let state = window.render.input_state.lock();
         let geometry = crate::window_host::consent_geometry(&state, window.metrics.window_size);
         state
-            .recording_popup
+            .modals
+            .recording
             .as_ref()
             .unwrap()
             .view()
@@ -3722,8 +3724,8 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
             assert!(confirmation.was_presented_at(geometry));
             assert!(recording.was_presented_at(geometry, gutter));
             assert!(!recording.was_presented_at(geometry, 0.0));
-            state.history_confirmation = Some(confirmation.clone());
-            state.recording_popup = Some(crate::window_host::RecordingPopupSlot::Start(
+            state.modals.confirmation = Some(confirmation.clone());
+            state.modals.recording = Some(crate::window_host::RecordingPopupSlot::Start(
                 recording.clone(),
             ));
             (geometry, gutter, confirmation, recording)
@@ -3770,8 +3772,8 @@ fn consent_requires_repaint_after_font_gutter_or_window_geometry_round_trip() {
         let state = renderer.session.input_state.lock();
         assert!(consent_geometry(&state, window.metrics.window_size) == geometry);
         assert_eq!(state.gutter_width as f32, gutter);
-        let confirmation = state.history_confirmation.as_ref().unwrap();
-        let recording = state.recording_popup.as_ref().unwrap().view();
+        let confirmation = state.modals.confirmation.as_ref().unwrap();
+        let recording = state.modals.recording.as_ref().unwrap().view();
         assert!(!confirmation.was_presented_at(geometry), "{change:?}");
         assert!(!recording.was_presented_at(geometry, gutter), "{change:?}");
 
@@ -4160,7 +4162,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     ));
     update_command_palette_query(&mut window, |query| *query = "Close active tab".into());
     assert_eq!(
-        window.modals.command_palette.as_ref().unwrap().items[0].action,
+        window.modals.command_palette().unwrap().items[0].action,
         Action::CloseActiveTab
     );
     let height = window.render.input_state.lock().cell_height;
@@ -4204,7 +4206,15 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     deliver_window_messages(&mut window, &messages);
     assert_eq!(window.input.active_tab, Some(second));
     assert!(window.input.closing_tabs.is_empty());
-    assert!(window.render.input_state.lock().command_palette.is_some());
+    assert!(
+        window
+            .render
+            .input_state
+            .lock()
+            .modals
+            .command_palette()
+            .is_some()
+    );
 
     mouse(&mut window, ElementState::Pressed);
     mouse(&mut window, ElementState::Released);
@@ -4596,7 +4606,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             window.handle_message(message).unwrap();
         }
     }
-    assert!(window.render.input_state.lock().recording_popup.is_some());
+    assert!(window.render.input_state.lock().modals.recording.is_some());
     if matches!(trigger, RecordingCloseTrigger::Quit) {
         assert!(crate::window_host::handle_recording_popup_key(
             &mut window,
@@ -5147,7 +5157,7 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
     {
         let state = window.render.input_state.lock();
         assert!(state.tab_context_menu.is_some());
-        assert!(state.window_picker.is_some());
+        assert!(state.modals.window_picker().is_some());
     }
 
     // Closing the final pane of the background tab removes the tab from
@@ -5166,7 +5176,7 @@ fn closed_background_tab_dismisses_owned_overlays_after_split_sync() {
     test_support::deliver_window_messages(&mut window, &messages);
     let state = window.render.input_state.lock();
     assert!(state.tab_context_menu.is_none());
-    assert!(state.window_picker.is_none());
+    assert!(state.modals.window_picker().is_none());
 }
 
 #[cfg(all(test, unix))]
@@ -5502,7 +5512,7 @@ fn split_actions_create_navigate_resize_zoom_break_and_close_panes() {
     assert!(run_local_action(&mut window, Action::ClosePane, bottom));
     renderer.drain_render_events();
     test_support::deliver_window_messages(&mut window, &messages);
-    assert!(window.render.input_state.lock().recording_popup.is_some());
+    assert!(window.render.input_state.lock().modals.recording.is_some());
 
     // Canceling restores `bottom` and keeps recording active.
     assert!(crate::window_host::handle_recording_popup_key(

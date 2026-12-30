@@ -363,6 +363,128 @@ pub(super) enum RecordingPopupKind {
     Close,
 }
 
+pub(crate) struct PaletteViewSlot {
+    pub(crate) overlay: super::command_palette::PaletteOverlay,
+    pub(crate) view: Arc<renderer41::CommandPaletteView>,
+}
+
+#[derive(Default)]
+pub(crate) struct ModalViews {
+    pub(crate) recording: Option<RecordingPopupSlot>,
+    pub(crate) permission: Option<PermissionModal>,
+    pub(crate) palette: Option<PaletteViewSlot>,
+    pub(crate) confirmation: Option<HistoryConfirmationView>,
+    pub(crate) history_deletion: Option<HistoryDeletionSlot>,
+}
+
+impl ModalViews {
+    pub(crate) fn palette_view(
+        &self,
+        overlay: super::command_palette::PaletteOverlay,
+    ) -> Option<&Arc<renderer41::CommandPaletteView>> {
+        self.palette
+            .as_ref()
+            .filter(|slot| slot.overlay == overlay)
+            .map(|slot| &slot.view)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_palette(&self) -> Option<&Arc<renderer41::CommandPaletteView>> {
+        self.palette_view(super::command_palette::PaletteOverlay::Command)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_picker(&self) -> Option<&Arc<renderer41::CommandPaletteView>> {
+        self.palette_view(super::command_palette::PaletteOverlay::WindowPicker)
+    }
+
+    pub(crate) fn invalidate_presentations(&mut self) {
+        if let Some(modal) = self.permission.as_mut() {
+            modal.invalidate_presentation();
+        }
+        if let Some(HistoryDeletionSlot::Open(view)) = self.history_deletion.as_mut() {
+            view.invalidate_presentation();
+        }
+        if let Some(modal) = self.confirmation.as_mut() {
+            modal.invalidate_presentation();
+        }
+        if let Some(modal) = self.recording.as_mut() {
+            modal.invalidate_presentation();
+        }
+    }
+
+    pub(super) fn active_kind(&self) -> Option<ModalInput> {
+        modal_priority(
+            self.permission.is_some(),
+            self.confirmation.is_some(),
+            self.recording.as_ref().map(RecordingPopupSlot::kind),
+            self.palette.as_ref().map(|slot| slot.overlay),
+            self.history_deletion.is_some(),
+        )
+    }
+
+    pub(super) fn active_dialog(&self) -> (Option<ModalInput>, Option<renderer41::Dialog>) {
+        use renderer41::Dialog;
+
+        let active = self.active_kind();
+        let dialog = match active {
+            Some(ModalInput::Permission) => self.permission.clone().map(Dialog::Permission),
+            Some(ModalInput::Confirmation) => self.confirmation.clone().map(Dialog::Confirmation),
+            Some(ModalInput::WindowPicker | ModalInput::CommandPalette) => self
+                .palette
+                .as_ref()
+                .map(|slot| Dialog::Palette(Arc::clone(&slot.view))),
+            Some(ModalInput::HistoryDeletion) => match &self.history_deletion {
+                Some(HistoryDeletionSlot::Open(view)) => {
+                    Some(Dialog::HistoryDeletion(view.clone()))
+                }
+                _ => None,
+            },
+            Some(ModalInput::Recording) => self
+                .recording
+                .as_ref()
+                .map(|slot| Dialog::Recording(slot.view().clone())),
+            None => None,
+        };
+        (active, dialog)
+    }
+
+    pub(super) fn opens_slot(
+        &self,
+        update: &super::modals::ModalViewUpdate,
+    ) -> bool {
+        use super::modals::ModalViewUpdate;
+
+        match update {
+            ModalViewUpdate::Confirmation(view) => view.is_some() && self.confirmation.is_none(),
+            ModalViewUpdate::HistoryDeletion(view) => {
+                view.is_some() && self.history_deletion.is_none()
+            }
+            ModalViewUpdate::Permission(view) => view.is_some() && self.permission.is_none(),
+            ModalViewUpdate::Recording(view) => view.is_some() && self.recording.is_none(),
+            ModalViewUpdate::Palette(Some(slot)) => {
+                self.palette.as_ref().map(|current| current.overlay) != Some(slot.overlay)
+            }
+            ModalViewUpdate::Palette(None) => false,
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        update: super::modals::ModalViewUpdate,
+    ) {
+        use super::modals::ModalViewUpdate;
+
+        match update {
+            ModalViewUpdate::Confirmation(view) => self.confirmation = view,
+            ModalViewUpdate::HistoryDeletion(view) => self.history_deletion = view,
+            ModalViewUpdate::Permission(view) => self.permission = view,
+            ModalViewUpdate::Recording(view) => self.recording = view,
+            ModalViewUpdate::Palette(view) => self.palette = view,
+        }
+    }
+}
+
 impl RecordingPopupSlot {
     pub(super) fn kind(&self) -> RecordingPopupKind {
         match self {
@@ -445,12 +567,7 @@ pub(crate) struct InputState {
     pub(crate) url_hover_modifiers: UrlHoverModifiers,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
     pub(crate) gutter_popup: Option<renderer41::GutterPopup>,
-    pub(crate) recording_popup: Option<RecordingPopupSlot>,
-    pub(crate) permission_modal: Option<PermissionModal>,
-    pub(crate) command_palette: Option<Arc<renderer41::CommandPaletteView>>,
-    pub(crate) window_picker: Option<Arc<renderer41::CommandPaletteView>>,
-    pub(crate) history_confirmation: Option<HistoryConfirmationView>,
-    pub(crate) history_deletion: Option<HistoryDeletionSlot>,
+    pub(crate) modals: ModalViews,
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
     pub(crate) pending_bell: Option<ViewId>,
@@ -493,54 +610,15 @@ impl InputState {
     }
 
     pub(crate) fn invalidate_consent_presentations(&mut self) {
-        if let Some(modal) = self.permission_modal.as_mut() {
-            modal.invalidate_presentation();
-        }
-        if let Some(HistoryDeletionSlot::Open(view)) = self.history_deletion.as_mut() {
-            view.invalidate_presentation();
-        }
-        if let Some(modal) = self.history_confirmation.as_mut() {
-            modal.invalidate_presentation();
-        }
-        if let Some(modal) = self.recording_popup.as_mut() {
-            modal.invalidate_presentation();
-        }
+        self.modals.invalidate_presentations();
     }
 
     fn rendered_modal(&self) -> Option<ModalInput> {
-        modal_priority(
-            self.permission_modal.is_some(),
-            self.history_confirmation.is_some(),
-            self.recording_popup.as_ref().map(RecordingPopupSlot::kind),
-            self.window_picker.is_some(),
-            self.command_palette.is_some(),
-            self.history_deletion.is_some(),
-        )
+        self.modals.active_kind()
     }
 
     pub(crate) fn overlays(&self) -> renderer41::Overlays {
-        use renderer41::Dialog;
-
-        let active = self.rendered_modal();
-        let dialog = match active {
-            Some(ModalInput::Permission) => self.permission_modal.clone().map(Dialog::Permission),
-            Some(ModalInput::Confirmation) => {
-                self.history_confirmation.clone().map(Dialog::Confirmation)
-            }
-            Some(ModalInput::WindowPicker) => self.window_picker.clone().map(Dialog::Palette),
-            Some(ModalInput::CommandPalette) => self.command_palette.clone().map(Dialog::Palette),
-            Some(ModalInput::HistoryDeletion) => match &self.history_deletion {
-                Some(HistoryDeletionSlot::Open(view)) => {
-                    Some(Dialog::HistoryDeletion(view.clone()))
-                }
-                _ => None,
-            },
-            Some(ModalInput::Recording) => self
-                .recording_popup
-                .as_ref()
-                .map(|slot| Dialog::Recording(slot.view().clone())),
-            None => None,
-        };
+        let (active, dialog) = self.modals.active_dialog();
         renderer41::Overlays {
             dialog,
             toast: self.toast.as_ref().map(|toast| renderer41::Toast {
@@ -947,16 +1025,136 @@ pub(crate) struct WindowMetrics {
     pub(crate) new_tab_text: SmolStr,
 }
 
+pub(crate) enum PaletteModal {
+    Command(super::command_palette::CommandPaletteState),
+    WindowPicker(super::window_picker::WindowPicker),
+}
+
+impl PaletteModal {
+    pub(super) fn overlay(&self) -> super::command_palette::PaletteOverlay {
+        match self {
+            Self::Command(_) => super::command_palette::PaletteOverlay::Command,
+            Self::WindowPicker(_) => super::command_palette::PaletteOverlay::WindowPicker,
+        }
+    }
+
+    pub(super) fn render_slot(&self) -> PaletteViewSlot {
+        let view = match self {
+            Self::Command(palette) => palette.render_view(),
+            Self::WindowPicker(picker) => picker.render_view(),
+        };
+        PaletteViewSlot {
+            overlay: self.overlay(),
+            view: Arc::new(view),
+        }
+    }
+}
+
+#[derive(Default)]
+enum HistoryDeletionPhase {
+    #[default]
+    Closed,
+    Opening,
+    Open(Box<super::history_deletion::HistoryDeletionState>),
+}
+
+#[derive(Default)]
+pub(crate) struct HistoryDeletionRuntime {
+    generation: u64,
+    phase: HistoryDeletionPhase,
+    pub(super) filter_in_flight: Option<u64>,
+    pub(super) filter_scorer: Option<super::fuzzy::FuzzyScorer>,
+}
+
+impl HistoryDeletionRuntime {
+    pub(super) fn render_slot(&self) -> Option<HistoryDeletionSlot> {
+        match &self.phase {
+            HistoryDeletionPhase::Closed => None,
+            HistoryDeletionPhase::Opening => Some(HistoryDeletionSlot::Opening),
+            HistoryDeletionPhase::Open(state) => {
+                Some(HistoryDeletionSlot::Open(state.render_view()))
+            }
+        }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self.phase, HistoryDeletionPhase::Closed)
+    }
+
+    pub(super) fn is_opening(&self) -> bool {
+        matches!(self.phase, HistoryDeletionPhase::Opening)
+    }
+
+    pub(super) fn is_opening_generation(
+        &self,
+        generation: u64,
+    ) -> bool {
+        self.is_opening() && self.generation == generation
+    }
+
+    pub(crate) fn state(&self) -> Option<&super::history_deletion::HistoryDeletionState> {
+        match &self.phase {
+            HistoryDeletionPhase::Open(state) => Some(state),
+            HistoryDeletionPhase::Closed | HistoryDeletionPhase::Opening => None,
+        }
+    }
+
+    pub(crate) fn state_mut(
+        &mut self
+    ) -> Option<&mut super::history_deletion::HistoryDeletionState> {
+        match &mut self.phase {
+            HistoryDeletionPhase::Open(state) => Some(state),
+            HistoryDeletionPhase::Closed | HistoryDeletionPhase::Opening => None,
+        }
+    }
+
+    pub(crate) fn invalidate_lookup(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub(super) fn begin_opening(&mut self) -> u64 {
+        let generation = self.invalidate_lookup();
+        self.phase = HistoryDeletionPhase::Opening;
+        generation
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        state: super::history_deletion::HistoryDeletionState,
+    ) {
+        self.phase = HistoryDeletionPhase::Open(Box::new(state));
+    }
+
+    pub(super) fn close(&mut self) {
+        self.phase = HistoryDeletionPhase::Closed;
+    }
+
+    pub(super) fn cancel_opening(&mut self) -> bool {
+        if self.is_opening() {
+            self.phase = HistoryDeletionPhase::Closed;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_state(&mut self) -> Option<super::history_deletion::HistoryDeletionState> {
+        match std::mem::take(&mut self.phase) {
+            HistoryDeletionPhase::Open(state) => Some(*state),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ModalRuntime {
-    pub(in crate::window_host) history_lookup_generation: u64,
-    pub(super) history_deletion: Option<super::history_deletion::HistoryDeletionState>,
-    pub(super) history_deletion_opening: bool,
-    pub(super) recording_popup: Option<RecordingPopupKind>,
-    pub(crate) command_palette: Option<super::command_palette::CommandPaletteState>,
-    pub(super) window_picker: Option<super::window_picker::WindowPicker>,
-    pub(super) history_filter_in_flight: Option<u64>,
-    pub(super) history_filter_scorer: Option<super::fuzzy::FuzzyScorer>,
+    pub(crate) history_deletion: HistoryDeletionRuntime,
+    pub(crate) palette: Option<PaletteModal>,
     pub(crate) recording: super::recording::RecordingModalState,
     pub(crate) permissions: super::permissions::PermissionQueue,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
@@ -976,25 +1174,78 @@ impl ModalRuntime {
         modal_priority(
             self.permissions.active().is_some(),
             self.confirmation.is_some(),
-            self.recording_popup,
-            self.window_picker.is_some(),
-            self.command_palette.is_some(),
-            self.history_deletion_opening || self.history_deletion.is_some(),
+            self.recording.popup_kind(),
+            self.palette.as_ref().map(PaletteModal::overlay),
+            self.history_deletion.is_active(),
         )
+    }
+
+    pub(crate) fn command_palette(&self) -> Option<&super::command_palette::CommandPaletteState> {
+        match &self.palette {
+            Some(PaletteModal::Command(palette)) => Some(palette),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn command_palette_mut(
+        &mut self
+    ) -> Option<&mut super::command_palette::CommandPaletteState> {
+        match &mut self.palette {
+            Some(PaletteModal::Command(palette)) => Some(palette),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_command_palette(
+        &mut self
+    ) -> Option<super::command_palette::CommandPaletteState> {
+        match self.palette.take() {
+            Some(PaletteModal::Command(palette)) => Some(palette),
+            other => {
+                self.palette = other;
+                None
+            }
+        }
+    }
+
+    pub(super) fn window_picker(&self) -> Option<&super::window_picker::WindowPicker> {
+        match &self.palette {
+            Some(PaletteModal::WindowPicker(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+
+    pub(super) fn window_picker_mut(&mut self) -> Option<&mut super::window_picker::WindowPicker> {
+        match &mut self.palette {
+            Some(PaletteModal::WindowPicker(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_window_picker(&mut self) -> Option<super::window_picker::WindowPicker> {
+        match self.palette.take() {
+            Some(PaletteModal::WindowPicker(picker)) => Some(picker),
+            other => {
+                self.palette = other;
+                None
+            }
+        }
     }
 
     pub(super) fn remove_tab_picker(
         &mut self,
         tab_id: TabId,
     ) -> bool {
-        self.window_picker
-            .take_if(|picker| picker.tab_id() == tab_id)
+        self.palette
+            .take_if(|modal| {
+                matches!(modal, PaletteModal::WindowPicker(picker) if picker.tab_id() == tab_id)
+            })
             .is_some()
     }
 
     pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
-        self.history_lookup_generation = self.history_lookup_generation.wrapping_add(1);
-        self.history_lookup_generation
+        self.history_deletion.invalidate_lookup()
     }
 }
 
@@ -1019,8 +1270,7 @@ fn modal_priority(
     permission: bool,
     confirmation: bool,
     recording: Option<RecordingPopupKind>,
-    picker: bool,
-    palette: bool,
+    palette: Option<super::command_palette::PaletteOverlay>,
     history: bool,
 ) -> Option<ModalInput> {
     if permission {
@@ -1029,10 +1279,8 @@ fn modal_priority(
         Some(ModalInput::Confirmation)
     } else if recording == Some(RecordingPopupKind::Close) {
         Some(ModalInput::Recording)
-    } else if picker {
-        Some(ModalInput::WindowPicker)
-    } else if palette {
-        Some(ModalInput::CommandPalette)
+    } else if let Some(overlay) = palette {
+        Some(overlay.modal_input())
     } else if history {
         Some(ModalInput::HistoryDeletion)
     } else {
@@ -1159,14 +1407,19 @@ mod tests {
         use renderer41::Dialog;
 
         let (mut host, _) = super::super::headless_host();
-        super::super::window_picker::open_window_picker(&mut host, TabId(1), Vec::new());
         let recording = RecordingPopupView::new(vec!["Save recording?".into()]);
         let confirmation = HistoryConfirmationView::new(
             "Close 2 terminal sessions?".into(),
             "Enter closes this window and its sessions. Escape cancels.".into(),
         );
+        host.modals.recording = super::super::recording::RecordingModalState::PendingStart {
+            tab_id: ViewId(1),
+            path: PathBuf::new(),
+        };
         host.set_recording_popup_view(RecordingPopupSlot::Start(recording.clone()));
-        host.modals.history_deletion = Some(super::super::history_deletion_view(Vec::new()));
+        host.modals
+            .history_deletion
+            .open(super::super::history_deletion_view(Vec::new()));
         crate::window_host::history_actions::publish_history_deletion(&mut host);
         crate::window_host::command_palette::open_command_palette(&mut host);
         host.modals.confirmation = Some(Confirmation::CloseWindow(vec![ViewId(1), ViewId(2)]));
@@ -1214,20 +1467,18 @@ mod tests {
         host.modals.confirmation = None;
         host.set_history_confirmation_view(None);
 
-        assert_eq!(modal_input_owner(&host), Some(ModalInput::WindowPicker));
-        assert!(matches!(
-            overlays(&host).dialog,
-            Some(Dialog::Palette(view)) if !view.show_cursor
-        ));
-        host.modals.window_picker = None;
-        host.dismiss_window_picker_view();
-
         assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
         assert!(matches!(
             overlays(&host).dialog,
             Some(Dialog::Palette(view)) if view.show_cursor
         ));
-        host.dismiss_command_palette();
+        super::super::window_picker::open_window_picker(&mut host, TabId(1), Vec::new());
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::WindowPicker));
+        assert!(matches!(
+            overlays(&host).dialog,
+            Some(Dialog::Palette(view)) if !view.show_cursor
+        ));
+        host.dismiss_palette();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
         assert!(matches!(
@@ -1238,7 +1489,7 @@ mod tests {
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Recording));
         assert!(matches!(overlays(&host).dialog, Some(Dialog::Recording(_))));
-        host.dismiss_recording_view();
+        super::super::recording::dismiss_recording_popup(&mut host);
 
         assert_eq!(modal_input_owner(&host), None);
         assert!(overlays(&host).dialog.is_none());
@@ -1260,19 +1511,19 @@ mod tests {
         assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
         assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));
 
-        state.recording_popup = Some(RecordingPopupSlot::Start(RecordingPopupView::new(vec![])));
+        state.modals.recording = Some(RecordingPopupSlot::Start(RecordingPopupView::new(vec![])));
         assert_eq!(state.tab_bar_hover(), None);
         assert_eq!(state.overlays().image_hover_pointer, None);
         state.hovered_tab_bar_button = Some(renderer41::TabBarHover::Close);
         assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Close));
 
-        state.recording_popup = None;
+        state.modals.recording = None;
         state.hovered_tab_bar_button = Some(renderer41::TabBarHover::Tab(0));
         assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
-        state.permission_modal = Some(PermissionModal::new("test".into()));
+        state.modals.permission = Some(PermissionModal::new("test".into()));
         assert_eq!(state.tab_bar_hover(), None);
 
-        state.permission_modal = None;
+        state.modals.permission = None;
         state.preedit = Some(PreeditState {
             text: "abc".into(),
             cursor: None,

@@ -9,6 +9,8 @@ use super::command_palette::PaletteClick;
 use super::command_palette::PaletteOverlay;
 use super::command_palette::palette_can_accept;
 use super::command_palette::palette_click;
+use super::command_palette::wrap_index;
+use super::state::PaletteModal;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowLifecycleEvent;
 
@@ -45,43 +47,43 @@ pub(crate) fn open_window_picker(
     id: TabId,
     windows: Vec<(WindowAddress, String)>,
 ) {
-    host.modals.command_palette = None;
-    host.modals.window_picker = Some(WindowPicker {
+    host.modals.palette = Some(PaletteModal::WindowPicker(WindowPicker {
         id,
         windows,
         selected: 0,
-    });
+    }));
     publish_window_picker(host);
 }
 
 pub(super) fn publish_window_picker(host: &mut WindowHost) {
-    host.sync_window_picker_view();
+    host.sync_palette_view();
 }
 
 pub(crate) fn handle_window_picker_key(
     host: &mut WindowHost,
     key: &Key,
 ) -> bool {
-    let Some(picker) = host.modals.window_picker.as_ref() else {
+    let Some(picker) = host.modals.window_picker() else {
         return false;
     };
     match key {
         Key::Named(NamedKey::Escape) => finish_window_picker(host, None),
         Key::Named(NamedKey::Enter) => {
+            let selected = picker.selected;
             if palette_can_accept(host, PaletteOverlay::WindowPicker) {
-                finish_window_picker(host, Some(picker.selected));
+                finish_window_picker(host, Some(selected));
             }
         }
         Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)
-            if let Some(picker) = host.modals.window_picker.as_mut()
+            if let Some(picker) = host.modals.window_picker_mut()
                 && picker.windows.len() > 1 =>
         {
-            let step = if *key == Key::Named(NamedKey::ArrowUp) {
-                picker.windows.len() - 1
+            let delta = if *key == Key::Named(NamedKey::ArrowUp) {
+                -1
             } else {
                 1
             };
-            picker.selected = (picker.selected + step) % picker.windows.len();
+            picker.selected = wrap_index(picker.selected, picker.windows.len(), delta);
             publish_window_picker(host);
         }
         _ => {}
@@ -94,7 +96,7 @@ pub(crate) fn handle_window_picker_mouse(
     pressed: bool,
     button: MouseButton,
 ) -> bool {
-    let Some(picker) = host.modals.window_picker.as_ref() else {
+    let Some(picker) = host.modals.window_picker() else {
         return false;
     };
     let destinations = picker.windows.len();
@@ -114,7 +116,7 @@ fn finish_window_picker(
     host: &mut WindowHost,
     selected: Option<usize>,
 ) {
-    let Some(picker) = host.modals.window_picker.take() else {
+    let Some(picker) = host.modals.take_window_picker() else {
         return;
     };
     if let Some(&(window, _)) = selected.and_then(|selected| picker.windows.get(selected)) {
@@ -128,7 +130,7 @@ fn finish_window_picker(
                 },
             ));
     }
-    host.dismiss_window_picker_view();
+    host.dismiss_palette();
 }
 
 #[cfg(test)]
@@ -146,7 +148,14 @@ fn enter_only_moves_the_tab_when_a_destination_is_visible() {
         &mut host,
         &Key::Named(NamedKey::Enter)
     ));
-    assert!(host.render.input_state.lock().window_picker.is_some());
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .modals
+            .window_picker()
+            .is_some()
+    );
     assert!(events.try_recv().is_err());
     host.metrics.window_size.1 += 16;
     assert!(handle_window_picker_key(
@@ -185,13 +194,20 @@ fn outside_click_dismisses_the_picker_even_without_destinations() {
         handle_cursor_moved(&mut host, 180.0, row - 16.0, false);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        assert!(host.modals.window_picker.is_some());
+        assert!(host.modals.window_picker().is_some());
         assert!(events.try_recv().is_err());
 
         handle_cursor_moved(&mut host, 5.0, row, false);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert!(host.modals.window_picker.is_none());
-        assert!(host.render.input_state.lock().window_picker.is_none());
+        assert!(host.modals.window_picker().is_none());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .window_picker()
+                .is_none()
+        );
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(events.try_recv().is_err());
     }
@@ -239,7 +255,7 @@ fn picker_moves_only_when_a_press_and_release_hit_the_same_row() {
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_cursor_moved(&mut host, 5.0, second, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.modals.window_picker.is_some());
+    assert!(host.modals.window_picker().is_some());
     assert!(events.try_recv().is_err());
 
     handle_cursor_moved(&mut host, 180.0, second, false);

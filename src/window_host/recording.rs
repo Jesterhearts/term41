@@ -16,6 +16,7 @@ use super::ViewId;
 use super::WindowHost;
 use super::modals::advance_pending_modals;
 use super::state::Confirmation;
+use super::state::RecordingPopupKind;
 use super::state::RecordingPopupSlot;
 use super::state::RecordingStart;
 use super::state::TabRecordingClose;
@@ -47,6 +48,14 @@ pub(crate) enum RecordingModalState {
 }
 
 impl RecordingModalState {
+    pub(super) fn popup_kind(&self) -> Option<RecordingPopupKind> {
+        match self {
+            Self::Idle | Self::QuitApproved(_) => None,
+            Self::PendingStart { .. } => Some(RecordingPopupKind::Start),
+            Self::PendingClose(_) | Self::Finishing(_) => Some(RecordingPopupKind::Close),
+        }
+    }
+
     pub(super) fn close_pending(&self) -> bool {
         matches!(self, Self::PendingClose(_) | Self::Finishing(_))
     }
@@ -726,7 +735,7 @@ pub(crate) fn handle_recording_popup_key(
     if *key == Key::Named(NamedKey::Enter) {
         let state = host.render.input_state.lock();
         let geometry = super::consent_geometry(&state, host.metrics.window_size);
-        if !state.recording_popup.as_ref().is_some_and(|slot| {
+        if !state.modals.recording.as_ref().is_some_and(|slot| {
             slot.view()
                 .was_presented_at(geometry, state.gutter_width as f32)
         }) {
@@ -812,7 +821,7 @@ mod tests {
             Ok(RenderEvent::QuitRecordingsApproved)
         ));
         assert!(host.input.endpoints[&id].recording_start == RecordingStart::Preparing);
-        assert!(host.render.input_state.lock().recording_popup.is_none());
+        assert!(host.render.input_state.lock().modals.recording.is_none());
         assert!(actions.try_recv().is_err());
 
         finalize_quit_recordings(&mut host, vec![id]);
@@ -869,7 +878,7 @@ mod tests {
                 Ok(RenderEvent::QuitRecordingsApproved)
             ));
             assert!(recorder.is_capturing());
-            assert!(host.render.input_state.lock().recording_popup.is_none());
+            assert!(host.render.input_state.lock().modals.recording.is_none());
 
             // The recording tab exits while another window is being reviewed.
             recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
@@ -887,7 +896,7 @@ mod tests {
             if delivered_before_commit {
                 let result = result.take().unwrap();
                 settle_close_recording(&mut host, &result, &result.summary_message());
-                assert!(host.render.input_state.lock().recording_popup.is_none());
+                assert!(host.render.input_state.lock().modals.recording.is_none());
             }
 
             host.handle_message(WindowMessage::Close(CloseMessage::FinalizeQuitRecordings(
@@ -903,7 +912,8 @@ mod tests {
                 host.render
                     .input_state
                     .lock()
-                    .recording_popup
+                    .modals
+                    .recording
                     .as_ref()
                     .unwrap()
                     .view()
@@ -963,7 +973,7 @@ mod tests {
                 finish_recording_start(&mut host, id, prepared);
                 assert!(!host.input.endpoints[&id].recorder.is_busy());
             }
-            assert!(host.render.input_state.lock().recording_popup.is_none());
+            assert!(host.render.input_state.lock().modals.recording.is_none());
         }
     }
 
@@ -1004,7 +1014,8 @@ mod tests {
             host.render
                 .input_state
                 .lock()
-                .recording_popup
+                .modals
+                .recording
                 .as_ref()
                 .unwrap()
                 .view()
@@ -1186,7 +1197,8 @@ mod tests {
             host.render
                 .input_state
                 .lock()
-                .recording_popup
+                .modals
+                .recording
                 .as_ref()
                 .unwrap()
                 .view()
@@ -1228,7 +1240,7 @@ mod tests {
             PermissionRequest::OpenLink("https://example.com".into()),
         );
         assert_eq!(host.modals.permissions.queued().len(), 1);
-        assert!(host.render.input_state.lock().permission_modal.is_none());
+        assert!(host.render.input_state.lock().modals.permission.is_none());
 
         acknowledge_recording_prompt(&host);
         assert!(handle_recording_popup_key(
@@ -1239,7 +1251,7 @@ mod tests {
             actions.try_recv(),
             Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id]
         ));
-        assert!(host.render.input_state.lock().permission_modal.is_none());
+        assert!(host.render.input_state.lock().modals.permission.is_none());
         assert!(host.modals.permissions.active().is_none());
         assert_eq!(host.modals.permissions.queued().len(), 1);
 
@@ -1248,7 +1260,7 @@ mod tests {
             closed_tab: None,
         }))
         .unwrap();
-        assert!(host.render.input_state.lock().permission_modal.is_none());
+        assert!(host.render.input_state.lock().modals.permission.is_none());
         assert!(host.modals.permissions.queued().is_empty());
     }
 
@@ -1342,7 +1354,7 @@ mod tests {
 
     fn acknowledge_recording_prompt(host: &WindowHost) {
         let state = host.render.input_state.lock();
-        let view = state.recording_popup.as_ref().unwrap().view();
+        let view = state.modals.recording.as_ref().unwrap().view();
         let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
         let gutter = state.gutter_width as f32;
         view.acknowledge_if_readable(geometry, gutter, std::time::Instant::now());
@@ -1387,7 +1399,8 @@ mod tests {
                 host.render
                     .input_state
                     .lock()
-                    .recording_popup
+                    .modals
+                    .recording
                     .as_ref()
                     .unwrap()
                     .view()
@@ -1465,7 +1478,8 @@ mod tests {
             host.render
                 .input_state
                 .lock()
-                .recording_popup
+                .modals
+                .recording
                 .as_ref()
                 .unwrap()
                 .view()
@@ -1586,7 +1600,7 @@ mod tests {
                 Ok(RenderEvent::CancelWindowClose)
             ));
             assert!(!host.input.closing_tabs.contains(&id));
-            assert!(host.render.input_state.lock().recording_popup.is_none());
+            assert!(host.render.input_state.lock().modals.recording.is_none());
             assert!(recorder.is_capturing());
             recorder.write_chunk(b"after");
 
@@ -1595,7 +1609,8 @@ mod tests {
                 let state = host.render.input_state.lock();
                 let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
                 state
-                    .recording_popup
+                    .modals
+                    .recording
                     .as_ref()
                     .unwrap()
                     .view()
@@ -1657,7 +1672,8 @@ mod tests {
             host.render
                 .input_state
                 .lock()
-                .recording_popup
+                .modals
+                .recording
                 .clone()
                 .unwrap()
                 .view()
@@ -1739,7 +1755,7 @@ mod tests {
                 actions.try_recv(),
                 Ok(RenderEvent::CloseWindowAfterRecordings(closed)) if closed == tabs
             ));
-            assert!(host.render.input_state.lock().recording_popup.is_none());
+            assert!(host.render.input_state.lock().modals.recording.is_none());
         }
     }
 }

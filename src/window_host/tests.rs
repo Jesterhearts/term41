@@ -238,7 +238,7 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     };
     let query = |host: &mut WindowHost, text: &str| {
         update_command_palette_query(host, |query| *query = text.into());
-        host.modals.command_palette.as_ref().unwrap().items[0].action
+        host.modals.command_palette().unwrap().items[0].action
     };
     open_command_palette(&mut host);
     assert_eq!(
@@ -280,7 +280,7 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     tap(&mut host, NamedKey::Escape, KeyCode::Escape);
     renderer.drain_render_events();
     deliver_window_messages(&mut host, &messages);
-    assert!(host.render.input_state.lock().recording_popup.is_none());
+    assert!(host.render.input_state.lock().modals.recording.is_none());
     assert!(recorder.is_capturing());
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
 
@@ -340,8 +340,7 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     let entries = history41::all_commands(&store).unwrap();
     assert_eq!(entries.len(), 1);
     let preview = super::history_deletion::history_deletion_preview(&store).unwrap();
-    host.set_history_deletion_view(Some(super::state::HistoryDeletionSlot::Opening));
-    let stale = host.modals.invalidate_history_lookup();
+    let stale = host.begin_history_deletion_opening();
     open_command_palette(&mut host);
     host.handle_message(WindowMessage::Command(CommandMessage::AllHistoryLoaded(
         stale,
@@ -354,13 +353,12 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
             state.overlays().dialog,
             Some(renderer41::Dialog::Palette(_))
         ));
-        assert!(state.history_deletion.is_none());
+        assert!(state.modals.history_deletion.is_none());
     }
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
 
     close_command_palette(&mut host);
-    host.set_history_deletion_view(Some(super::state::HistoryDeletionSlot::Opening));
-    let current = host.modals.invalidate_history_lookup();
+    let current = host.begin_history_deletion_opening();
     host.handle_message(WindowMessage::Command(CommandMessage::AllHistoryLoaded(
         current,
         Ok(preview),
@@ -1157,7 +1155,7 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
         assert!(endpoint.recording_start == super::state::RecordingStart::Idle);
         assert!(!endpoint.recorder.is_busy());
     }
-    assert!(host.render.input_state.lock().recording_popup.is_none());
+    assert!(host.render.input_state.lock().modals.recording.is_none());
 }
 
 #[cfg(unix)]
@@ -1554,7 +1552,7 @@ fn ctrl_click_routes_full_osc8_url_to_permission_review() {
         Some(PermissionRequest::OpenLink(link)) if link == &url)
     );
     let state = host.render.input_state.lock();
-    let modal = state.permission_modal.as_ref().unwrap();
+    let modal = state.modals.permission.as_ref().unwrap();
     assert_eq!(
         modal.feature(),
         format!("Tab 1: Open link in browser\n{url}")
@@ -2055,7 +2053,7 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
     // Ctrl+clicking inside the completion popup must not request link open.
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().permission_modal.is_none());
+    assert!(host.render.input_state.lock().modals.permission.is_none());
 
     // Hovering and Ctrl+clicking the uncovered portion of the URL still works.
     handle_cursor_moved(&mut host, uncovered_x, url_y, false);
@@ -2099,12 +2097,12 @@ fn command_completion_popup_blocks_url_hover_and_ctrl_click() {
     });
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().permission_modal.is_none());
+    assert!(host.render.input_state.lock().modals.permission.is_none());
     host.render.input_state.lock().preedit = None;
 
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().permission_modal.is_some());
+    assert!(host.render.input_state.lock().modals.permission.is_some());
 }
 
 #[cfg(unix)]
@@ -2192,7 +2190,7 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
     }
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().permission_modal.is_none());
+    assert!(host.render.input_state.lock().modals.permission.is_none());
 
     // Hover and Ctrl+click on the uncovered tail of the URL still work.
     handle_cursor_moved(&mut host, uncovered_x, row0_y, false);
@@ -2229,5 +2227,5 @@ fn foreground_image_blocks_url_hover_and_ctrl_click() {
     }
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    assert!(host.render.input_state.lock().permission_modal.is_some());
+    assert!(host.render.input_state.lock().modals.permission.is_some());
 }

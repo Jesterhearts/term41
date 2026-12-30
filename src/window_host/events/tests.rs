@@ -89,18 +89,18 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     .unwrap();
     assert!(host.render.input_state.lock().gutter_popup.is_some());
     assert!(host.render.input_state.lock().preedit.is_some());
-    assert!(host.render.input_state.lock().recording_popup.is_some());
+    assert!(host.render.input_state.lock().modals.recording.is_some());
     assert!(host.input.endpoints[&tab].terminal.lock().has_selection());
 
     let endpoint = host.take_input_endpoint(tab, None).unwrap();
 
     assert!(!endpoint.terminal.lock().has_selection());
     assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
-    assert!(host.render.input_state.lock().recording_popup.is_none());
+    assert!(host.render.input_state.lock().modals.recording.is_none());
     let state = host.render.input_state.lock();
     assert!(state.gutter_popup.is_none());
     assert!(state.preedit.is_none());
-    assert!(state.recording_popup.is_none());
+    assert!(state.modals.recording.is_none());
     assert_eq!(
         host.keyboard.local_keys,
         [
@@ -127,7 +127,7 @@ fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
         let mut state = host.render.input_state.lock();
         let mut permission = PermissionModal::new("Clipboard access".into());
         permission.hovered = Some(PermissionChoice::Deny);
-        state.permission_modal = Some(permission);
+        state.modals.permission = Some(permission);
         state.tab_context_menu = Some(TabContextMenu {
             tab_id,
             x: 0.0,
@@ -151,7 +151,7 @@ fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
     );
 
     let state = host.render.input_state.lock();
-    assert_eq!(state.permission_modal.as_ref().unwrap().hovered, None);
+    assert_eq!(state.modals.permission.as_ref().unwrap().hovered, None);
     assert_eq!(state.tab_context_menu.as_ref().unwrap().hovered_item, None);
     assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, None);
 }
@@ -285,7 +285,7 @@ mod ime_tests {
         {
             let state = host.render.input_state.lock();
             let geometry = consent_geometry(&state, host.metrics.window_size);
-            let modal = state.history_confirmation.as_ref().unwrap();
+            let modal = state.modals.confirmation.as_ref().unwrap();
             modal.acknowledge_if_readable(geometry, Instant::now());
             assert!(modal.was_presented_at(geometry));
         }
@@ -304,13 +304,7 @@ mod ime_tests {
         assert!(actions.try_iter().any(
             |event| matches!(event, RenderEvent::SpawnNewTab { focus_request: next, .. } if next != focus_request)
         ));
-        assert!(
-            host.render
-                .input_state
-                .lock()
-                .history_confirmation
-                .is_some()
-        );
+        assert!(host.render.input_state.lock().modals.confirmation.is_some());
         assert_eq!(
             capture_pty_input(
                 &mut host.input.endpoints.get_mut(&tab).unwrap().writer,
@@ -513,7 +507,9 @@ mod ime_tests {
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
-        host.modals.history_deletion = Some(history_deletion_view(Vec::new()));
+        host.modals
+            .history_deletion
+            .open(history_deletion_view(Vec::new()));
         crate::window_host::history_actions::publish_history_deletion(&mut host);
 
         let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
@@ -531,15 +527,15 @@ mod ime_tests {
                 overlays.dialog,
                 Some(Dialog::Palette(view)) if view.query.is_empty()
             ));
-            assert!(state.history_deletion.is_some());
+            assert!(state.modals.history_deletion.is_some());
         }
         host.handle_window_event(commit(), false);
         assert_eq!(
             host.render
                 .input_state
                 .lock()
-                .command_palette
-                .as_ref()
+                .modals
+                .command_palette()
                 .unwrap()
                 .query,
             "界"
@@ -569,7 +565,7 @@ mod ime_tests {
         assert!(
             host.modals
                 .history_deletion
-                .as_ref()
+                .state()
                 .unwrap()
                 .query()
                 .is_empty()
@@ -1058,7 +1054,14 @@ fn a_queued_new_tab_shortcut_does_not_open_a_tab_over_the_palette() {
 
     assert!(host.input.pending_tab_focus.is_none());
     assert!(events.try_recv().is_err());
-    assert!(host.render.input_state.lock().command_palette.is_some());
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .modals
+            .command_palette()
+            .is_some()
+    );
 
     host.replay_pending_tab_events(vec![NewTabEvent::OpenFromActiveTab], true);
     assert!(matches!(
@@ -1190,7 +1193,7 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
     .unwrap();
     {
         let state = host.render.input_state.lock();
-        assert!(state.window_picker.is_some());
+        assert!(state.modals.window_picker().is_some());
         assert!(state.tab_context_menu.is_some());
     }
     host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove {
@@ -1199,7 +1202,7 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
     }))
     .unwrap();
     let state = host.render.input_state.lock();
-    assert!(state.window_picker.is_none());
+    assert!(state.modals.window_picker().is_none());
     assert!(state.tab_context_menu.is_none());
 }
 

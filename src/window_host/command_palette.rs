@@ -40,10 +40,30 @@ impl CommandPaletteState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PaletteOverlay {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaletteOverlay {
     Command,
     WindowPicker,
+}
+
+impl PaletteOverlay {
+    pub(super) fn modal_input(self) -> super::ModalInput {
+        match self {
+            Self::Command => super::ModalInput::CommandPalette,
+            Self::WindowPicker => super::ModalInput::WindowPicker,
+        }
+    }
+}
+
+pub(super) fn wrap_index(
+    current: usize,
+    len: usize,
+    delta: isize,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (current % len + delta.rem_euclid(len as isize) as usize) % len
 }
 
 pub(crate) struct PalettePress {
@@ -61,10 +81,7 @@ fn palette_view(
     renderer41::card::ConsentGeometry,
 )> {
     let state = host.render.input_state.lock();
-    let view = match overlay {
-        PaletteOverlay::Command => state.command_palette.as_ref(),
-        PaletteOverlay::WindowPicker => state.window_picker.as_ref(),
-    }?;
+    let view = state.modals.palette_view(overlay)?;
     Some((
         Arc::clone(view),
         super::geometry::consent_geometry(&state, host.metrics.window_size),
@@ -282,12 +299,7 @@ pub(crate) fn move_command_palette_selection(
     view: &mut CommandPaletteState,
     delta: isize,
 ) {
-    if view.items.is_empty() {
-        view.selected = 0;
-        return;
-    }
-    let len = view.items.len();
-    view.selected = (view.selected + delta.rem_euclid(len as isize) as usize) % len;
+    view.selected = wrap_index(view.selected, view.items.len(), delta);
 }
 
 pub(crate) fn set_command_palette_query(
@@ -348,23 +360,23 @@ pub(crate) fn command_palette_selected_invocation(
 }
 
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
-    host.modals.command_palette = Some(command_palette_view());
+    host.modals.palette = Some(super::state::PaletteModal::Command(command_palette_view()));
     publish_command_palette(host);
 }
 
 pub(crate) fn close_command_palette(host: &mut WindowHost) {
-    host.dismiss_command_palette();
+    host.dismiss_palette();
 }
 
 pub(super) fn publish_command_palette(host: &mut WindowHost) {
-    host.sync_command_palette_view();
+    host.sync_palette_view();
 }
 
 pub(crate) fn move_host_command_palette_selection(
     host: &mut WindowHost,
     delta: isize,
 ) {
-    let Some(palette) = host.modals.command_palette.as_mut() else {
+    let Some(palette) = host.modals.command_palette_mut() else {
         return;
     };
     let selected = palette.selected;
@@ -378,7 +390,7 @@ pub(crate) fn update_command_palette_query(
     host: &mut WindowHost,
     update: impl FnOnce(&mut String),
 ) {
-    let Some(palette) = host.modals.command_palette.as_mut() else {
+    let Some(palette) = host.modals.command_palette_mut() else {
         return;
     };
     let mut query = palette.query.clone();
@@ -390,7 +402,7 @@ pub(crate) fn update_command_palette_query(
 }
 
 pub(crate) fn complete_host_command_palette_selection(host: &mut WindowHost) {
-    let Some(palette) = host.modals.command_palette.as_mut() else {
+    let Some(palette) = host.modals.command_palette_mut() else {
         return;
     };
     let rows_version = Arc::clone(&palette.rows_version);
@@ -404,9 +416,9 @@ pub(crate) fn complete_host_command_palette_selection(host: &mut WindowHost) {
 pub(crate) fn accept_command_palette_selection(
     host: &mut WindowHost
 ) -> Option<CommandPaletteInvocation> {
-    match command_palette_selected_invocation(host.modals.command_palette.as_ref()?)? {
+    match command_palette_selected_invocation(host.modals.command_palette()?)? {
         CommandPaletteAccept::Ready(invocation) => {
-            host.dismiss_command_palette();
+            host.dismiss_palette();
             Some(invocation)
         }
         CommandPaletteAccept::NeedsArgument => {

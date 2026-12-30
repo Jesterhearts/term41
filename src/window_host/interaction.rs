@@ -248,8 +248,8 @@ impl WindowHost {
 
         let gutter = {
             let mut state = self.render.input_state.lock();
-            if close_popups && std::mem::take(&mut self.modals.history_deletion_opening) {
-                state.history_deletion = None;
+            if close_popups && self.modals.history_deletion.cancel_opening() {
+                state.modals.history_deletion = None;
             }
             match scope {
                 InteractionResetScope::ModalOpen => {}
@@ -282,7 +282,7 @@ impl WindowHost {
                     state.hovered_tab_bar_button = None;
                     state.image_hover_pointer = None;
                     state.pointer_in_resize_border = false;
-                    if let Some(modal) = state.permission_modal.as_mut() {
+                    if let Some(modal) = state.modals.permission.as_mut() {
                         modal.hovered = None;
                     }
                     if let Some(menu) = state.tab_context_menu.as_mut() {

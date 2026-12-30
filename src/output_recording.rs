@@ -1057,7 +1057,7 @@ mod tests {
             state.cell_height = 16;
             let finishing = renderer41::RecordingPopup::new(vec!["Finishing recordings".into()]);
             finishing.acknowledge_if_readable(geometry, 0.0, Instant::now());
-            state.recording_popup = Some(crate::window_host::RecordingPopupSlot::Close(finishing));
+            state.modals.recording = Some(crate::window_host::RecordingPopupSlot::Close(finishing));
         }
         crate::window_host::settle_close_recording(&mut host, &result, &result.summary_message());
         let enter = Key::Named(NamedKey::Enter);
@@ -1067,7 +1067,7 @@ mod tests {
         assert!(render_events.try_recv().is_err());
         {
             let state = host.render.input_state.lock();
-            let view = state.recording_popup.as_ref().unwrap().view();
+            let view = state.modals.recording.as_ref().unwrap().view();
             view.acknowledge_if_readable(geometry, 0.0, Instant::now());
         }
         assert!(crate::window_host::handle_recording_popup_key(

@@ -210,7 +210,7 @@ impl WindowHost {
     }
 
     pub(crate) fn history_ui_active(&self) -> bool {
-        self.modals.history_deletion.is_some()
+        self.modals.history_deletion.state().is_some()
             || super::command_editor_view_open_for_input_tab(
                 &self.render.input_state.lock(),
                 self.input.active_tab,

@@ -12,6 +12,8 @@ use super::interaction::show_toast;
 use super::state::CloseMessage;
 use super::state::Confirmation;
 use super::state::HistoryDeletionSlot;
+use super::state::PaletteModal;
+use super::state::PaletteViewSlot;
 use super::state::PendingCloseConfirmation;
 use super::state::RecordingPopupSlot;
 use crate::renderer::RenderEvent;
@@ -51,7 +53,7 @@ pub(super) fn advance_pending_modals(host: &mut WindowHost) {
     ) && let Some(close) = host.modals.pending_close_confirmation.take_if(|close| {
         // A database refresh can return from deletion consent to the
         // filter. Keep the close queued until that review is dismissed.
-        !close.after_history_review || host.modals.history_deletion.is_none()
+        !close.after_history_review || host.modals.history_deletion.state().is_none()
     }) {
         show_close_window_confirmation(host, close.tabs);
         return;
@@ -111,7 +113,7 @@ pub(super) fn review_limits(host: &mut WindowHost) {
 pub(crate) fn confirm_dialog(host: &mut WindowHost) {
     let visible = {
         let state = host.render.input_state.lock();
-        state.history_confirmation.as_ref().is_some_and(|view| {
+        state.modals.confirmation.as_ref().is_some_and(|view| {
             view.was_presented_at(consent_geometry(&state, host.metrics.window_size))
         })
     };
@@ -161,29 +163,12 @@ pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
     advance_pending_modals(host);
 }
 
-enum ModalViewUpdate {
+pub(super) enum ModalViewUpdate {
     Confirmation(Option<HistoryConfirmationView>),
     HistoryDeletion(Option<HistoryDeletionSlot>),
     Permission(Option<renderer41::PermissionModal>),
     Recording(Option<RecordingPopupSlot>),
-    Palette(Option<Arc<renderer41::CommandPaletteView>>),
-    Picker(Option<Arc<renderer41::CommandPaletteView>>),
-}
-
-impl ModalViewUpdate {
-    fn opens_slot(
-        &self,
-        state: &super::InputState,
-    ) -> bool {
-        match self {
-            Self::Confirmation(view) => view.is_some() && state.history_confirmation.is_none(),
-            Self::HistoryDeletion(view) => view.is_some() && state.history_deletion.is_none(),
-            Self::Permission(view) => view.is_some() && state.permission_modal.is_none(),
-            Self::Recording(view) => view.is_some() && state.recording_popup.is_none(),
-            Self::Palette(view) => view.is_some() && state.command_palette.is_none(),
-            Self::Picker(view) => view.is_some() && state.window_picker.is_none(),
-        }
-    }
+    Palette(Option<PaletteViewSlot>),
 }
 
 impl WindowHost {
@@ -194,33 +179,14 @@ impl WindowHost {
         {
             let input_state = Arc::clone(&self.render.input_state);
             let mut state = input_state.lock();
-            if update.opens_slot(&state) {
+            if state.modals.opens_slot(&update) {
                 drop(state);
                 prepare_modal_open(self);
                 state = input_state.lock();
             } else {
                 super::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             }
-            match update {
-                ModalViewUpdate::Confirmation(view) => state.history_confirmation = view,
-                ModalViewUpdate::HistoryDeletion(view) => {
-                    self.modals.history_deletion_opening =
-                        matches!(view, Some(HistoryDeletionSlot::Opening));
-                    state.history_deletion = view;
-                }
-                ModalViewUpdate::Permission(view) => state.permission_modal = view,
-                ModalViewUpdate::Recording(view) => {
-                    self.modals.recording_popup = view.as_ref().map(RecordingPopupSlot::kind);
-                    state.recording_popup = view;
-                }
-                ModalViewUpdate::Palette(view) => state.command_palette = view,
-                ModalViewUpdate::Picker(view) => {
-                    if self.modals.command_palette.is_none() {
-                        state.command_palette = None;
-                    }
-                    state.window_picker = view;
-                }
-            }
+            state.modals.apply(update);
         }
         self.notify_interaction_changed();
     }
@@ -232,17 +198,23 @@ impl WindowHost {
         self.sync_modal_views(ModalViewUpdate::Confirmation(view));
     }
 
-    pub(super) fn set_history_deletion_view(
-        &mut self,
-        view: Option<HistoryDeletionSlot>,
-    ) {
+    pub(super) fn sync_history_deletion_view(&mut self) {
+        let view = self.modals.history_deletion.render_slot();
         self.sync_modal_views(ModalViewUpdate::HistoryDeletion(view));
+    }
+
+    pub(super) fn begin_history_deletion_opening(&mut self) -> u64 {
+        self.modals.history_deletion.close();
+        self.sync_modal_views(ModalViewUpdate::HistoryDeletion(Some(
+            HistoryDeletionSlot::Opening,
+        )));
+        self.modals.history_deletion.begin_opening()
     }
 
     pub(super) fn dismiss_history_deletion(&mut self) {
         self.modals.invalidate_history_lookup();
-        self.modals.history_deletion = None;
-        self.set_history_deletion_view(None);
+        self.modals.history_deletion.close();
+        self.sync_history_deletion_view();
         advance_pending_modals(self);
     }
 
@@ -269,32 +241,14 @@ impl WindowHost {
         self.sync_modal_views(ModalViewUpdate::Recording(None));
     }
 
-    pub(super) fn sync_command_palette_view(&mut self) {
-        let view = self
-            .modals
-            .command_palette
-            .as_ref()
-            .map(|palette| Arc::new(palette.render_view()));
+    pub(super) fn sync_palette_view(&mut self) {
+        let view = self.modals.palette.as_ref().map(PaletteModal::render_slot);
         self.sync_modal_views(ModalViewUpdate::Palette(view));
     }
 
-    pub(super) fn dismiss_command_palette(&mut self) {
-        self.modals.command_palette = None;
-        self.sync_command_palette_view();
-        advance_pending_modals(self);
-    }
-
-    pub(super) fn sync_window_picker_view(&mut self) {
-        let view = self
-            .modals
-            .window_picker
-            .as_ref()
-            .map(|picker| Arc::new(picker.render_view()));
-        self.sync_modal_views(ModalViewUpdate::Picker(view));
-    }
-
-    pub(super) fn dismiss_window_picker_view(&mut self) {
-        self.sync_window_picker_view();
+    pub(super) fn dismiss_palette(&mut self) {
+        self.modals.palette = None;
+        self.sync_palette_view();
         advance_pending_modals(self);
     }
 }
@@ -342,11 +296,5 @@ fn repeated_window_close_requests_share_one_confirmation() {
     cancel_confirmation(&mut host);
     assert!(host.modals.confirmation.is_none());
     assert!(host.modals.pending_close_confirmation.is_none());
-    assert!(
-        host.render
-            .input_state
-            .lock()
-            .history_confirmation
-            .is_none()
-    );
+    assert!(host.render.input_state.lock().modals.confirmation.is_none());
 }

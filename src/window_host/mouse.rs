@@ -689,12 +689,12 @@ fn handle_palette_mouse(
     let Some(tab) = host.input.active_tab else {
         return;
     };
-    let Some(palette) = host.modals.command_palette.as_mut() else {
+    let Some(palette) = host.modals.command_palette_mut() else {
         return;
     };
     if palette.selected != row {
         palette.selected = row;
-        host.sync_command_palette_view();
+        host.sync_palette_view();
     }
     if let Some(invocation) = super::command_palette::accept_command_palette_selection(host) {
         super::actions::dispatch_action(host, invocation, tab);
@@ -1459,14 +1459,21 @@ mod tests {
             crate::window_host::command_palette::update_command_palette_query(host, |query| {
                 *query = text.to_owned()
             });
-            host.modals.command_palette.as_ref().unwrap().items[0].action
+            host.modals.command_palette().unwrap().items[0].action
         };
         assert_eq!(query(&mut host, "close"), Action::CloseActiveTab);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         assert!(host.mouse.overlay_mouse_press.is_some());
         assert_eq!(query(&mut host, "copy"), Action::Copy);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        assert!(host.render.input_state.lock().command_palette.is_some());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .command_palette()
+                .is_some()
+        );
 
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         host.handle_window_event(
@@ -1476,7 +1483,14 @@ mod tests {
             false,
         );
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        assert!(host.render.input_state.lock().command_palette.is_some());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .command_palette()
+                .is_some()
+        );
 
         let (x, y) = host.mouse.pos;
         handle_cursor_moved(&mut host, x, y, false);
@@ -1484,11 +1498,25 @@ mod tests {
         let (width, height) = host.metrics.window_size;
         host.handle_resize(winit::dpi::PhysicalSize::new(width, height + 1));
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        assert!(host.render.input_state.lock().command_palette.is_some());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .command_palette()
+                .is_some()
+        );
 
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        assert!(host.render.input_state.lock().command_palette.is_none());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .modals
+                .command_palette()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]
@@ -2463,9 +2491,7 @@ mod tests {
         host.mouse.pos = (12.0, 2.0);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        host.set_history_deletion_view(Some(
-            crate::window_host::state::HistoryDeletionSlot::Opening,
-        ));
+        host.begin_history_deletion_opening();
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.dismiss_history_deletion();
         process(b"\x1b[?1000h");

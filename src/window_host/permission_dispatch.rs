@@ -24,7 +24,7 @@ const UNVERIFIED_CLIPBOARD_READ: &str =
 
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
-    state.permission_modal.as_ref().is_some_and(|modal| {
+    state.modals.permission.as_ref().is_some_and(|modal| {
         let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
         modal.approval_ready(geometry, Instant::now())
     })
@@ -57,7 +57,8 @@ pub(super) fn navigate_permission_modal_at(
         let mut state = host.render.input_state.lock();
         let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
         state
-            .permission_modal
+            .modals
+            .permission
             .as_mut()
             .and_then(|view| view.navigate_with_review_progress(geometry, forward, now))
     };
@@ -688,7 +689,7 @@ mod tests {
             if active_tab == id {
                 {
                     let state = host.render.input_state.lock();
-                    let modal = state.permission_modal.as_ref().unwrap();
+                    let modal = state.modals.permission.as_ref().unwrap();
                     assert!(modal.feature().contains("Save incoming file?"));
                     assert!(modal.feature().contains("a.txt (1 byte)"));
                 }

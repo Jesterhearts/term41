@@ -474,7 +474,8 @@ fn raw_paste_with_controls_requires_review_and_defaults_to_deny() {
             .render
             .input_state
             .lock()
-            .permission_modal
+            .modals
+            .permission
             .clone()
             .unwrap();
         assert!(
@@ -584,7 +585,7 @@ fn raw_paste_review_grants_more_time_only_for_new_pages() {
         let state = host.render.input_state.lock();
         let geometry =
             crate::window_host::geometry::consent_geometry(&state, host.metrics.window_size);
-        let view = state.permission_modal.as_ref().unwrap();
+        let view = state.modals.permission.as_ref().unwrap();
         view.acknowledge_if_readable(geometry, at);
         view.layout(geometry).page.unwrap()
     };
@@ -2017,7 +2018,7 @@ fn find_paste_never_reaches_the_child() {
     );
     let mut palette = crate::window_host::command_palette::command_palette_view();
     crate::window_host::command_palette::set_command_palette_query(&mut palette, "Paste".into());
-    host.modals.command_palette = Some(palette);
+    host.modals.palette = Some(crate::window_host::state::PaletteModal::Command(palette));
     crate::window_host::command_palette::publish_command_palette(&mut host);
     press_test_key(
         &mut host,

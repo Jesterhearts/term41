@@ -329,7 +329,7 @@ impl WindowHost {
             self.notify_interaction_changed();
         }
         if picker_closed {
-            self.dismiss_window_picker_view();
+            self.dismiss_palette();
         }
         endpoint
     }

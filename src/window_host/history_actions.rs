@@ -24,29 +24,24 @@ use crate::window_host::interaction::show_toast;
 #[cfg(test)]
 pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
     matches!(
-        render.input_state.lock().history_deletion,
+        render.input_state.lock().modals.history_deletion,
         Some(HistoryDeletionSlot::Open(_))
     )
 }
 
 pub(super) fn history_deletion_is_opening(host: &WindowHost) -> bool {
-    host.modals.history_deletion_opening
+    host.modals.history_deletion.is_opening()
 }
 
 pub(super) fn publish_history_deletion(host: &mut WindowHost) {
-    let view = host
-        .modals
-        .history_deletion
-        .as_ref()
-        .map(|history| HistoryDeletionSlot::Open(history.render_view()));
-    host.set_history_deletion_view(view);
+    host.sync_history_deletion_view();
 }
 
 pub(crate) fn update_history_deletion_query(
     host: &mut WindowHost,
     update: impl FnOnce(&mut String),
 ) {
-    let Some(history) = host.modals.history_deletion.as_mut() else {
+    let Some(history) = host.modals.history_deletion.state_mut() else {
         return;
     };
     let mut query = history.query().to_owned();
@@ -60,7 +55,7 @@ pub(crate) fn update_history_deletion_query(
         HistoryDeletionLoad::Ready | HistoryDeletionLoad::Filtering(_)
     ) {
         let generation = host.modals.invalidate_history_lookup();
-        host.modals.history_deletion.as_mut().unwrap().load =
+        host.modals.history_deletion.state_mut().unwrap().load =
             HistoryDeletionLoad::Filtering(generation);
     }
     start_history_deletion_filter(host);
@@ -70,17 +65,17 @@ pub(crate) fn update_history_deletion_query(
 fn start_history_deletion_filter(host: &mut WindowHost) {
     // Keep only the latest requested query while a job runs. The slot is
     // released by the reply even if the user closes or refreshes the dialog.
-    if host.modals.history_filter_in_flight.is_some() {
+    if host.modals.history_deletion.filter_in_flight.is_some() {
         return;
     }
-    let Some(history) = host.modals.history_deletion.as_mut() else {
+    let Some(history) = host.modals.history_deletion.state_mut() else {
         return;
     };
     let HistoryDeletionLoad::Filtering(generation) = history.load else {
         return;
     };
     let job = HistoryFilterJob::new(history);
-    let scorer = host.modals.history_filter_scorer.take();
+    let scorer = host.modals.history_deletion.filter_scorer.take();
     let proxy = host.render.event_proxy.clone();
     match runtime41::spawn_blocking_owned((job, scorer), move |(job, scorer)| {
         let result = filter_history_deletion(job, scorer);
@@ -88,11 +83,11 @@ fn start_history_deletion_filter(host: &mut WindowHost) {
             CommandMessage::HistoryDeletionFiltered(generation, result),
         ));
     }) {
-        Ok(_) => host.modals.history_filter_in_flight = Some(generation),
+        Ok(_) => host.modals.history_deletion.filter_in_flight = Some(generation),
         Err((error, (_, scorer))) => {
             debug!("could not start history filter: {error}");
-            host.modals.history_filter_scorer = scorer;
-            history.load = HistoryDeletionLoad::Stale;
+            host.modals.history_deletion.filter_scorer = scorer;
+            host.modals.history_deletion.state_mut().unwrap().load = HistoryDeletionLoad::Stale;
             publish_history_deletion(host);
             show_toast(host, "Could not schedule persistent history filtering");
         }
@@ -104,21 +99,21 @@ pub(super) fn finish_history_deletion_filter(
     generation: u64,
     filtered: HistoryFilterResult,
 ) {
-    if host.modals.history_filter_in_flight != Some(generation) {
+    if host.modals.history_deletion.filter_in_flight != Some(generation) {
         return;
     }
-    host.modals.history_filter_in_flight = None;
-    host.modals.history_filter_scorer = filtered.scorer;
+    host.modals.history_deletion.filter_in_flight = None;
+    host.modals.history_deletion.filter_scorer = filtered.scorer;
     if !host
         .modals
         .history_deletion
-        .as_ref()
+        .state()
         .is_some_and(|history| history.load == HistoryDeletionLoad::Filtering(generation))
     {
         start_history_deletion_filter(host);
         return;
     }
-    let history = host.modals.history_deletion.as_mut().unwrap();
+    let history = host.modals.history_deletion.state_mut().unwrap();
     match filtered.matches {
         Ok(matches) => {
             let truncated = matches.truncated;
@@ -153,14 +148,14 @@ pub(crate) fn scroll_host_history_deletion(
     let Some(history) = host
         .modals
         .history_deletion
-        .as_mut()
+        .state_mut()
         .filter(|history| history.load == HistoryDeletionLoad::Ready)
     else {
         return;
     };
     let mut state = host.render.input_state.lock();
     let geometry = super::consent_geometry(&state, host.metrics.window_size);
-    let Some(HistoryDeletionSlot::Open(view)) = state.history_deletion.as_mut() else {
+    let Some(HistoryDeletionSlot::Open(view)) = state.modals.history_deletion.as_mut() else {
         return;
     };
     let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
@@ -225,9 +220,7 @@ pub(crate) fn open_clear_directory_history_confirmation(
 }
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
-    host.modals.history_deletion = None;
-    host.set_history_deletion_view(Some(HistoryDeletionSlot::Opening));
-    let generation = host.modals.invalidate_history_lookup();
+    let generation = host.begin_history_deletion_opening();
     if !queue_history_deletion_load(host, generation) {
         host.dismiss_history_deletion();
         show_toast(host, "Could not schedule persistent history lookup");
@@ -259,12 +252,12 @@ pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
         open_history_deletion(host);
         return;
     }
-    if host.modals.history_deletion.is_none() {
+    if host.modals.history_deletion.state().is_none() {
         return;
     }
     let generation = host.modals.invalidate_history_lookup();
     let queued = queue_history_deletion_load(host, generation);
-    host.modals.history_deletion.as_mut().unwrap().load = if queued {
+    host.modals.history_deletion.state_mut().unwrap().load = if queued {
         HistoryDeletionLoad::Pending(generation)
     } else {
         HistoryDeletionLoad::Stale
@@ -288,7 +281,7 @@ pub(crate) fn show_history_deletion(
     generation: u64,
     loaded: Result<HistoryDeletionPreview, String>,
 ) {
-    if let Some(history) = host.modals.history_deletion.as_mut() {
+    if let Some(history) = host.modals.history_deletion.state_mut() {
         if history.load != HistoryDeletionLoad::Pending(generation) {
             return;
         }
@@ -306,20 +299,24 @@ pub(crate) fn show_history_deletion(
             refreshed.load =
                 HistoryDeletionLoad::Filtering(host.modals.invalidate_history_lookup());
         }
-        host.modals.history_deletion = Some(refreshed);
+        host.modals.history_deletion.open(refreshed);
         start_history_deletion_filter(host);
         publish_history_deletion(host);
         host.notify_interaction_changed();
         return;
     }
-    if !history_deletion_is_opening(host) || generation != host.modals.history_lookup_generation {
+    if !host
+        .modals
+        .history_deletion
+        .is_opening_generation(generation)
+    {
         return;
     }
     match loaded {
         Ok(preview) if !preview.is_empty() => {
             let history = HistoryDeletionState::from(preview);
             let has_older_entries = history.has_older_entries();
-            host.modals.history_deletion = Some(history);
+            host.modals.history_deletion.open(history);
             publish_history_deletion(host);
             if has_older_entries {
                 show_toast(
@@ -397,7 +394,7 @@ fn mutate_history(
 }
 
 pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
-    let Some(view) = host.modals.history_deletion.as_ref() else {
+    let Some(view) = host.modals.history_deletion.state() else {
         return;
     };
     match view.load {
@@ -419,7 +416,7 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
     let (geometry, presented) = {
         let state = host.render.input_state.lock();
         let geometry = super::consent_geometry(&state, host.metrics.window_size);
-        let presented = matches!(&state.history_deletion,
+        let presented = matches!(&state.modals.history_deletion,
             Some(HistoryDeletionSlot::Open(view)) if view.was_presented_at(geometry));
         (geometry, presented)
     };
@@ -454,7 +451,7 @@ pub(super) fn finish_pending_history_filters(
     host: &mut WindowHost,
     events: &std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
 ) {
-    while host.modals.history_filter_in_flight.is_some() {
+    while host.modals.history_deletion.filter_in_flight.is_some() {
         let crate::app_events::AppEvent::Window(
             _,
             message @ WindowMessage::Command(CommandMessage::HistoryDeletionFiltered(..)),
@@ -502,7 +499,7 @@ mod tests {
             state.cell_height = 16;
             state.tab_count = 1;
         }
-        host.modals.history_deletion = Some(history_deletion_view(
+        host.modals.history_deletion.open(history_deletion_view(
             history41::all_commands(&store).unwrap(),
         ));
         publish_history_deletion(&mut host);
@@ -514,7 +511,7 @@ mod tests {
         );
         let offsets = |host: &WindowHost| {
             let state = host.render.input_state.lock();
-            let Some(HistoryDeletionSlot::Open(view)) = &state.history_deletion else {
+            let Some(HistoryDeletionSlot::Open(view)) = &state.modals.history_deletion else {
                 panic!("history deletion view should be open");
             };
             (
@@ -543,7 +540,7 @@ mod tests {
             );
         let mut history = history_deletion_view(Vec::new());
         history.load = HistoryDeletionLoad::Stale;
-        host.modals.history_deletion = Some(history);
+        host.modals.history_deletion.open(history);
         publish_history_deletion(&mut host);
         host.render.thread_handle.take_redraw();
 
@@ -551,7 +548,7 @@ mod tests {
         assert!(matches!(
             host.modals
                 .history_deletion
-                .as_ref()
+                .state()
                 .map(|history| history.load),
             Some(HistoryDeletionLoad::Pending(_))
         ));
@@ -660,7 +657,7 @@ mod tests {
             host.input.endpoints.insert(id, endpoint);
             open_clear_directory_history_confirmation(&mut host, id);
             let state = host.render.input_state.lock();
-            let confirmation = state.history_confirmation.as_ref().unwrap();
+            let confirmation = state.modals.confirmation.as_ref().unwrap();
             assert!(
                 confirmation
                     .message()
