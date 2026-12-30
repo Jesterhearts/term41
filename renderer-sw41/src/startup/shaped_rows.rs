@@ -150,15 +150,15 @@ impl ShapedRows {
 mod tests {
     use std::sync::Arc;
 
+    use renderer41::Overlays;
     use renderer41::frame_state::TerminalFrameMode;
     use utils41::Instant;
     use view41::ViewId;
 
-    use super::super::GlyphCache;
-    use super::super::Overlays;
-    use super::super::StartupChrome;
-    use super::super::TerminalFrameCache;
-    use super::super::paint_frame;
+    use super::super::glyph_cache::GlyphCache;
+    use super::super::painter::StartupChrome;
+    use super::super::painter::TerminalFrameCache;
+    use super::super::painter::paint_frame;
     use super::super::tests::test_frame;
     use super::super::tests::test_snapshot;
     use super::*;

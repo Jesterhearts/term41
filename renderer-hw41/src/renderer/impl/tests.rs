@@ -42,6 +42,145 @@ fn device_loss_wakes_every_registered_render_host() {
 }
 
 #[cfg(target_os = "linux")]
+struct WaylandTestHarness {
+    renderer: Renderer,
+    fonts: FontSystem,
+    started: Instant,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandTestHarness {
+    fn new(
+        event_loop: &winit::event_loop::EventLoop<()>,
+        fonts: FontSystem,
+        size: PhysicalSize<u32>,
+        preference: PowerPreference,
+    ) -> Self {
+        let started = Instant::now();
+        let renderer = wayland_renderer(event_loop, size, started, preference);
+        Self {
+            renderer,
+            fonts,
+            started,
+        }
+    }
+
+    fn system_grid(
+        event_loop: &winit::event_loop::EventLoop<()>,
+        cols: u32,
+        rows: u32,
+        preference: PowerPreference,
+    ) -> Self {
+        let fonts = FontSystem::new(None, 16.0, 1);
+        let size = PhysicalSize::new(cols * fonts.cell_width(), rows * fonts.cell_height());
+        Self::new(event_loop, fonts, size, preference)
+    }
+
+    fn embedded_resized(
+        event_loop: &winit::event_loop::EventLoop<()>,
+        size: PhysicalSize<u32>,
+        cell_size: Option<(u32, u32)>,
+    ) -> Self {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        if let Some((w, h)) = cell_size {
+            fonts.set_cell_dimensions(w, h).unwrap();
+        }
+        let mut harness = Self::new(event_loop, fonts, size, PowerPreference::default());
+        harness.renderer.resize(size);
+        harness
+    }
+
+    fn render_frame(
+        &mut self,
+        frame: TerminalFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: Overlays,
+    ) -> wgpu::TextureView {
+        let target = ready_frame(&mut self.renderer);
+        let source = target.0.clone();
+        assert!(
+            self.renderer
+                .render_frame(target, &mut self.fonts, frame, chrome, overlays)
+                .is_some()
+        );
+        source
+    }
+
+    fn render(
+        &mut self,
+        snapshot: &TermSnapshot,
+    ) -> wgpu::TextureView {
+        let frame = test_frame(snapshot, self.started);
+        self.render_frame(frame, FrameChrome::default(), Overlays::default())
+    }
+
+    fn render_pixels(
+        &mut self,
+        frame: TerminalFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: Overlays,
+    ) -> Vec<Vec<[u8; 4]>> {
+        let source = self.render_frame(frame, chrome, overlays);
+        frame_pixels(&self.renderer, &source)
+    }
+
+    fn render_split_pixels(
+        &mut self,
+        split: renderer41::frame_state::SplitFrame<'_>,
+        chrome: FrameChrome<'_>,
+        overlays: Overlays,
+    ) -> Vec<Vec<[u8; 4]>> {
+        let target = ready_frame(&mut self.renderer);
+        let source = target.0.clone();
+        assert!(
+            self.renderer
+                .render_split_frame(target, &mut self.fonts, split, chrome, overlays)
+                .is_some()
+        );
+        frame_pixels(&self.renderer, &source)
+    }
+
+    fn pixels(
+        &self,
+        source: &wgpu::TextureView,
+    ) -> Vec<Vec<[u8; 4]>> {
+        frame_pixels(&self.renderer, source)
+    }
+
+    fn pane(&self) -> &split::PaneGpuState {
+        primary_pane(&self.renderer)
+    }
+
+    fn block_acquisition(&mut self) -> std::sync::mpsc::Sender<()> {
+        let surface = self.renderer.presentation.surface.clone();
+        let (release, gate) = std::sync::mpsc::channel();
+        self.renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            surface.get_current_texture()
+        })
+        .unwrap();
+        release
+    }
+
+    fn consent_geometry(
+        &self,
+        tab_bar_h: f32,
+    ) -> renderer41::card::ConsentGeometry {
+        renderer41::card::ConsentGeometry {
+            cell: (
+                self.fonts.cell_width() as f32,
+                self.fonts.cell_height() as f32,
+            ),
+            surface: (
+                self.renderer.presentation.surface_config.width as f32,
+                self.renderer.presentation.surface_config.height as f32,
+            ),
+            tab_bar_h,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn ready_frame(renderer: &mut Renderer) -> AcquiredFrame {
     let frame = renderer.acquire_frame().expect("start Wayland frame");
     renderer.presentation.acquisition.wait_until_ready();
@@ -110,13 +249,10 @@ fn crt_shader_warps_status_line_highlight_in_single_and_split_frames(
     use renderer41::frame_state::SplitFrame;
     use view41::ViewRect;
 
-    let started = Instant::now();
-    let mut fonts = FontSystem::embedded(16.0, 1);
-    fonts.set_cell_dimensions(8, 16).unwrap();
-    let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
-    let size = PhysicalSize::new(320, bar_h + 6 * fonts.cell_height());
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    renderer.resize(size);
+    let bar_h = renderer41::layout::tab_bar_height(16);
+    let size = PhysicalSize::new(320, bar_h + 6 * 16);
+    let mut harness = WaylandTestHarness::embedded_resized(event_loop, size, Some((8, 16)));
+    let started = harness.started;
 
     let make_status_snap = |cols: u32, rows: u32| {
         let mut snap = snapshot(cols, rows);
@@ -149,44 +285,27 @@ fn crt_shader_warps_status_line_highlight_in_single_and_split_frames(
 
     // Single pane without shader: unwarped status border reaches both bottom
     // corners.
-    let frame = ready_frame(&mut renderer);
-    let source = frame.0.clone();
-    assert!(
-        renderer
-            .render_frame(
-                frame,
-                &mut fonts,
-                test_frame(&single_snap, started),
-                chrome(),
-                Overlays::default(),
-            )
-            .is_some()
+    let plain_single = harness.render_pixels(
+        test_frame(&single_snap, started),
+        chrome(),
+        Overlays::default(),
     );
-    let plain_single = frame_pixels(&renderer, &source);
     assert_ne!(plain_single[bottom_y][0][..3], [0, 0, 0]);
     assert_ne!(plain_single[bottom_y][right_x][..3], [0, 0, 0]);
 
     // Single pane with CRT shader: bezel clips bottom corners of status border
     // to black.
     assert!(
-        renderer
+        harness
+            .renderer
             .set_shaders(&[ShaderSource::Builtin(BuiltinShader::Crt)])
             .is_empty()
     );
-    let frame = ready_frame(&mut renderer);
-    let source = frame.0.clone();
-    assert!(
-        renderer
-            .render_frame(
-                frame,
-                &mut fonts,
-                test_frame(&single_snap, started),
-                chrome(),
-                Overlays::default(),
-            )
-            .is_some()
+    let crt_single = harness.render_pixels(
+        test_frame(&single_snap, started),
+        chrome(),
+        Overlays::default(),
     );
-    let crt_single = frame_pixels(&renderer, &source);
     assert_eq!(crt_single[bottom_y][0][..3], [0, 0, 0]);
     assert_eq!(crt_single[bottom_y][right_x][..3], [0, 0, 0]);
     // Tab bar remains unaffected by the CRT shader.
@@ -230,31 +349,18 @@ fn crt_shader_warps_status_line_highlight_in_single_and_split_frames(
         inactive_dim: 0.0,
     };
 
-    assert!(renderer.set_shaders(&[]).is_empty());
-    let frame = ready_frame(&mut renderer);
-    let source = frame.0.clone();
-    assert!(
-        renderer
-            .render_split_frame(frame, &mut fonts, split(), chrome(), Overlays::default())
-            .is_some()
-    );
-    let plain_split = frame_pixels(&renderer, &source);
+    assert!(harness.renderer.set_shaders(&[]).is_empty());
+    let plain_split = harness.render_split_pixels(split(), chrome(), Overlays::default());
     assert_ne!(plain_split[bottom_y][0][..3], [0, 0, 0]);
     assert_ne!(plain_split[bottom_y][right_x][..3], [0, 0, 0]);
 
     assert!(
-        renderer
+        harness
+            .renderer
             .set_shaders(&[ShaderSource::Builtin(BuiltinShader::Crt)])
             .is_empty()
     );
-    let frame = ready_frame(&mut renderer);
-    let source = frame.0.clone();
-    assert!(
-        renderer
-            .render_split_frame(frame, &mut fonts, split(), chrome(), Overlays::default())
-            .is_some()
-    );
-    let crt_split = frame_pixels(&renderer, &source);
+    let crt_split = harness.render_split_pixels(split(), chrome(), Overlays::default());
     assert_eq!(crt_split[bottom_y][0][..3], [0, 0, 0]);
     assert_eq!(crt_split[bottom_y][right_x][..3], [0, 0, 0]);
 }
@@ -267,38 +373,27 @@ fn primary_pane(renderer: &Renderer) -> &split::PaneGpuState {
 
 #[cfg(target_os = "linux")]
 fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::EventLoop<()>) {
-    let started = Instant::now();
     let size = PhysicalSize::new(480, 160);
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    renderer.resize(size);
-    let mut fonts = FontSystem::embedded(16.0, 1);
-    let bar_h = renderer41::layout::tab_bar_height(fonts.cell_height());
+    let mut harness = WaylandTestHarness::embedded_resized(event_loop, size, None);
+    let started = harness.started;
+    let bar_h = renderer41::layout::tab_bar_height(harness.fonts.cell_height());
     let snap = snapshot(40, 4);
     let mut draw = |drag_left, flash: bool| {
-        renderer.timers.bell_started = flash.then_some(Instant::now());
+        harness.renderer.timers.bell_started = flash.then_some(Instant::now());
         let tabs = [renderer41::TabBarEntry::Tab(renderer41::TabInfo {
             label: "",
             active: true,
             activity: None,
             drag_left,
         })];
-        let frame = ready_frame(&mut renderer);
-        let source = frame.0.clone();
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(&snap, started),
-                    FrameChrome {
-                        tabs: &tabs,
-                        ..FrameChrome::default()
-                    },
-                    Overlays::default(),
-                )
-                .is_some()
-        );
-        frame_pixels(&renderer, &source)
+        harness.render_pixels(
+            test_frame(&snap, started),
+            FrameChrome {
+                tabs: &tabs,
+                ..FrameChrome::default()
+            },
+            Overlays::default(),
+        )
     };
     let dragged = draw(Some(24.0), false);
     let flashed_drag = draw(Some(24.0), true);
@@ -312,24 +407,29 @@ fn dragged_tab_paints_over_the_visual_bell(event_loop: &winit::event_loop::Event
 
 #[cfg(all(target_os = "linux", feature = "oxideav"))]
 fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<()>) {
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let start = Instant::now();
-    let mut renderer = wayland_renderer(
+    let mut harness = WaylandTestHarness::new(
         event_loop,
+        FontSystem::new(None, 16.0, 1),
         PhysicalSize::new(480, 320),
-        start,
         PowerPreference::default(),
     );
+    let start = harness.started;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../image41/tests/fixtures/vp8-25fps.webm");
     let mut playback = image41::background::BackgroundPlayback::open(&path).unwrap();
     let first = playback.first_frame().unwrap();
-    let wallpaper = renderer
+    let wallpaper = harness
+        .renderer
         .prepare_background(path, 1.0, playback, first)
         .unwrap();
     wallpaper.install();
-    let mut term =
-        terminal41::test_support::TestTerm::new(30, 8, 0, fonts.cell_height(), fonts.cell_width());
+    let mut term = terminal41::test_support::TestTerm::new(
+        30,
+        8,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[?25lStatic text");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
@@ -339,77 +439,66 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         drag_left: None,
     })];
     for _ in 0..2 {
-        let frame = ready_frame(&mut renderer);
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(output.read(), start),
-                    FrameChrome {
-                        tabs: &tabs,
-                        ..FrameChrome::default()
-                    },
-                    Overlays::default(),
-                )
-                .is_some()
+        harness.render_frame(
+            test_frame(output.read(), start),
+            FrameChrome {
+                tabs: &tabs,
+                ..FrameChrome::default()
+            },
+            Overlays::default(),
         );
     }
-    assert!(renderer.uploads.chrome.fg.is_drawable());
-    let chrome_height = renderer41::layout::tab_bar_height(fonts.cell_height()) as usize;
-    let before = frame_pixels(
-        &renderer,
-        &renderer.presentation.reusable.as_ref().unwrap().source,
+    assert!(harness.renderer.uploads.chrome.fg.is_drawable());
+    let chrome_height = renderer41::layout::tab_bar_height(harness.fonts.cell_height()) as usize;
+    let before = harness.pixels(
+        &harness
+            .renderer
+            .presentation
+            .reusable
+            .as_ref()
+            .unwrap()
+            .source,
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while let Some(wait) = renderer
+    while let Some(wait) = harness
+        .renderer
         .background_frame_wait()
         .filter(|wait| !wait.is_zero())
     {
         assert!(Instant::now() < deadline);
         std::thread::park_timeout(wait);
     }
-    assert!(renderer.render_wallpaper().is_some());
-    if renderer.has_pending_frame() {
-        renderer.presentation.acquisition.wait_until_ready();
-        assert!(renderer.present_pending_scene().is_some());
+    assert!(harness.renderer.render_wallpaper().is_some());
+    if harness.renderer.has_pending_frame() {
+        harness.renderer.presentation.acquisition.wait_until_ready();
+        assert!(harness.renderer.present_pending_scene().is_some());
     }
-    let replay = frame_pixels(
-        &renderer,
-        &renderer.presentation.reusable.as_ref().unwrap().source,
+    let replay = harness.pixels(
+        &harness
+            .renderer
+            .presentation
+            .reusable
+            .as_ref()
+            .unwrap()
+            .source,
     );
     for row in 0..chrome_height {
         assert_eq!(replay[row], before[row], "replayed tab bar row {row}");
     }
-    renderer.invalidate_terminal_rows();
-    assert!(renderer.presentation.reusable.is_none());
+    harness.renderer.invalidate_terminal_rows();
+    assert!(harness.renderer.presentation.reusable.is_none());
 }
 
 #[cfg(target_os = "linux")]
 fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_loop::EventLoop<()>) {
     use renderer41::Dialog;
     use renderer41::PermissionModal;
-    use renderer41::card::ConsentGeometry;
 
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let surface = renderer.presentation.surface.clone();
-    let (release, gate) = std::sync::mpsc::channel();
-    renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
-        gate.recv_timeout(Duration::from_secs(5)).unwrap();
-        surface.get_current_texture()
-    })
-    .unwrap();
-    let consent = ConsentGeometry {
-        cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
-        surface: (
-            renderer.presentation.surface_config.width as f32,
-            renderer.presentation.surface_config.height as f32,
-        ),
-        tab_bar_h: 0.0,
-    };
+    let mut harness =
+        WaylandTestHarness::system_grid(event_loop, 48, 14, PowerPreference::default());
+    let started = harness.started;
+    let release = harness.block_acquisition();
+    let consent = harness.consent_geometry(0.0);
     let old = PermissionModal::new("old request".into());
     let latest = PermissionModal::new("new request".into());
     let approved = |modal: &PermissionModal| {
@@ -417,31 +506,32 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     };
     let snap = snapshot(48, 14);
     for modal in [&old, &latest] {
-        let target = renderer.acquire_frame().unwrap();
+        let target = harness.renderer.acquire_frame().unwrap();
         let overlays = Overlays {
             dialog: Some(Dialog::Permission(modal.clone())),
             ..Default::default()
         };
         assert!(
-            renderer
+            harness
+                .renderer
                 .render_frame(
                     target,
-                    &mut fonts,
+                    &mut harness.fonts,
                     test_frame(&snap, started),
                     FrameChrome::default(),
                     overlays,
                 )
                 .is_none()
         );
-        assert!(renderer.has_pending_frame());
+        assert!(harness.renderer.has_pending_frame());
         assert!(!approved(modal));
     }
     release.send(()).unwrap();
-    renderer.presentation.acquisition.wait_until_ready();
-    assert!(renderer.present_pending_scene().is_some());
+    harness.renderer.presentation.acquisition.wait_until_ready();
+    assert!(harness.renderer.present_pending_scene().is_some());
     assert!(!approved(&old));
     assert!(approved(&latest));
-    assert!(renderer.present_pending_scene().is_none());
+    assert!(harness.renderer.present_pending_scene().is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -450,11 +540,16 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
     use terminal41::selection::SelectionExtend;
     use terminal41::selection::SelectionMode;
 
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(16 * fonts.cell_width(), 4 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(16, 4, 0, fonts.cell_height(), fonts.cell_width());
+    let mut harness =
+        WaylandTestHarness::system_grid(event_loop, 16, 4, PowerPreference::default());
+    let started = harness.started;
+    let mut term = TestTerm::new(
+        16,
+        4,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[?25lselect me");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = output.read().clone();
@@ -464,10 +559,10 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
             .extend(snap.clone(), 0, 5, SelectionExtend::Drag)
             .unwrap(),
     );
-    let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, mode, selection| {
-        renderer.render_frame(
+    let render = |harness: &mut WaylandTestHarness, frame: AcquiredFrame, mode, selection| {
+        harness.renderer.render_frame(
             frame,
-            &mut fonts,
+            &mut harness.fonts,
             TerminalFrame {
                 mode,
                 selection,
@@ -477,10 +572,8 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
             Overlays::default(),
         )
     };
-    let clean_frame = ready_frame(&mut renderer);
-    let clean_source = clean_frame.0.clone();
-    assert!(render(&mut renderer, clean_frame, TerminalFrameMode::Live, None).is_some());
-    let clean = frame_pixels(&renderer, &clean_source);
+    let clean_source = harness.render(&snap);
+    let clean = harness.pixels(&clean_source);
 
     for mode in [
         TerminalFrameMode::Live,
@@ -488,36 +581,36 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
             refresh_rows: false,
         },
     ] {
-        let surface = renderer.presentation.surface.clone();
-        let (release, gate) = std::sync::mpsc::channel();
-        renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
-            gate.recv_timeout(Duration::from_secs(5)).unwrap();
-            surface.get_current_texture()
-        })
-        .unwrap();
-        let frame = renderer.acquire_frame().unwrap();
+        let release = harness.block_acquisition();
+        let frame = harness.renderer.acquire_frame().unwrap();
         let source = frame.0.clone();
-        assert!(render(&mut renderer, frame, mode, Some(&selection)).is_none());
-        assert!(renderer.has_pending_frame());
-        assert_ne!(frame_pixels(&renderer, &source), clean);
+        assert!(render(&mut harness, frame, mode, Some(&selection)).is_none());
+        assert!(harness.renderer.has_pending_frame());
+        assert_ne!(harness.pixels(&source), clean);
 
-        renderer.discard_pending_frame();
-        assert!(!renderer.has_pending_frame());
+        harness.renderer.discard_pending_frame();
+        assert!(!harness.renderer.has_pending_frame());
         release.send(()).unwrap();
-        let frame = ready_frame(&mut renderer);
+        let frame = ready_frame(&mut harness.renderer);
         let source = frame.0.clone();
-        assert!(render(&mut renderer, frame, mode, None).is_some());
-        assert_eq!(frame_pixels(&renderer, &source), clean);
+        assert!(render(&mut harness, frame, mode, None).is_some());
+        assert_eq!(harness.pixels(&source), clean);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::EventLoop<()>) {
-    let mut fonts = FontSystem::embedded(16.0, 1);
+    let fonts = FontSystem::embedded(16.0, 1);
     let size = PhysicalSize::new(8 * fonts.cell_width(), 2 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(8, 2, 0, fonts.cell_height(), fonts.cell_width());
+    let mut harness = WaylandTestHarness::new(event_loop, fonts, size, PowerPreference::default());
+    let started = harness.started;
+    let mut term = TestTerm::new(
+        8,
+        2,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[?25lold");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let previous = output.read().clone();
@@ -533,19 +626,20 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
         refresh_rows: false,
     };
     let refresh = TerminalFrameMode::Frozen { refresh_rows: true };
-    let mut render = |renderer: &mut Renderer, target, snapshot: &TermSnapshot, view_id, mode| {
-        renderer.render_frame(
-            target,
-            &mut fonts,
-            TerminalFrame {
-                view_id,
-                mode,
-                ..test_frame(snapshot, started)
-            },
-            FrameChrome::default(),
-            Overlays::default(),
-        )
-    };
+    let render =
+        |harness: &mut WaylandTestHarness, target, snapshot: &TermSnapshot, view_id, mode| {
+            harness.renderer.render_frame(
+                target,
+                &mut harness.fonts,
+                TerminalFrame {
+                    view_id,
+                    mode,
+                    ..test_frame(snapshot, started)
+                },
+                FrameChrome::default(),
+                Overlays::default(),
+            )
+        };
     for (tab, mode, repaints) in [
         (first, live, true),
         (first, live, false),
@@ -555,39 +649,30 @@ fn terminal_layer_reuse_tracks_submitted_frame(event_loop: &winit::event_loop::E
         (second, frozen, false),
         (second, live, true),
     ] {
-        let frame = ready_frame(&mut renderer);
-        assert!(render(&mut renderer, frame, &previous, tab, mode).is_some());
-        assert_eq!(
-            primary_pane(&renderer).uploads.terminal.fg.is_drawable(),
-            repaints
-        );
+        let frame = ready_frame(&mut harness.renderer);
+        assert!(render(&mut harness, frame, &previous, tab, mode).is_some());
+        assert_eq!(harness.pane().uploads.terminal.fg.is_drawable(), repaints);
     }
 
-    let old_frame = ready_frame(&mut renderer);
+    let old_frame = ready_frame(&mut harness.renderer);
     let source = old_frame.0.clone();
-    assert!(render(&mut renderer, old_frame, &previous, second, live).is_some());
-    let expected = frame_pixels(&renderer, &source);
+    assert!(render(&mut harness, old_frame, &previous, second, live).is_some());
+    let expected = harness.pixels(&source);
 
-    let surface = renderer.presentation.surface.clone();
-    let (release, gate) = std::sync::mpsc::channel();
-    renderer.presentation.acquisition = acquisition::Acquisition::spawn(move || {
-        gate.recv_timeout(Duration::from_secs(5)).unwrap();
-        surface.get_current_texture()
-    })
-    .unwrap();
-    let pending = renderer.acquire_frame().unwrap();
+    let release = harness.block_acquisition();
+    let pending = harness.renderer.acquire_frame().unwrap();
     let source = pending.0.clone();
-    assert!(render(&mut renderer, pending, newest, second, live).is_none());
-    assert!(renderer.has_pending_frame());
-    assert_ne!(frame_pixels(&renderer, &source), expected);
+    assert!(render(&mut harness, pending, newest, second, live).is_none());
+    assert!(harness.renderer.has_pending_frame());
+    assert_ne!(harness.pixels(&source), expected);
 
-    renderer.discard_pending_frame();
+    harness.renderer.discard_pending_frame();
     release.send(()).unwrap();
-    let frame = ready_frame(&mut renderer);
+    let frame = ready_frame(&mut harness.renderer);
     let source = frame.0.clone();
-    assert!(render(&mut renderer, frame, &previous, second, frozen).is_some());
-    assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
-    assert_eq!(frame_pixels(&renderer, &source), expected);
+    assert!(render(&mut harness, frame, &previous, second, frozen).is_some());
+    assert!(harness.pane().uploads.terminal.fg.is_drawable());
+    assert_eq!(harness.pixels(&source), expected);
 }
 
 #[cfg(target_os = "linux")]
@@ -638,11 +723,16 @@ fn unchanged_rows_repaint_with_a_replacement_raster_context(
 
 #[cfg(target_os = "linux")]
 fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loop::EventLoop<()>) {
-    let mut fonts = FontSystem::embedded(16.0, 1);
+    let fonts = FontSystem::embedded(16.0, 1);
     let size = PhysicalSize::new(16 * fonts.cell_width(), 2 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(16, 2, 0, fonts.cell_height(), fonts.cell_width());
+    let mut harness = WaylandTestHarness::new(event_loop, fonts, size, PowerPreference::default());
+    let mut term = TestTerm::new(
+        16,
+        2,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[2 qSample \x1b[31mglyphs\x1b[H");
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let initial = output.read().as_ref().clone();
@@ -661,21 +751,9 @@ fn unchanged_rows_repaint_when_color_inputs_change(event_loop: &winit::event_loo
     dec_color.table[42] = palette::Srgb::new(64, 128, 192);
 
     let mut render = |snap| {
-        let frame = ready_frame(&mut renderer);
-        let source = frame.0.clone();
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(snap, started),
-                    FrameChrome::default(),
-                    Overlays::default(),
-                )
-                .is_some()
-        );
-        let repainted = primary_pane(&renderer).uploads.terminal.fg.is_drawable();
-        (frame_pixels(&renderer, &source), repainted)
+        let source = harness.render(snap);
+        let repainted = harness.pane().uploads.terminal.fg.is_drawable();
+        (harness.pixels(&source), repainted)
     };
     let (mut previous, _) = render(&initial);
     for (kind, snapshot) in [("palette", &palette), ("runtime", &runtime), ("DEC", &dec)] {
@@ -763,14 +841,13 @@ fn resize_during_acquisition(event_loop: &winit::event_loop::EventLoop<()>) {
 
 #[cfg(target_os = "linux")]
 fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loop::EventLoop<()>) {
-    let started = Instant::now();
     let size = PhysicalSize::new(28, 396);
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    // The kiosk shell can make the window fill its output. This case only
-    // renders offscreen and needs 396 pixels to fit 24 rows at 16.5 pixels.
-    renderer.resize(size);
     let mut fonts = FontSystem::new(None, 16.0, 1);
     fonts.set_cell_dimensions(8, 16).unwrap();
+    let mut harness = WaylandTestHarness::new(event_loop, fonts, size, PowerPreference::default());
+    // The kiosk shell can make the window fill its output. This case only
+    // renders offscreen and needs 396 pixels to fit 24 rows at 16.5 pixels.
+    harness.renderer.resize(size);
     let mut snap = snapshot(2, 24);
     snap.cursor = None;
     std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(0, 0, 0);
@@ -784,8 +861,8 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     row.fg.fill(palette::Srgb::new(255, 255, 255));
     row.fg_source.fill(terminal41::ColorSource::Direct);
     let layout = FrameLayout::for_snapshot(
-        &fonts,
-        renderer.gutter_width_px(fonts.cell_width()),
+        &harness.fonts,
+        harness.renderer.gutter_width_px(harness.fonts.cell_width()),
         false,
         size.height,
         &snap,
@@ -794,28 +871,9 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     assert_eq!(layout.gutter_px, 12.0);
 
     let mut paint = |snap: &TermSnapshot| {
-        let frame = ready_frame(&mut renderer);
-        let source = frame.0.clone();
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    TerminalFrame {
-                        view_id: ViewId(1),
-                        snapshot: snap,
-                        images: &[],
-                        mode: TerminalFrameMode::Live,
-                        blink_sampled_at: started,
-                        selection: None,
-                        hovered_link: None,
-                    },
-                    FrameChrome::default(),
-                    Overlays::default(),
-                )
-                .is_some()
-        );
-        frame_pixels(&renderer, &source)
+        let source = harness.render(snap);
+        harness
+            .pixels(&source)
             .into_iter()
             .map(|row| {
                 row.into_iter()
@@ -857,11 +915,7 @@ fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
     let size = PhysicalSize::new(140, 134);
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    renderer.resize(size);
-    let mut fonts = FontSystem::embedded(16.0, 1);
-    fonts.set_cell_dimensions(8, 16).unwrap();
+    let mut harness = WaylandTestHarness::embedded_resized(event_loop, size, Some((8, 16)));
     let mut term = TestTerm::new(16, 8, 0, 16, 8);
     term.process(
         concat!(
@@ -878,29 +932,17 @@ fn italic_and_osc66_cell_graphics_tile_at_fractional_pitch(
     let mut snap = snapshots.read().as_ref().clone();
     std::sync::Arc::make_mut(&mut snap.palette).bg = palette::Srgb::new(0, 0, 0);
     let layout = FrameLayout::for_snapshot(
-        &fonts,
-        renderer.gutter_width_px(fonts.cell_width()),
+        &harness.fonts,
+        harness.renderer.gutter_width_px(harness.fonts.cell_width()),
         false,
-        renderer.presentation.surface_config.height,
+        harness.renderer.presentation.surface_config.height,
         &snap,
     );
     assert_eq!(layout.cell_h, 16.75);
     assert_eq!(layout.gutter_px, 12.0);
 
-    let frame = ready_frame(&mut renderer);
-    let source = frame.0.clone();
-    assert!(
-        renderer
-            .render_frame(
-                frame,
-                &mut fonts,
-                test_frame(&snap, started),
-                FrameChrome::default(),
-                Overlays::default(),
-            )
-            .is_some()
-    );
-    let pixels = frame_pixels(&renderer, &source);
+    let source = harness.render(&snap);
+    let pixels = harness.pixels(&source);
     let scanlines: Vec<Vec<_>> = pixels
         .iter()
         .map(|line| line.iter().map(|pixel| pixel[..3] != [0; 3]).collect())
@@ -1308,11 +1350,16 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     use renderer41::POPUP_WIDTH_CELLS;
     use renderer41::TabInfo;
 
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    let mut term = TestTerm::new(40, 12, 0, fonts.cell_height(), fonts.cell_width());
+    let mut harness =
+        WaylandTestHarness::system_grid(event_loop, 48, 14, PowerPreference::default());
+    let started = harness.started;
+    let mut term = TestTerm::new(
+        40,
+        12,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[2;3H");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
@@ -1323,10 +1370,10 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
         drag_left: None,
     })];
     let layout = FrameLayout::for_snapshot(
-        &fonts,
-        renderer.gutter_width_px(fonts.cell_width()),
+        &harness.fonts,
+        harness.renderer.gutter_width_px(harness.fonts.cell_width()),
         true,
-        renderer.presentation.surface_config.height,
+        harness.renderer.presentation.surface_config.height,
         snap,
     );
     let editor = CommandLineView {
@@ -1362,43 +1409,29 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     let mut build = |tab_menu,
                      gutter_popup: Option<&GutterPopup>,
                      editor: Option<&CommandLineView>| {
-        let frame = ready_frame(&mut renderer);
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    TerminalFrame {
-                        view_id: ViewId(1),
-                        snapshot: snap,
-                        images: &[],
-                        mode: TerminalFrameMode::Live,
-                        blink_sampled_at: started,
-                        selection: None,
-                        hovered_link: None,
-                    },
-                    FrameChrome {
-                        tabs: &tabs,
-                        new_tab_text: "+".into(),
-                        tab_menu,
-                        gutter_popup,
-                        command_editor: editor,
-                        ..FrameChrome::default()
-                    },
-                    Overlays::default(),
-                )
-                .is_some()
+        harness.render_frame(
+            test_frame(snap, started),
+            FrameChrome {
+                tabs: &tabs,
+                new_tab_text: "+".into(),
+                tab_menu,
+                gutter_popup,
+                command_editor: editor,
+                ..FrameChrome::default()
+            },
+            Overlays::default(),
         );
-        let pane = primary_pane(&renderer);
+        let pane = harness.pane();
         let pane_y = pane.rect.y as f32;
         let local_fg = foreground(&pane.local_overlay_geometry.fg);
         let local_bg_verts =
             bytemuck::cast_slice::<_, u8>(&pane.local_overlay_geometry.bg.vertices).to_vec();
         let local_bg_indices = pane.local_overlay_geometry.bg.indices.clone();
-        let overlay_fg = foreground(&renderer.geometry.overlays[OverlayLayer::Overlay as usize].fg);
-        let top_fg = foreground(&renderer.geometry.overlays[OverlayLayer::Top as usize].fg);
+        let overlay_fg =
+            foreground(&harness.renderer.geometry.overlays[OverlayLayer::Overlay as usize].fg);
+        let top_fg = foreground(&harness.renderer.geometry.overlays[OverlayLayer::Top as usize].fg);
         let overlay_bg_verts = bytemuck::cast_slice::<_, u8>(
-            &renderer.geometry.overlays[OverlayLayer::Overlay as usize]
+            &harness.renderer.geometry.overlays[OverlayLayer::Overlay as usize]
                 .bg
                 .vertices,
         )
@@ -1447,152 +1480,137 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
 fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::EventLoop<()>) {
     use renderer41::Dialog;
     use renderer41::PermissionModal;
-    use renderer41::card::ConsentGeometry;
 
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width(), 14 * fonts.cell_height());
-    let started = Instant::now();
     // The preference selects a separate shared device and atlas for this
     // scenario.
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::LowPower);
+    let mut harness =
+        WaylandTestHarness::system_grid(event_loop, 48, 14, PowerPreference::LowPower);
+    let started = harness.started;
     let pin_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345678o";
-    let mut competing_atlas = renderer
+    let mut competing_atlas = harness
+        .renderer
         .glyph_atlas
         .share_empty_with_capacity(pin_text.len());
     competing_atlas.begin_frame(0);
     for ch in pin_text.chars() {
-        let glyph = fonts
+        let glyph = harness
+            .fonts
             .shape_row(&[ch.to_string().into()], &[CellAttrs::default()])
             .remove(0);
         assert!(
             competing_atlas
                 .ensure_cached(
-                    &renderer.device,
-                    &renderer.queue,
-                    &fonts,
+                    &harness.renderer.device,
+                    &harness.renderer.queue,
+                    &harness.fonts,
                     font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
                 )
                 .is_ok()
         );
     }
-    let mut term = TestTerm::new(48, 14, 0, fonts.cell_height(), fonts.cell_width());
+    let mut term = TestTerm::new(
+        48,
+        14,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(pin_text.as_bytes());
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
-    let overlays = Overlays {
-        dialog: Some(Dialog::Permission(PermissionModal::new(
-            "open this link".into(),
-        ))),
-        ..Default::default()
-    };
-    let Some(Dialog::Permission(modal)) = &overlays.dialog else {
-        unreachable!();
-    };
-    let consent = ConsentGeometry {
-        cell: (fonts.cell_width() as f32, fonts.cell_height() as f32),
-        surface: (
-            renderer.presentation.surface_config.width as f32,
-            renderer.presentation.surface_config.height as f32,
-        ),
-        tab_bar_h: 0.0,
-    };
+    let modal = PermissionModal::new("open this link".into());
+    let consent = harness.consent_geometry(0.0);
     modal.acknowledge_if_readable(consent, started);
     assert!(modal.approval_ready(consent, started + Duration::from_secs(1)));
-    let mut render = |renderer: &mut Renderer| {
-        let frame = ready_frame(renderer);
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(snap, started),
-                    FrameChrome::default(),
-                    Overlays {
-                        dialog: Some(Dialog::Permission(modal.clone())),
-                        ..Default::default()
-                    },
-                )
-                .is_some()
+    let render = |harness: &mut WaylandTestHarness| {
+        harness.render_frame(
+            test_frame(snap, started),
+            FrameChrome::default(),
+            Overlays {
+                dialog: Some(Dialog::Permission(modal.clone())),
+                ..Default::default()
+            },
         );
         modal.approval_ready(consent, Instant::now() + Duration::from_secs(1))
     };
     for retry_expected in [true, true, true, false, false] {
-        assert!(!render(&mut renderer));
+        assert!(!render(&mut harness));
         assert!(
-            renderer.uploads.overlays[OverlayLayer::Dialog as usize]
+            harness.renderer.uploads.overlays[OverlayLayer::Dialog as usize]
                 .fg
                 .is_drawable()
         );
-        assert_eq!(renderer.frame_retry_wait().is_some(), retry_expected);
+        assert_eq!(
+            harness.renderer.frame_retry_wait().is_some(),
+            retry_expected
+        );
     }
     competing_atlas.end_frame();
-    assert_eq!(renderer.frame_retry_wait(), Some(Duration::ZERO));
-    assert!(render(&mut renderer));
-    assert_eq!(renderer.frame_retry_wait(), None);
+    assert_eq!(harness.renderer.frame_retry_wait(), Some(Duration::ZERO));
+    assert!(render(&mut harness));
+    assert_eq!(harness.renderer.frame_retry_wait(), None);
 
     // Terminal misses should not disqualify a frame whose dialog was complete.
-    renderer.reset_glyph_atlas();
-    assert!(render(&mut renderer));
-    assert!(renderer.glyph_atlas.capacity_missed());
+    harness.renderer.reset_glyph_atlas();
+    assert!(render(&mut harness));
+    assert!(harness.renderer.glyph_atlas.capacity_missed());
 }
 
 #[cfg(target_os = "linux")]
 fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::EventLoop<()>) {
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(4 * fonts.cell_width(), 2 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer =
-        wayland_renderer(event_loop, size, started, PowerPreference::HighPerformance);
+    let mut harness =
+        WaylandTestHarness::system_grid(event_loop, 4, 2, PowerPreference::HighPerformance);
+    let started = harness.started;
     // Keep the status line's gutter marker out of the constrained atlas.
-    renderer.set_gutter_enabled(false);
-    let mut competing_atlas = renderer.glyph_atlas.share_empty_with_capacity(2);
+    harness.renderer.set_gutter_enabled(false);
+    let mut competing_atlas = harness.renderer.glyph_atlas.share_empty_with_capacity(2);
     competing_atlas.begin_frame(0);
-    for glyph in fonts.shape_row(&["A".into(), "B".into()], &[CellAttrs::default(); 2]) {
+    for glyph in harness
+        .fonts
+        .shape_row(&["A".into(), "B".into()], &[CellAttrs::default(); 2])
+    {
         assert!(
             competing_atlas
                 .ensure_cached(
-                    &renderer.device,
-                    &renderer.queue,
-                    &fonts,
+                    &harness.renderer.device,
+                    &harness.renderer.queue,
+                    &harness.fonts,
                     font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
                 )
                 .is_ok()
         );
     }
 
-    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height(), fonts.cell_width());
+    let mut term = TestTerm::new(
+        4,
+        2,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[2$~\x1b[?25lX");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
-    let mut render = |renderer: &mut Renderer, snap: &TermSnapshot, frozen| {
-        let frame = ready_frame(renderer);
-        let source = frame.0.clone();
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    TerminalFrame {
-                        mode: if frozen {
-                            TerminalFrameMode::Frozen {
-                                refresh_rows: false,
-                            }
-                        } else {
-                            TerminalFrameMode::Live
-                        },
-                        ..test_frame(snap, started)
-                    },
-                    FrameChrome::default(),
-                    Overlays::default(),
-                )
-                .is_some()
-        );
-        source
+    let render = |harness: &mut WaylandTestHarness, snap: &TermSnapshot, frozen| {
+        harness.render_frame(
+            TerminalFrame {
+                mode: if frozen {
+                    TerminalFrameMode::Frozen {
+                        refresh_rows: false,
+                    }
+                } else {
+                    TerminalFrameMode::Live
+                },
+                ..test_frame(snap, started)
+            },
+            FrameChrome::default(),
+            Overlays::default(),
+        )
     };
 
     let original = output.read().clone();
-    render(&mut renderer, &original, false);
-    assert!(renderer.timers.frame_retry_at.is_some());
-    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
+    render(&mut harness, &original, false);
+    assert!(harness.renderer.timers.frame_retry_at.is_some());
+    assert!(!harness.pane().uploads.terminal.fg.is_drawable());
 
     term.process(b"\rY\x1b[6 q\x1b[?25h\x1b[1$}\x1b[44m \x1b[0$}");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
@@ -1600,36 +1618,33 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     assert_eq!(incoming.rows[0].cells[0], "Y");
     let snap = renderer41::frame_state::suspended_terminal_snapshot(&original, incoming);
     assert_eq!(snap.status_line_row, Some(1));
-    render(&mut renderer, &snap, true);
-    assert!(renderer.timers.frame_retry_at.is_some());
-    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
-    assert!(primary_pane(&renderer).uploads.terminal_clear.has_indices);
+    render(&mut harness, &snap, true);
+    assert!(harness.renderer.timers.frame_retry_at.is_some());
+    assert!(!harness.pane().uploads.terminal.fg.is_drawable());
+    assert!(harness.pane().uploads.terminal_clear.has_indices);
 
-    renderer.resize(PhysicalSize::new(
-        renderer.presentation.surface_config.width,
-        renderer.presentation.surface_config.height,
+    harness.renderer.resize(PhysicalSize::new(
+        harness.renderer.presentation.surface_config.width,
+        harness.renderer.presentation.surface_config.height,
     ));
     competing_atlas.end_frame();
-    let recovered = render(&mut renderer, &snap, true);
-    assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
-    assert_eq!(
-        primary_pane(&renderer).cache.terminal_rows.rows()[0].cells[0],
-        "X"
-    );
-    let recovered = frame_pixels(&renderer, &recovered);
-    assert!(!primary_pane(&renderer).uploads.terminal_cursor.has_indices);
-    assert!(renderer.timers.frame_retry_at.is_none());
+    let recovered = render(&mut harness, &snap, true);
+    assert!(harness.pane().uploads.terminal.fg.is_drawable());
+    assert_eq!(harness.pane().cache.terminal_rows.rows()[0].cells[0], "X");
+    let recovered = harness.pixels(&recovered);
+    assert!(!harness.pane().uploads.terminal_cursor.has_indices);
+    assert!(harness.renderer.timers.frame_retry_at.is_none());
 
-    render(&mut renderer, &snap, true);
-    assert!(!primary_pane(&renderer).uploads.terminal_clear.has_indices);
-    assert!(!primary_pane(&renderer).uploads.terminal.fg.is_drawable());
+    render(&mut harness, &snap, true);
+    assert!(!harness.pane().uploads.terminal_clear.has_indices);
+    assert!(!harness.pane().uploads.terminal.fg.is_drawable());
 
     // Only the terminal body freezes. The status line continues to update.
     let mut reference = original;
     Arc::make_mut(&mut reference).rows[1] = snap.rows[1].clone();
-    renderer.invalidate_terminal_rows();
-    let clean = render(&mut renderer, &reference, false);
-    let expected = frame_pixels(&renderer, &clean);
+    harness.renderer.invalidate_terminal_rows();
+    let clean = render(&mut harness, &reference, false);
+    let expected = harness.pixels(&clean);
     for (row, pixels) in expected.iter().enumerate() {
         assert_eq!(&recovered[row], pixels, "recovered scanline {row}");
     }
@@ -1642,39 +1657,33 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
     let mut fonts = FontSystem::new(None, 16.0, 1);
     fonts.set_cell_dimensions(64, fonts.cell_height()).unwrap();
     let size = PhysicalSize::new(4 * fonts.cell_width(), 2 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    renderer.glyph_atlas = GlyphAtlas::with_texture_limit(&renderer.device, 32);
-    renderer.set_gutter_enabled(false);
+    let mut harness = WaylandTestHarness::new(event_loop, fonts, size, PowerPreference::default());
+    harness.renderer.glyph_atlas = GlyphAtlas::with_texture_limit(&harness.renderer.device, 32);
+    harness.renderer.set_gutter_enabled(false);
 
-    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height(), fonts.cell_width());
+    let mut term = TestTerm::new(
+        4,
+        2,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     // The regular H fits. The full-cell downloaded glyph exceeds the limit.
     term.process(b"\x1b[?25lH\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let snap = snapshots.read();
     assert_eq!(snap.rows[0].cells[1], font41::encode_drcs_cell(0).unwrap());
     for repaints_rows in [true, false] {
-        let frame = ready_frame(&mut renderer);
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(snap, started),
-                    FrameChrome::default(),
-                    Overlays::default(),
-                )
-                .is_some()
-        );
+        harness.render(snap);
         assert_eq!(
-            primary_pane(&renderer).uploads.terminal_clear.has_indices,
+            harness.pane().uploads.terminal_clear.has_indices,
             repaints_rows
         );
         assert_eq!(
-            primary_pane(&renderer).uploads.terminal.fg.is_drawable(),
+            harness.pane().uploads.terminal.fg.is_drawable(),
             repaints_rows
         );
-        assert!(renderer.timers.frame_retry_at.is_none());
+        assert!(harness.renderer.timers.frame_retry_at.is_none());
     }
 }
 
@@ -1754,19 +1763,13 @@ mod geometry_tests {
         event_loop: &winit::event_loop::EventLoop<()>
     ) {
         use std::time::Duration;
-        use std::time::Instant;
 
-        use super::FontSystem;
         use super::Overlays;
-        use super::PhysicalSize;
-        use super::ready_frame;
-        use super::wayland_renderer;
+        use super::WaylandTestHarness;
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
-        let size = PhysicalSize::new(4 * fonts.cell_width(), fonts.cell_height());
-        let started = Instant::now();
-        let mut renderer =
-            wayland_renderer(event_loop, size, started, super::PowerPreference::default());
+        let mut harness =
+            WaylandTestHarness::system_grid(event_loop, 4, 1, super::PowerPreference::default());
+        let started = harness.started;
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
         let sampled_at = started + Duration::from_millis(240);
@@ -1785,29 +1788,14 @@ mod geometry_tests {
             row.attrs[2] = rapid;
             row.generation += 1;
 
-            let frame = ready_frame(&mut renderer);
-            assert!(
-                renderer
-                    .render_frame(
-                        frame,
-                        &mut fonts,
-                        super::TerminalFrame {
-                            view_id: view41::ViewId(1),
-                            snapshot: &snap,
-                            images: &[],
-                            mode: super::TerminalFrameMode::Live,
-                            blink_sampled_at: sampled_at,
-                            selection: None,
-                            hovered_link: None,
-                        },
-                        super::FrameChrome::default(),
-                        Overlays::default(),
-                    )
-                    .is_some()
+            harness.render_frame(
+                super::test_frame(&snap, sampled_at),
+                super::FrameChrome::default(),
+                Overlays::default(),
             );
 
             assert_eq!(
-                renderer.timers.text_blink_deadline,
+                harness.renderer.timers.text_blink_deadline,
                 next_phase_ms.map(|ms| started + Duration::from_millis(ms))
             );
         }
@@ -1837,52 +1825,42 @@ fn glyph_atlas_retries_are_delayed_and_bounded() {
 fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(2 * fonts.cell_width(), 5 * fonts.cell_height());
-    let started = Instant::now();
-    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
-    renderer.glyph_atlas = GlyphAtlas::new(&renderer.device).share_empty_with_capacity(1);
-    renderer.set_gutter_enabled(false);
+    let mut harness = WaylandTestHarness::system_grid(event_loop, 2, 5, PowerPreference::default());
+    harness.renderer.glyph_atlas =
+        GlyphAtlas::new(&harness.renderer.device).share_empty_with_capacity(1);
+    harness.renderer.set_gutter_enabled(false);
 
-    let mut term = TestTerm::new(2, 5, 0, fonts.cell_height(), fonts.cell_width());
+    let mut term = TestTerm::new(
+        2,
+        5,
+        0,
+        harness.fonts.cell_height(),
+        harness.fonts.cell_width(),
+    );
     term.process(b"\x1b[?25lAA\r\nBB\r\nCC\r\nDD\r\nEE");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
-    let mut render = |renderer: &mut Renderer, snap: &TermSnapshot| {
-        let frame = ready_frame(renderer);
-        assert!(
-            renderer
-                .render_frame(
-                    frame,
-                    &mut fonts,
-                    test_frame(snap, started),
-                    FrameChrome::default(),
-                    Overlays::default(),
-                )
-                .is_some()
-        );
-    };
     for &glyph in b"FGHI" {
         term.process(b"\x1b[H");
         term.process(&[glyph; 2]);
         terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-        render(&mut renderer, output.read());
-        assert!(renderer.frame_retry_wait().is_some());
+        harness.render(output.read());
+        assert!(harness.renderer.frame_retry_wait().is_some());
     }
 
     // After output stops, each retry bakes one more row and releases its slot.
     for complete in 2..=5 {
-        render(&mut renderer, output.read());
-        assert!(primary_pane(&renderer).uploads.terminal.fg.is_drawable());
-        assert_eq!(renderer.frame_retry_wait().is_some(), complete < 5);
+        harness.render(output.read());
+        assert!(harness.pane().uploads.terminal.fg.is_drawable());
+        assert_eq!(harness.renderer.frame_retry_wait().is_some(), complete < 5);
     }
 
     // Two distinct glyphs in one row cannot fit, so this scene stops retrying.
     term.process(b"\x1b[HXY");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-    render(&mut renderer, output.read());
+    harness.render(output.read());
     for _ in 0..MAX_GLYPH_RETRIES {
-        render(&mut renderer, output.read());
+        harness.render(output.read());
     }
-    assert!(renderer.glyph_atlas.capacity_missed());
-    assert_eq!(renderer.frame_retry_wait(), None);
+    assert!(harness.renderer.glyph_atlas.capacity_missed());
+    assert_eq!(harness.renderer.frame_retry_wait(), None);
 }

@@ -109,7 +109,7 @@ mod tests {
     use terminal41::LineAttr;
 
     use super::super::Painter;
-    use super::super::paint_status_line_chrome;
+    use super::super::chrome::paint_status_line_chrome;
     use super::super::tab_bar::paint_tab_label;
     use super::super::tests::test_snapshot;
     use super::*;

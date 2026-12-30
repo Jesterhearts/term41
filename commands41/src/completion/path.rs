@@ -910,6 +910,178 @@ mod tests {
     use crate::set_cursor;
     use crate::test_support::editor_settings;
 
+    struct PathCompletionFixture {
+        root: tempfile::TempDir,
+        settings: EditorSettings,
+    }
+
+    impl PathCompletionFixture {
+        fn new() -> Self {
+            Self::with_syntax(ShellSyntax::Posix)
+        }
+
+        fn with_syntax(syntax: ShellSyntax) -> Self {
+            let root = tempdir().unwrap();
+            let settings = EditorSettings {
+                syntax,
+                ..path_settings(root.path())
+            };
+            Self { root, settings }
+        }
+
+        fn powershell() -> Self {
+            Self::with_syntax(ShellSyntax::PowerShell)
+        }
+
+        fn path(&self) -> &Path {
+            self.root.path()
+        }
+
+        fn dir(
+            &self,
+            rel: &str,
+        ) -> &Self {
+            fs::create_dir_all(self.root.path().join(rel)).unwrap();
+            self
+        }
+
+        fn file(
+            &self,
+            rel: &str,
+        ) -> &Self {
+            let path = self.root.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, []).unwrap();
+            self
+        }
+
+        fn files(
+            &self,
+            rels: &[&str],
+        ) -> &Self {
+            for rel in rels {
+                self.file(rel);
+            }
+            self
+        }
+
+        fn editor(
+            &self,
+            text: &str,
+        ) -> CommandEditor {
+            editor_with_input(&self.settings, text)
+        }
+
+        fn editor_at(
+            &self,
+            prefix: &str,
+            tail: &str,
+        ) -> CommandEditor {
+            let mut editor = self.editor(&format!("{prefix}{tail}"));
+            set_cursor(&mut editor, prefix.len());
+            editor
+        }
+
+        fn completion(
+            &self,
+            text: &str,
+        ) -> Option<String> {
+            self.editor(text).view(&self.settings).completion
+        }
+
+        fn assert_move_right(
+            &self,
+            typed: &str,
+            suffix: Option<&str>,
+        ) {
+            self.assert_move_right_with(typed, suffix, false);
+        }
+
+        fn assert_displayed_move_right(
+            &self,
+            typed: &str,
+            suffix: Option<&str>,
+        ) {
+            self.assert_move_right_with(typed, suffix, true);
+        }
+
+        fn assert_move_right_with(
+            &self,
+            typed: &str,
+            suffix: Option<&str>,
+            cache_displayed: bool,
+        ) {
+            let mut editor = self.editor(typed);
+            let preview = if cache_displayed {
+                editor.displayed_view(&self.settings)
+            } else {
+                editor.view(&self.settings)
+            };
+            assert_eq!(preview.completion.as_deref(), suffix, "{typed}");
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::MoveRight, &self.settings),
+                if suffix.is_some() {
+                    EditOutcome::Updated
+                } else {
+                    EditOutcome::Ignored
+                },
+                "{typed}"
+            );
+            assert_eq!(
+                editor.view(&self.settings).text,
+                format!("{typed}{}", suffix.unwrap_or_default())
+            );
+        }
+
+        fn assert_complete(
+            &self,
+            typed: &str,
+            suffix: Option<&str>,
+        ) {
+            let mut editor = self.editor(typed);
+            assert_eq!(
+                editor.displayed_view(&self.settings).completion.as_deref(),
+                suffix,
+                "{typed}"
+            );
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Complete, &self.settings),
+                if suffix.is_some() {
+                    EditOutcome::Updated
+                } else {
+                    EditOutcome::NoCompletion
+                },
+                "{typed}"
+            );
+            assert_eq!(
+                editor.view(&self.settings).text,
+                format!("{typed}{}", suffix.unwrap_or_default())
+            );
+        }
+
+        fn assert_displayed_or_rejected(
+            &self,
+            typed: &str,
+            suffix: Option<&str>,
+        ) {
+            let mut editor = self.editor(typed);
+            assert_eq!(
+                editor.displayed_view(&self.settings).completion.as_deref(),
+                suffix,
+                "{typed}"
+            );
+            if suffix.is_none() {
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::Complete, &self.settings),
+                    EditOutcome::NoCompletion
+                );
+                assert_eq!(editor.view(&self.settings).text, typed);
+            }
+        }
+    }
+
     fn editor_with_input(
         settings: &EditorSettings,
         text: &str,
@@ -936,13 +1108,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn path_completion_skips_filenames_with_unsupported_shell_controls() {
-        let dir = tempdir().unwrap();
-        for name in ["file\u{1b}", "file\u{85}", "file-ok", "file-other"] {
-            fs::write(dir.path().join(name), []).unwrap();
-        }
-        let settings = path_settings(dir.path());
-        let mut editor = editor_with_input(&settings, "cat ./file");
-        let view = editor.displayed_view(&settings);
+        let fx = PathCompletionFixture::new();
+        fx.files(&["file\u{1b}", "file\u{85}", "file-ok", "file-other"]);
+        let mut editor = fx.editor("cat ./file");
+        let view = editor.displayed_view(&fx.settings);
 
         assert_eq!(view.candidates, ["./file-ok", "./file-other"]);
         assert_eq!(view.completion.as_deref(), Some("-ok"));
@@ -974,10 +1143,8 @@ mod tests {
 
     #[test]
     fn local_tilde_paths_require_a_literal_prefix_in_unix_shells() {
-        let dir = tempdir().unwrap();
-        fs::create_dir_all(dir.path().join("~root")).unwrap();
-        fs::write(dir.path().join("~root/file"), []).unwrap();
-        let settings = path_settings(dir.path());
+        let fx = PathCompletionFixture::new();
+        fx.file("~root/file");
         for (word, expected) in [
             ("cat ~r", None),
             ("cat ~root/f", None),
@@ -985,23 +1152,15 @@ mod tests {
             ("cat \\~r", Some("oot/")),
             ("cat '~r", Some("oot/")),
         ] {
-            let editor = editor_with_input(&settings, word);
-            assert_eq!(
-                editor.view(&settings).completion.as_deref(),
-                expected,
-                "{word}"
-            );
+            assert_eq!(fx.completion(word).as_deref(), expected, "{word}");
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn bash_path_completion_keeps_tildes_in_assignment_like_arguments_literal() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("foo=~")).unwrap();
-        fs::write(root.path().join("foo=~/file"), []).unwrap();
-        fs::create_dir_all(root.path().join("bar=x:~")).unwrap();
-        let settings = path_settings(root.path());
+        let fx = PathCompletionFixture::new();
+        fx.file("foo=~/file").dir("bar=x:~");
         for (typed, suffix) in [
             ("cat foo", Some("=\\~/")),
             ("cat foo=~", None),
@@ -1013,37 +1172,16 @@ mod tests {
             ("cat bar=x:~", None),
             ("cat bar=x\\:~", Some("/")),
         ] {
-            let mut editor = editor_with_input(&settings, typed);
-            assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
-                suffix,
-                "{typed}"
-            );
-            assert_eq!(
-                apply_input(&mut editor, EditorInput::MoveRight, &settings),
-                if suffix.is_some() {
-                    EditOutcome::Updated
-                } else {
-                    EditOutcome::Ignored
-                },
-                "{typed}"
-            );
-            assert_eq!(
-                editor.view(&settings).text,
-                format!("{typed}{}", suffix.unwrap_or_default())
-            );
+            fx.assert_displayed_move_right(typed, suffix);
         }
     }
 
     #[test]
     fn bash_path_completion_rejects_active_braces_and_keeps_literals() {
-        let root = tempdir().unwrap();
+        let fx = PathCompletionFixture::new();
         for dir in ["{a,b}", "{1..3}", "{a..z..2}", "{{a,b}}", "{a}", "{a,b"] {
-            let dir = root.path().join("logs").join(dir);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("report"), []).unwrap();
+            fx.file(&format!("logs/{dir}/report"));
         }
-        let settings = path_settings(root.path());
         for (typed, suffix) in [
             ("cat ./logs/{a,b}/re", None),
             ("cat ./logs/{1..3}/re", None),
@@ -1059,14 +1197,16 @@ mod tests {
             ("cat ./logs/{a}/re", Some("port")),
             ("cat ./logs/{a,b/re", Some("port")),
         ] {
-            let mut editor = editor_with_input(&settings, typed);
+            let mut editor = fx.editor(typed);
             assert_eq!(
-                editor.path_completion_request((&settings).into()).is_some(),
+                editor
+                    .path_completion_request((&fx.settings).into())
+                    .is_some(),
                 suffix.is_some(),
                 "{typed}"
             );
             assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
+                editor.displayed_view(&fx.settings).completion.as_deref(),
                 suffix,
                 "{typed}"
             );
@@ -1305,51 +1445,41 @@ mod tests {
 
     #[test]
     fn completion_matches_relative_file_path() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("README.md"), "").expect("write temp file");
-        fs::write(root.path().join("ROADMAP.md"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let editor = editor_with_input(&settings, "cat REA");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("DME.md"));
+        let fx = PathCompletionFixture::new();
+        fx.files(&["README.md", "ROADMAP.md"]);
+        assert_eq!(fx.completion("cat REA").as_deref(), Some("DME.md"));
     }
 
     #[test]
     fn completion_marks_directory_with_trailing_slash() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
-        let settings = path_settings(root.path());
-        let editor = editor_with_input(&settings, "cd sr");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("c/"));
+        let fx = PathCompletionFixture::new();
+        fx.dir("src");
+        assert_eq!(fx.completion("cd sr").as_deref(), Some("c/"));
     }
 
     #[test]
     fn completion_matches_nested_path_prefix() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
-        fs::write(root.path().join("src/main.rs"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let editor = editor_with_input(&settings, "vim src/ma");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
+        let fx = PathCompletionFixture::new();
+        fx.file("src/main.rs");
+        assert_eq!(fx.completion("vim src/ma").as_deref(), Some("in.rs"));
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_keeps_the_shell_meaning_of_an_unquoted_backslash() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("src")).unwrap();
-        fs::write(root.path().join("src/main.rs"), "").unwrap();
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, r"printf '%s' src\ma");
-        assert_eq!(editor.view(&settings).completion, None);
+        let fx = PathCompletionFixture::new();
+        fx.file("src/main.rs");
+        let mut editor = fx.editor(r"printf '%s' src\ma");
+        assert_eq!(editor.view(&fx.settings).completion, None);
 
-        fs::write(root.path().join("srcmain.rs"), "").unwrap();
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        fx.file("srcmain.rs");
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("in.rs")
+        );
+        apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
         let output = std::process::Command::new("sh")
-            .args(["-c", &editor.view(&settings).text])
+            .args(["-c", &editor.view(&fx.settings).text])
             .output()
             .unwrap();
         assert_eq!(output.stdout, b"srcmain.rs");
@@ -1358,87 +1488,53 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn completion_matches_nested_backslash_path_prefix() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
-        fs::write(root.path().join("src/main.rs"), "").expect("write temp file");
-        let settings = EditorSettings {
-            syntax: ShellSyntax::PowerShell,
-            ..path_settings(root.path())
-        };
-        let mut editor = editor_with_input(&settings, "vim src\\ma");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "vim src\\main.rs");
+        let fx = PathCompletionFixture::powershell();
+        fx.file("src/main.rs");
+        fx.assert_move_right("vim src\\ma", Some("in.rs"));
     }
 
     #[test]
     fn completion_ignores_cursor_inside_unquoted_path_word() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("some")).expect("create temp dir");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat so/dir");
-        set_cursor(&mut editor, "cat so".len());
+        let fx = PathCompletionFixture::new();
+        fx.dir("some");
+        let mut editor = fx.editor_at("cat so", "/dir");
 
-        assert_eq!(editor.view(&settings).completion, None);
+        assert_eq!(editor.view(&fx.settings).completion, None);
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        let view = editor.view(&settings);
+        let view = editor.view(&fx.settings);
         assert_eq!(view.text, "cat so/dir");
         assert_eq!(view.cursor, "cat so/".len());
     }
 
     #[test]
     fn completion_matches_path_inside_double_quotes() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat \"foo b");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat \"foo bar.txt");
+        let fx = PathCompletionFixture::new();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat \"foo b", Some("ar.txt"));
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_preserves_literal_backslashes_inside_double_quotes() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join(r"tools\local")).unwrap();
-        fs::write(root.path().join(r"tools\local/cargo"), "").unwrap();
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, r#"cat "tools\local/car"#);
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("go"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, r#"cat "tools\local/cargo"#);
+        let fx = PathCompletionFixture::new();
+        fx.file(r"tools\local/cargo");
+        fx.assert_move_right(r#"cat "tools\local/car"#, Some("go"));
     }
 
     #[cfg(unix)]
     #[test]
     fn fish_double_quoted_completion_preserves_literal_backticks() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join(r"tools\`local")).unwrap();
-        fs::write(root.path().join(r"tools\`local/cargo`build!.txt"), []).unwrap();
-        let settings = EditorSettings {
-            syntax: ShellSyntax::Fish,
-            ..path_settings(root.path())
-        };
-        let mut editor = CommandEditor::new();
-        let prefix = r#"cat "tools\`local/cargo"#;
-        apply_input(
-            &mut editor,
-            EditorInput::Insert(format!("{prefix}\"")),
-            &settings,
-        );
-        set_cursor(&mut editor, prefix.len());
+        let fx = PathCompletionFixture::with_syntax(ShellSyntax::Fish);
+        fx.file(r"tools\`local/cargo`build!.txt");
+        let mut editor = fx.editor_at(r#"cat "tools\`local/cargo"#, "\"");
 
-        let preview = editor.displayed_view(&settings);
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        let preview = editor.displayed_view(&fx.settings);
+        apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
         assert_eq!(
-            editor.view(&settings).text,
+            editor.view(&fx.settings).text,
             r#"cat "tools\`local/cargo`build!.txt""#
         );
         assert_eq!(preview.completion.as_deref(), Some("`build!.txt"));
@@ -1446,70 +1542,46 @@ mod tests {
 
     #[test]
     fn completion_matches_path_inside_single_quotes() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat 'foo b");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat 'foo bar.txt");
+        let fx = PathCompletionFixture::new();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat 'foo b", Some("ar.txt"));
     }
 
     #[test]
     fn leading_redirection_still_completes_the_target_as_a_path() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("output"), []).unwrap();
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, ">out");
-        assert_eq!(
-            editor.displayed_view(&settings).completion.as_deref(),
-            Some("put")
-        );
-        apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.view(&settings).text, ">output");
+        let fx = PathCompletionFixture::new();
+        fx.file("output");
+        fx.assert_complete(">out", Some("put"));
     }
 
     #[cfg(unix)]
     #[test]
     fn fish_single_quoted_completion_preserves_literal_backslashes() {
-        let root = tempdir().unwrap();
-        let dir = root.path().join(r"foo\\b'ar");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("file.txt"), []).unwrap();
-        let settings = EditorSettings {
-            syntax: ShellSyntax::Fish,
-            ..path_settings(root.path())
-        };
+        let fx = PathCompletionFixture::with_syntax(ShellSyntax::Fish);
+        fx.file(r"foo\\b'ar/file.txt");
         let completed_dir = r"cat 'foo\\\\b\'ar/";
         for (prefix, tail) in [
             ("cat 'foo", "' tail"),
             (r"cat 'foo\\\\b", "' tail"),
             (r"cat 'foo\", ""),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(
-                &mut editor,
-                EditorInput::Insert(format!("{prefix}{tail}")),
-                &settings,
-            );
-            set_cursor(&mut editor, prefix.len());
+            let mut editor = fx.editor_at(prefix, tail);
             assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
+                editor.displayed_view(&fx.settings).completion.as_deref(),
                 completed_dir.strip_prefix(prefix)
             );
-            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
             assert_eq!(
-                editor.view(&settings).text,
+                editor.view(&fx.settings).text,
                 format!("{completed_dir}{tail}")
             );
             assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
+                editor.displayed_view(&fx.settings).completion.as_deref(),
                 Some("file.txt")
             );
-            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
             assert_eq!(
-                editor.view(&settings).text,
+                editor.view(&fx.settings).text,
                 format!("{completed_dir}file.txt{tail}")
             );
         }
@@ -1517,11 +1589,11 @@ mod tests {
 
     #[test]
     fn path_completion_requires_the_closing_quote_to_end_the_word() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food"), []).unwrap();
+        let fx = PathCompletionFixture::new();
+        fx.file("food");
         for settings in [
-            path_settings(root.path()),
-            powershell_path_settings(root.path()),
+            path_settings(fx.path()),
+            powershell_path_settings(fx.path()),
         ] {
             for quote in ['\'', '"'] {
                 let prefix = format!("cat {quote}fo");
@@ -1554,28 +1626,27 @@ mod tests {
 
     #[test]
     fn quoted_directory_completions_can_be_extended_after_literal_escapes() {
-        let root = tempdir().unwrap();
+        let fx = PathCompletionFixture::new();
         for name in ["O'Brien", "S\u{2019}Neill", "Wow!"] {
-            fs::create_dir_all(root.path().join(name)).unwrap();
-            fs::write(root.path().join(name).join("file.txt"), []).unwrap();
+            fx.file(&format!("{name}/file.txt"));
         }
 
         for (settings, quote, prefix, encoded_dir) in [
-            (path_settings(root.path()), '\'', "O", r"O'\''Brien"),
-            (powershell_path_settings(root.path()), '\'', "O", "O''Brien"),
+            (path_settings(fx.path()), '\'', "O", r"O'\''Brien"),
+            (powershell_path_settings(fx.path()), '\'', "O", "O''Brien"),
             (
-                powershell_path_settings(root.path()),
+                powershell_path_settings(fx.path()),
                 '\u{2018}',
                 "O",
                 "O''Brien",
             ),
             (
-                powershell_path_settings(root.path()),
+                powershell_path_settings(fx.path()),
                 '\'',
                 "S",
                 "S\u{2019}\u{2019}Neill",
             ),
-            (path_settings(root.path()), '"', "Wow", r#"Wow"'!'""#),
+            (path_settings(fx.path()), '"', "Wow", r#"Wow"'!'""#),
         ] {
             let typed = format!("cat {quote}{prefix}");
             let completed_dir = format!("cat {quote}{encoded_dir}/");
@@ -1621,48 +1692,36 @@ mod tests {
 
     #[test]
     fn completion_ignores_cursor_before_escaped_whitespace() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo\\ bar.txt");
-        set_cursor(&mut editor, "cat foo\\".len());
+        let fx = PathCompletionFixture::new();
+        fx.file("foo bar.txt");
+        let mut editor = fx.editor_at("cat foo\\", " bar.txt");
 
-        assert_eq!(editor.view(&settings).completion, None);
+        assert_eq!(editor.view(&fx.settings).completion, None);
         assert_eq!(
-            apply_input(&mut editor, EditorInput::Complete, &settings),
+            apply_input(&mut editor, EditorInput::Complete, &fx.settings),
             EditOutcome::NoCompletion
         );
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        let view = editor.view(&settings);
+        let view = editor.view(&fx.settings);
         assert_eq!(view.text, "cat foo\\ bar.txt");
         assert_eq!(view.cursor, "cat foo\\ ".len());
     }
 
     #[test]
     fn completion_escapes_spaces_in_unquoted_paths() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-
-        assert_eq!(
-            editor.view(&settings).completion.as_deref(),
-            Some("\\ bar.txt")
-        );
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat foo\\ bar.txt");
+        let fx = PathCompletionFixture::new();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat foo", Some("\\ bar.txt"));
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_escapes_globs_only_where_the_shell_would_expand_them() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir")).unwrap();
-        fs::write(root.path().join("dir/data*?[1].txt"), "").unwrap();
-        let settings = path_settings(root.path());
+        let fx = PathCompletionFixture::new();
+        fx.file("dir/data*?[1].txt");
 
         for (typed, completed) in [
             ("cat dir/data", "cat dir/data\\*\\?\\[1\\].txt"),
@@ -1670,39 +1729,29 @@ mod tests {
             ("cat 'dir/data", "cat 'dir/data*?[1].txt"),
             ("cat \"dir/data", "cat \"dir/data*?[1].txt"),
         ] {
-            let mut editor = editor_with_input(&settings, typed);
+            let mut editor = fx.editor(typed);
             assert_eq!(
-                apply_input(&mut editor, EditorInput::MoveRight, &settings),
+                apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
                 EditOutcome::Updated
             );
-            assert_eq!(editor.view(&settings).text, completed);
+            assert_eq!(editor.view(&fx.settings).text, completed);
         }
-        let editor = editor_with_input(&settings, "cat dir/data*");
-        assert_eq!(editor.view(&settings).completion, None);
+        assert_eq!(fx.completion("cat dir/data*"), None);
     }
 
     #[test]
     fn completion_preserves_literal_punctuation_in_typed_path_prefixes() {
-        let root = tempdir().unwrap();
-        for name in ["#file.txt", "a#b.txt", "a~b.txt", "a{b}.txt"] {
-            fs::write(root.path().join(name), "").unwrap();
-        }
-        let settings = path_settings(root.path());
+        let fx = PathCompletionFixture::new();
+        fx.files(&["#file.txt", "a#b.txt", "a~b.txt", "a{b}.txt"]);
         for typed in ["cat ./#file", "cat a#b", "cat a~b", "cat a{b}"] {
-            let mut editor = editor_with_input(&settings, typed);
-            assert_eq!(editor.view(&settings).completion.as_deref(), Some(".txt"));
-            apply_input(&mut editor, EditorInput::MoveRight, &settings);
-            assert_eq!(editor.view(&settings).text, format!("{typed}.txt"));
+            fx.assert_move_right(typed, Some(".txt"));
         }
     }
 
     #[test]
     fn bash_path_completion_requires_a_literal_dollar_in_the_typed_prefix() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir$final")).unwrap();
-        fs::write(root.path().join("dir$final/file.txt"), []).unwrap();
-        fs::write(root.path().join("report$final.txt"), []).unwrap();
-        let settings = path_settings(root.path());
+        let fx = PathCompletionFixture::new();
+        fx.files(&["dir$final/file.txt", "report$final.txt"]);
         for (typed, suffix) in [
             ("cat ./report$", None),
             ("cat \"./report$", None),
@@ -1713,29 +1762,14 @@ mod tests {
             ("cat './report$", Some("final.txt")),
             ("cat ./dir\\$final/f", Some("ile.txt")),
         ] {
-            let mut editor = editor_with_input(&settings, typed);
-            assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
-                suffix,
-                "{typed}"
-            );
-            if suffix.is_none() {
-                assert_eq!(
-                    apply_input(&mut editor, EditorInput::Complete, &settings),
-                    EditOutcome::NoCompletion
-                );
-                assert_eq!(editor.view(&settings).text, typed);
-            }
+            fx.assert_displayed_or_rejected(typed, suffix);
         }
     }
 
     #[test]
     fn bash_path_completion_requires_literal_backticks_in_the_typed_prefix() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir`name`")).unwrap();
-        fs::write(root.path().join("dir`name`/file.txt"), []).unwrap();
-        fs::write(root.path().join("report`name`.txt"), []).unwrap();
-        let settings = path_settings(root.path());
+        let fx = PathCompletionFixture::new();
+        fx.files(&["dir`name`/file.txt", "report`name`.txt"]);
 
         for (typed, suffix) in [
             ("cat ./report`", None),
@@ -1748,29 +1782,14 @@ mod tests {
             ("cat './report`", Some("name`.txt")),
             ("cat ./dir\\`name\\`/f", Some("ile.txt")),
         ] {
-            let mut editor = editor_with_input(&settings, typed);
-            assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
-                suffix,
-                "{typed}"
-            );
-            if suffix.is_none() {
-                assert_eq!(
-                    apply_input(&mut editor, EditorInput::Complete, &settings),
-                    EditOutcome::NoCompletion
-                );
-                assert_eq!(editor.view(&settings).text, typed);
-            }
+            fx.assert_displayed_or_rejected(typed, suffix);
         }
     }
 
     #[test]
     fn bash_path_completion_requires_literal_bangs_in_the_typed_prefix() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir!42")).unwrap();
-        fs::write(root.path().join("dir!42/file.txt"), []).unwrap();
-        fs::write(root.path().join("report!42.txt"), []).unwrap();
-        let mut settings = path_settings(root.path());
+        let mut fx = PathCompletionFixture::new();
+        fx.files(&["dir!42/file.txt", "report!42.txt"]);
         for (syntax, typed, suffix) in [
             (ShellSyntax::Posix, "cat ./report!", None),
             (ShellSyntax::Posix, "cat \"./report!", None),
@@ -1782,45 +1801,21 @@ mod tests {
             (ShellSyntax::Fish, "cat \"./report!", Some("42.txt")),
             (ShellSyntax::Nushell, "cat ./report!", Some("42.txt")),
         ] {
-            settings.syntax = syntax;
-            let mut editor = editor_with_input(&settings, typed);
-            assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
-                suffix,
-                "{syntax:?}: {typed}"
-            );
-            let outcome = apply_input(&mut editor, EditorInput::Complete, &settings);
-            assert_eq!(
-                outcome,
-                if suffix.is_some() {
-                    EditOutcome::Updated
-                } else {
-                    EditOutcome::NoCompletion
-                }
-            );
-            assert_eq!(
-                editor.view(&settings).text,
-                format!("{typed}{}", suffix.unwrap_or_default())
-            );
+            fx.settings.syntax = syntax;
+            fx.assert_complete(typed, suffix);
         }
         if cfg!(unix) {
-            fs::write(root.path().join(r"report\!42.txt"), []).unwrap();
-            settings.syntax = ShellSyntax::Posix;
-            let mut editor = CommandEditor::new();
+            fx.file(r"report\!42.txt");
+            fx.settings.syntax = ShellSyntax::Posix;
             let prefix = r#"cat "./report\!"#;
-            apply_input(
-                &mut editor,
-                EditorInput::Insert(format!("{prefix}\" tail")),
-                &settings,
-            );
-            set_cursor(&mut editor, prefix.len());
+            let mut editor = fx.editor_at(prefix, "\" tail");
             assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
+                editor.displayed_view(&fx.settings).completion.as_deref(),
                 Some("42.txt")
             );
-            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
             assert_eq!(
-                editor.view(&settings).text,
+                editor.view(&fx.settings).text,
                 format!("{prefix}42.txt\" tail")
             );
         }
@@ -1829,22 +1824,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn completion_does_not_treat_a_closed_quote_as_protecting_a_glob() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir\"*")).unwrap();
-        fs::write(root.path().join("dir\"*/file"), "").unwrap();
-        let settings = path_settings(root.path());
-
-        let editor = editor_with_input(&settings, "cat \"dir\"*/fi");
-        assert_eq!(editor.view(&settings).completion, None);
+        let fx = PathCompletionFixture::new();
+        fx.file("dir\"*/file");
+        assert_eq!(fx.completion("cat \"dir\"*/fi"), None);
     }
 
     #[test]
     fn powershell_completion_escapes_commas_only_outside_quotes() {
-        let root = tempdir().unwrap();
-        fs::create_dir_all(root.path().join("dir,sub")).unwrap();
-        fs::write(root.path().join("report,final.csv"), "").unwrap();
-        fs::write(root.path().join("dir,sub/file"), "").unwrap();
-        let settings = powershell_path_settings(root.path());
+        let fx = PathCompletionFixture::powershell();
+        fx.files(&["report,final.csv", "dir,sub/file"]);
         for (prefix, suffix) in [
             ("Get-Item rep", Some("ort`,final.csv")),
             ("Get-Item 'rep", Some("ort,final.csv")),
@@ -1856,141 +1844,97 @@ mod tests {
             ("Get-Item dir,sub/f", None),
             ("Get-Item dir`,sub/f", Some("ile")),
         ] {
-            let mut editor = editor_with_input(&settings, prefix);
-            assert_eq!(
-                editor.displayed_view(&settings).completion.as_deref(),
-                suffix,
-                "{prefix}"
-            );
-            assert_eq!(
-                apply_input(&mut editor, EditorInput::Complete, &settings),
-                if suffix.is_some() {
-                    EditOutcome::Updated
-                } else {
-                    EditOutcome::NoCompletion
-                },
-                "{prefix}"
-            );
-            assert_eq!(
-                editor.view(&settings).text,
-                format!("{prefix}{}", suffix.unwrap_or_default())
-            );
+            fx.assert_complete(prefix, suffix);
         }
     }
 
     #[test]
     fn powershell_completion_omits_wildcard_paths() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("data[1].txt"), "").unwrap();
-        let settings = powershell_path_settings(root.path());
-
+        let fx = PathCompletionFixture::powershell();
+        fx.file("data[1].txt");
         for typed in ["cat data", "cat 'data", "cat \"data"] {
-            let editor = editor_with_input(&settings, typed);
-            assert_eq!(editor.view(&settings).completion, None);
+            assert_eq!(fx.completion(typed), None);
         }
     }
 
     #[test]
     fn nushell_completion_requires_quotes_for_wildcard_paths() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("data[1].txt"), "").unwrap();
-        let settings = EditorSettings {
-            syntax: ShellSyntax::Nushell,
-            ..path_settings(root.path())
-        };
-
+        let fx = PathCompletionFixture::with_syntax(ShellSyntax::Nushell);
+        fx.file("data[1].txt");
         for (typed, expected) in [
             ("ls data", None),
             ("ls 'data", Some("[1].txt")),
             ("ls \"data", Some("[1].txt")),
         ] {
-            let editor = editor_with_input(&settings, typed);
-            assert_eq!(editor.view(&settings).completion.as_deref(), expected);
+            assert_eq!(fx.completion(typed).as_deref(), expected);
         }
     }
 
     #[test]
     fn completion_uses_configured_escape_for_unquoted_paths() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = powershell_path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-
-        assert_eq!(
-            editor.view(&settings).completion.as_deref(),
-            Some("` bar.txt")
-        );
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat foo` bar.txt");
+        let fx = PathCompletionFixture::powershell();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat foo", Some("` bar.txt"));
     }
 
     #[test]
     fn completion_unescapes_typed_unquoted_path_prefix() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo\\ b");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat foo\\ bar.txt");
+        let fx = PathCompletionFixture::new();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat foo\\ b", Some("ar.txt"));
     }
 
     #[test]
     fn bash_path_completion_keeps_nonbreaking_spaces_inside_the_word() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("report\u{a0}2026.pdf"), []).unwrap();
-        fs::write(root.path().join("2026.txt"), []).unwrap();
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat report\u{a0}202");
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        let fx = PathCompletionFixture::new();
+        fx.files(&["report\u{a0}2026.pdf", "2026.txt"]);
+        let mut editor = fx.editor("cat report\u{a0}202");
+        apply_input(&mut editor, EditorInput::MoveRight, &fx.settings);
         assert_eq!(
-            editor.view(&settings).text.replace("\\\u{a0}", "\u{a0}"),
+            editor.view(&fx.settings).text.replace("\\\u{a0}", "\u{a0}"),
             "cat report\u{a0}2026.pdf"
         );
     }
 
     #[test]
     fn completion_decodes_configured_escape_in_unquoted_path_prefix() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
-        let settings = powershell_path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo` b");
-
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
-        apply_input(&mut editor, EditorInput::MoveRight, &settings);
-        assert_eq!(editor.view(&settings).text, "cat foo` bar.txt");
+        let fx = PathCompletionFixture::powershell();
+        fx.file("foo bar.txt");
+        fx.assert_move_right("cat foo` b", Some("ar.txt"));
     }
 
     #[test]
     fn tab_cycles_multiple_path_matches_without_inserting() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
+        let fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("d.txt")
+        );
 
         assert_eq!(
-            apply_input(&mut editor, EditorInput::Complete, &settings),
+            apply_input(&mut editor, EditorInput::Complete, &fx.settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.view(&settings).text, "cat foo");
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("t.txt"));
+        assert_eq!(editor.view(&fx.settings).text, "cat foo");
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("t.txt")
+        );
 
-        apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
+        apply_input(&mut editor, EditorInput::Complete, &fx.settings);
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("d.txt")
+        );
     }
 
     #[test]
     fn tab_cycles_paths_without_losing_the_history_draft_or_its_undo() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").unwrap();
-        fs::write(root.path().join("foot.txt"), "").unwrap();
-        let settings = EditorSettings {
-            history_entries: [HistoryEntry::external("cat foo")].into(),
-            ..path_settings(root.path())
-        };
+        let mut fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        fx.settings.history_entries = [HistoryEntry::external("cat foo")].into();
 
         for (tabs, expected_suffix) in [(1, "t.txt"), (2, "d.txt")] {
             let mut editor = CommandEditor::new();
@@ -2000,159 +1944,164 @@ mod tests {
                 EditorInput::HistoryPrevious,
             ] {
                 assert_eq!(
-                    apply_input(&mut editor, input, &settings),
+                    apply_input(&mut editor, input, &fx.settings),
                     EditOutcome::Updated
                 );
             }
-            assert_eq!(editor.displayed_view(&settings).text, "cat foo");
+            assert_eq!(editor.displayed_view(&fx.settings).text, "cat foo");
 
             for _ in 0..tabs {
                 assert_eq!(
-                    apply_input(&mut editor, EditorInput::Complete, &settings),
+                    apply_input(&mut editor, EditorInput::Complete, &fx.settings),
                     EditOutcome::Updated
                 );
             }
-            let view = editor.displayed_view(&settings);
+            let view = editor.displayed_view(&fx.settings);
             assert_eq!(view.text, "cat foo");
             assert_eq!(view.completion.as_deref(), Some(expected_suffix));
 
             assert_eq!(
-                apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+                apply_input(&mut editor, EditorInput::HistoryNext, &fx.settings),
                 EditOutcome::Updated
             );
-            assert_eq!(editor.view(&settings).text, "draft text");
+            assert_eq!(editor.view(&fx.settings).text, "draft text");
             assert_eq!(
-                apply_input(&mut editor, EditorInput::Undo, &settings),
+                apply_input(&mut editor, EditorInput::Undo, &fx.settings),
                 EditOutcome::Updated
             );
-            assert_eq!(editor.view(&settings).text, "draft");
+            assert_eq!(editor.view(&fx.settings).text, "draft");
         }
     }
 
     #[test]
     fn tab_cycles_the_paths_that_were_displayed_before_directory_changes() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
+        let fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
         assert_eq!(
-            editor.displayed_view(&settings).completion.as_deref(),
+            editor.displayed_view(&fx.settings).completion.as_deref(),
             Some("d.txt")
         );
-        fs::remove_file(root.path().join("foot.txt")).expect("remove changed completion candidate");
+        fs::remove_file(fx.path().join("foot.txt")).expect("remove changed completion candidate");
 
         assert_eq!(
-            apply_input(&mut editor, EditorInput::Complete, &settings),
+            apply_input(&mut editor, EditorInput::Complete, &fx.settings),
             EditOutcome::Updated
         );
         assert_eq!(
-            editor.displayed_view(&settings).completion.as_deref(),
+            editor.displayed_view(&fx.settings).completion.as_deref(),
             Some("t.txt")
         );
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.view(&settings).text, "cat foot.txt");
+        assert_eq!(editor.view(&fx.settings).text, "cat foot.txt");
     }
 
     #[test]
     fn path_candidate_list_keeps_the_active_choice_visible() {
-        let root = tempdir().unwrap();
+        let fx = PathCompletionFixture::new();
         for number in 0..7 {
-            fs::write(root.path().join(format!("file{number}")), "").unwrap();
+            fx.file(&format!("file{number}"));
         }
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat file");
-        editor.displayed_view(&settings);
+        let mut editor = fx.editor("cat file");
+        editor.displayed_view(&fx.settings);
         for _ in 0..6 {
-            apply_input(&mut editor, EditorInput::Complete, &settings);
+            apply_input(&mut editor, EditorInput::Complete, &fx.settings);
         }
-        let view = editor.displayed_view(&settings);
+        let view = editor.displayed_view(&fx.settings);
         assert_eq!(view.completion.as_deref(), Some("6"));
         assert_eq!(view.candidates[view.candidate_index], "file6");
     }
 
     #[test]
     fn right_arrow_accepts_active_path_cycle() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-        apply_input(&mut editor, EditorInput::Complete, &settings);
+        let fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
+        apply_input(&mut editor, EditorInput::Complete, &fx.settings);
 
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.view(&settings).text, "cat foot.txt");
-        assert_eq!(editor.view(&settings).completion, None);
+        assert_eq!(editor.view(&fx.settings).text, "cat foot.txt");
+        assert_eq!(editor.view(&fx.settings).completion, None);
     }
 
     #[test]
     fn right_arrow_accepts_a_path_at_a_word_boundary_without_replacing_later_arguments() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("report.txt"), "").unwrap();
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat rep tail");
-        set_cursor(&mut editor, "cat rep".len());
+        let fx = PathCompletionFixture::new();
+        fx.file("report.txt");
+        let mut editor = fx.editor_at("cat rep", " tail");
         assert_eq!(
-            editor.view(&settings).completion.as_deref(),
+            editor.view(&fx.settings).completion.as_deref(),
             Some("ort.txt")
         );
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.view(&settings).text, "cat report.txt tail");
+        assert_eq!(editor.view(&fx.settings).text, "cat report.txt tail");
     }
 
     #[test]
     fn right_arrow_accepts_visible_path_completion_without_tab() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
+        let fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("d.txt")
+        );
 
         assert_eq!(
-            apply_input(&mut editor, EditorInput::MoveRight, &settings),
+            apply_input(&mut editor, EditorInput::MoveRight, &fx.settings),
             EditOutcome::Updated
         );
-        assert_eq!(editor.view(&settings).text, "cat food.txt");
-        assert_eq!(editor.view(&settings).completion, None);
+        assert_eq!(editor.view(&fx.settings).text, "cat food.txt");
+        assert_eq!(editor.view(&fx.settings).completion, None);
     }
 
     #[test]
     fn typing_resets_active_path_cycle() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
-        apply_input(&mut editor, EditorInput::Complete, &settings);
-        apply_input(&mut editor, EditorInput::Insert("d".to_owned()), &settings);
+        let fx = PathCompletionFixture::new();
+        fx.files(&["food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
+        apply_input(&mut editor, EditorInput::Complete, &fx.settings);
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("d".to_owned()),
+            &fx.settings,
+        );
 
-        assert_eq!(editor.view(&settings).text, "cat food");
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some(".txt"));
+        assert_eq!(editor.view(&fx.settings).text, "cat food");
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some(".txt")
+        );
     }
 
     #[test]
     fn tab_cycle_skips_exact_file_match() {
-        let root = tempdir().unwrap();
-        fs::write(root.path().join("foo"), "").expect("write temp file");
-        fs::write(root.path().join("food.txt"), "").expect("write temp file");
-        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.path());
-        let mut editor = editor_with_input(&settings, "cat foo");
+        let fx = PathCompletionFixture::new();
+        fx.files(&["foo", "food.txt", "foot.txt"]);
+        let mut editor = fx.editor("cat foo");
 
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
-        apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("t.txt"));
-        apply_input(&mut editor, EditorInput::Complete, &settings);
-        assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("d.txt")
+        );
+        apply_input(&mut editor, EditorInput::Complete, &fx.settings);
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("t.txt")
+        );
+        apply_input(&mut editor, EditorInput::Complete, &fx.settings);
+        assert_eq!(
+            editor.view(&fx.settings).completion.as_deref(),
+            Some("d.txt")
+        );
     }
 }

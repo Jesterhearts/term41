@@ -182,7 +182,7 @@ mod tests {
             let pixel = buffer[((y + h) as usize - 1) * width + x as usize - 1];
             assert_eq!(
                 pixel,
-                super::super::pack_rgb(palette::Srgb::new(180, 180, 220))
+                super::super::raster::pack_rgb(palette::Srgb::new(180, 180, 220))
             );
         }
     }
@@ -273,8 +273,8 @@ mod tests {
         let (x, y, w, h) = button.rect;
         let pixel =
             (y + h * 0.5).round() as usize * width + (x + w - layout.cell_w * 0.5).round() as usize;
-        assert_eq!(first[pixel], super::super::pack_rgb(style.surface));
-        assert_eq!(last[pixel], super::super::pack_rgb(style.control));
+        assert_eq!(first[pixel], super::super::raster::pack_rgb(style.surface));
+        assert_eq!(last[pixel], super::super::raster::pack_rgb(style.control));
         let overlay = overlay::permission_modal(&modal, &layout, geometry.surface, &mut fonts);
         let tail = overlay
             .labels
@@ -286,7 +286,7 @@ mod tests {
         assert!((row..row + layout.cell_h as usize).any(|y| {
             last[y * width + col..y * width + col + "REVIEW".len() * layout.cell_w as usize]
                 .iter()
-                .any(|&px| px != super::super::pack_rgb(style.surface))
+                .any(|&px| px != super::super::raster::pack_rgb(style.surface))
         }));
     }
 
@@ -339,11 +339,11 @@ mod tests {
         };
         assert_eq!(
             fill(button(PermissionChoice::Allow)),
-            super::super::pack_rgb(style.highlight)
+            super::super::raster::pack_rgb(style.highlight)
         );
         assert_eq!(
             fill(button(PermissionChoice::Deny)),
-            super::super::pack_rgb(style.control)
+            super::super::raster::pack_rgb(style.control)
         );
     }
 }

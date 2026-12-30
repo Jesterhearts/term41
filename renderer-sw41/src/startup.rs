@@ -16,102 +16,185 @@ mod surface;
 mod tab_bar;
 mod wallpaper;
 
-#[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
-use std::time::Duration;
-
-#[cfg(test)]
-use chrome::paint_status_line_chrome;
-#[cfg(test)]
-use config41::ColorPalette;
 pub use drag_preview::DragPreviewImage;
 pub use drag_preview::DragPreviewImages;
 pub use drag_preview::drag_preview;
-#[cfg(test)]
-use font41::FontSystem;
-#[cfg(test)]
-use font41::GlyphRasterRequest;
-#[cfg(test)]
-use font41::attrs::CellAttrs;
-#[cfg(test)]
-use glyph_cache::GlyphCache;
-#[cfg(test)]
-use images::paint_visible_images;
-#[cfg(test)]
-use overlays::OverlayPainter;
 pub use painter::FrameResult;
 pub use painter::Painter;
-#[cfg(test)]
-use painter::StartupChrome;
-#[cfg(test)]
-use painter::TerminalFrameCache;
-#[cfg(test)]
-use painter::TerminalPaintCache;
-#[cfg(test)]
-use painter::build_startup_frame;
-#[cfg(test)]
-use painter::next_startup_redraw_deadline;
-#[cfg(test)]
-use painter::paint_frame;
-#[cfg(test)]
-use palette::Srgb;
 #[cfg(feature = "window")]
 pub use presenter::ImeCursorTracker;
 #[cfg(feature = "window")]
 pub use presenter::StartupPresenter;
 #[cfg(feature = "window")]
 pub use presenter::startup_grid_dimensions;
-#[cfg(test)]
-use raster::pack_rgb;
-#[cfg(test)]
-use renderer41::Overlays;
-#[cfg(test)]
-use renderer41::TabBarEntry;
-#[cfg(test)]
-use renderer41::TabContextMenu;
-#[cfg(test)]
-use renderer41::TabMenuLayout;
-#[cfg(test)]
-use renderer41::card::CardStyle;
-#[cfg(test)]
-use renderer41::compute_gutter_width;
-#[cfg(test)]
-use renderer41::frame_state::FrameChrome;
-#[cfg(test)]
-use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
-#[cfg(test)]
-use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
-#[cfg(test)]
-use renderer41::frame_state::TerminalFrame;
-#[cfg(test)]
-use renderer41::frame_state::TerminalFrameMode;
-#[cfg(test)]
-use renderer41::frame_state::terminal_cursor;
-#[cfg(test)]
-use renderer41::layout::FrameLayout;
-#[cfg(test)]
-use renderer41::layout::terminal_block_y_offset_rows;
-#[cfg(test)]
-use renderer41::paint::status_line_marker_glyph;
-#[cfg(test)]
-use smol_str::SmolStr;
 #[cfg(feature = "window")]
 pub use surface::PresentError;
-#[cfg(test)]
-use terminal41::TermSnapshot;
-#[cfg(test)]
-use terminal41::VisibleImage;
-#[cfg(test)]
-use utils41::Instant;
-#[cfg(test)]
-use view41::ViewId;
 
 #[cfg(test)]
 mod tests {
-    use terminal41::RowSnapshot;
+    use std::sync::Arc;
+    use std::time::Duration;
 
+    use config41::ColorPalette;
+    use font41::FontSystem;
+    use font41::GlyphRasterRequest;
+    use font41::attrs::CellAttrs;
+    use palette::Srgb;
+    use renderer41::Overlays;
+    use renderer41::TabBarEntry;
+    use renderer41::TabContextMenu;
+    use renderer41::TabMenuLayout;
+    use renderer41::card::CardStyle;
+    use renderer41::compute_gutter_width;
+    use renderer41::frame_state::FrameChrome;
+    use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+    use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
+    use renderer41::frame_state::TerminalFrame;
+    use renderer41::frame_state::TerminalFrameMode;
+    use renderer41::frame_state::terminal_cursor;
+    use renderer41::layout::FrameLayout;
+    use renderer41::layout::terminal_block_y_offset_rows;
+    use renderer41::paint::status_line_marker_glyph;
+    use smol_str::SmolStr;
+    use terminal41::RowSnapshot;
+    use terminal41::TermSnapshot;
+    use terminal41::VisibleImage;
+    use utils41::Instant;
+    use view41::ViewId;
+
+    use super::glyph_cache::GlyphCache;
+    use super::images;
+    use super::images::paint_visible_images;
+    use super::overlays::OverlayPainter;
+    use super::painter::PaintedFrame;
+    use super::painter::StartupChrome;
+    use super::painter::TerminalFrameCache;
+    use super::painter::TerminalPaintCache;
+    use super::painter::build_startup_frame;
+    use super::painter::next_startup_redraw_deadline;
+    use super::painter::paint_frame;
+    use super::raster;
+    use super::raster::pack_rgb;
     use super::*;
+
+    struct PaintHarness {
+        fonts: FontSystem,
+        glyphs: GlyphCache,
+        started: Instant,
+    }
+
+    impl PaintHarness {
+        fn new(size_px: f32) -> Self {
+            Self {
+                fonts: FontSystem::embedded(size_px, 1),
+                glyphs: GlyphCache::new(),
+                started: Instant::now(),
+            }
+        }
+
+        fn with_cell_size(
+            cell_w: u32,
+            cell_h: u32,
+        ) -> Self {
+            let mut harness = Self::new(16.0);
+            harness.fonts.set_cell_dimensions(cell_w, cell_h).unwrap();
+            harness
+        }
+
+        fn paint_with(
+            &mut self,
+            size: (u32, u32),
+            snap: &TermSnapshot,
+            images: &[VisibleImage],
+            gutter: bool,
+            overlays: &Overlays,
+            chrome: StartupChrome<'_>,
+        ) -> (Vec<u32>, PaintedFrame) {
+            let mut pixels = vec![0; (size.0 * size.1) as usize];
+            let frame = build_startup_frame(snap, images, 0, Duration::ZERO);
+            let painted = paint_frame(
+                &mut pixels,
+                size,
+                &mut self.fonts,
+                &mut self.glyphs,
+                &mut TerminalPaintCache::default(),
+                &snap.rows,
+                frame,
+                TerminalFrameMode::Live,
+                self.started,
+                gutter,
+                None,
+                &mut None,
+                &overlays.resolve(),
+                chrome,
+            );
+            (pixels, painted)
+        }
+    }
+
+    fn plain_layout(
+        cell_w: f32,
+        cell_h: f32,
+    ) -> FrameLayout {
+        FrameLayout {
+            cell_w,
+            cell_h,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        }
+    }
+
+    fn term_visible_images(
+        term: &terminal41::test_support::TestTerm,
+        now: Instant,
+    ) -> Vec<VisibleImage> {
+        terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.viewport_offset(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            now,
+        )
+        .collect()
+    }
+
+    fn test_visible_image(
+        id: u64,
+        image: image41::DecodedImage,
+        screen_col: i32,
+        display_width: u32,
+        display_height: u32,
+        z_index: i32,
+    ) -> VisibleImage {
+        VisibleImage {
+            name: None,
+            source_rect: None,
+            image,
+            id,
+            placement_order: id,
+            kitty_image_id: Some(id as u32 + 1),
+            kitty_pixel_revision: Some(1),
+            screen_row: 0,
+            screen_col,
+            clip_cell: None,
+            clip_bottom_row: None,
+            cell_fit: None,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            clipped_top_px: 0,
+            display_width,
+            display_height,
+            frame_index: 0,
+            next_frame_in: None,
+            z_index,
+        }
+    }
 
     pub(super) fn paint_test_overlay_scene(
         painter: &mut OverlayPainter<'_>,
@@ -647,17 +730,7 @@ mod tests {
     fn pinned_prompt_clips_image_paint_and_hit_testing_to_the_rows_below() {
         let mut term = terminal41::test_support::TestTerm::new(2, 2, 10, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=2,r=2,C=1;/wAA/w==\x1b\\");
-        let mut images: Vec<_> = terminal41::view::visible_images(
-            term.active(),
-            term.viewport(),
-            term.viewport_offset(),
-            term.cell_height(),
-            term.cell_width(),
-            term.kitty_images(),
-            term.palette(),
-            Instant::now(),
-        )
-        .collect();
+        let mut images = term_visible_images(&term, Instant::now());
         images[0].name = Some("test image".into());
         let mut snap = test_snapshot(2, 2, &[0, 1]);
         let mut fonts = FontSystem::embedded(8.0, 1);
@@ -693,26 +766,9 @@ mod tests {
         let paint = |term: &mut terminal41::test_support::TestTerm| {
             let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
             let snap = output.read();
-            let images: Vec<_> = terminal41::view::visible_images(
-                term.active(),
-                term.viewport(),
-                term.viewport_offset(),
-                term.cell_height(),
-                term.cell_width(),
-                term.kitty_images(),
-                term.palette(),
-                Instant::now(),
-            )
-            .collect();
-            let layout = FrameLayout {
-                cell_w: 8.0,
-                cell_h: 16.0,
-                baseline: 0.0,
-                gutter_px: 0.0,
-                tab_bar_h: 0.0,
-                block_y_offset: 16.0 * terminal_block_y_offset_rows(&snap.rows, snap) as f32,
-                sticky_prompt_at_top: false,
-            };
+            let images = term_visible_images(term, Instant::now());
+            let mut layout = plain_layout(8.0, 16.0);
+            layout.block_y_offset = 16.0 * terminal_block_y_offset_rows(&snap.rows, snap) as f32;
             let mut pixels = vec![0; 80 * 96];
             let clip = layout.terminal_image_clip(snap, 80.0, 96.0);
             paint_visible_images(&mut pixels, 80, 96, &images, &layout, clip);
@@ -736,26 +792,8 @@ mod tests {
     fn physical_kitty_rows_use_the_same_fitted_pitch_as_placeholders() {
         let mut term = terminal41::test_support::TestTerm::new(5, 3, 10, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=2,C=1;/wAA/w==\x1b\\\x1b[1;2H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
-        let images: Vec<_> = terminal41::view::visible_images(
-            term.active(),
-            term.viewport(),
-            term.viewport_offset(),
-            term.cell_height(),
-            term.cell_width(),
-            term.kitty_images(),
-            term.palette(),
-            Instant::now(),
-        )
-        .collect();
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 50.0 / 3.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
+        let images = term_visible_images(&term, Instant::now());
+        let layout = plain_layout(8.0, 50.0 / 3.0);
         let physical = &images[0];
         let mut placeholder = physical.clone();
         placeholder.clip_cell = Some((0, 0));
@@ -868,15 +906,7 @@ mod tests {
     #[test]
     fn find_keeps_the_query_suffix_and_caret_visible_when_text_is_wide() {
         let mut fonts = FontSystem::embedded(16.0, 1);
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
+        let layout = plain_layout(8.0, 16.0);
         for (cols, query, expected, caret) in [
             (12, "abcdefg", "Find: cdefg", 11),
             (12, "abcdef\u{754c}", "Find: def\u{754c}", 11),
@@ -917,30 +947,12 @@ mod tests {
             .as_bytes(),
         );
         let now = Instant::now();
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
+        let layout = plain_layout(8.0, 16.0);
         for (time, expected, animating) in [
             (now, 0xff0000, true),
             (now + Duration::from_secs(3), 0x0000ff, false),
         ] {
-            let images: Vec<_> = terminal41::view::visible_images(
-                term.active(),
-                term.viewport(),
-                term.viewport_offset(),
-                term.cell_height(),
-                term.cell_width(),
-                term.kitty_images(),
-                term.palette(),
-                time,
-            )
-            .collect();
+            let images = term_visible_images(&term, time);
             let snap = test_snapshot(80, 24, &[]);
             let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
             let mut buffer = [0u32; 1];
@@ -964,26 +976,8 @@ mod tests {
             )
             .as_bytes(),
         );
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        };
-        let images: Vec<_> = terminal41::view::visible_images(
-            term.active(),
-            term.viewport(),
-            term.viewport_offset(),
-            term.cell_height(),
-            term.cell_width(),
-            term.kitty_images(),
-            term.palette(),
-            Instant::now(),
-        )
-        .collect();
+        let layout = plain_layout(8.0, 16.0);
+        let images = term_visible_images(&term, Instant::now());
         let mut buffer = [0u32; 16 * 32];
         let clip = layout.terminal_image_clip(&test_snapshot(2, 2, &[]), 16.0, 32.0);
         paint_visible_images(&mut buffer, 16, 32, &images, &layout, clip);
@@ -1004,20 +998,11 @@ mod tests {
         let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let mut snap = snapshots.output_buffer().as_ref().clone();
         snap.cursor = None;
-        let image = terminal41::view::visible_images(
-            term.active(),
-            term.viewport(),
-            term.viewport_offset(),
-            term.cell_height(),
-            term.cell_width(),
-            term.kitty_images(),
-            term.palette(),
-            Instant::now(),
-        )
-        .next()
-        .expect("deep Kitty image");
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 8).unwrap();
+        let image = term_visible_images(&term, Instant::now())
+            .into_iter()
+            .next()
+            .expect("deep Kitty image");
+        let mut harness = PaintHarness::with_cell_size(8, 8);
         for (screen_col, x_offset, y_offset, image_height) in
             [(0, 0, 0, 8), (1, 0, 0, 8), (0, 4, 2, 4), (2, 0, 0, 8)]
         {
@@ -1029,22 +1014,12 @@ mod tests {
             image.display_width = 8;
             image.display_height = image_height;
             let images = [image.clone(), image];
-            let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
-            let mut pixels = [0; 16 * 8];
-            paint_frame(
-                &mut pixels,
+            let (pixels, _) = harness.paint_with(
                 (16, 8),
-                &mut fonts,
-                &mut GlyphCache::new(),
-                &mut TerminalPaintCache::default(),
-                &snap.rows,
-                frame,
-                TerminalFrameMode::Live,
-                Instant::now(),
+                &snap,
+                &images,
                 false,
-                None,
-                &mut None,
-                &Overlays::default().resolve(),
+                &Overlays::default(),
                 StartupChrome::default(),
             );
             let left = screen_col as usize * 8 + x_offset as usize;
@@ -1070,34 +1045,21 @@ mod tests {
 
     #[test]
     fn images_layer_around_explicit_backgrounds_and_text() {
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut snap = test_snapshot(4, 1, &[0]);
         let row = Arc::make_mut(&mut snap.rows[0]);
         row.bg[1..].fill(Srgb::new(0, 0, 255));
         row.bg_source[1..].fill(terminal41::ColorSource::Direct);
         row.cells[2..].fill("H".into());
-        let image = |z_index, screen_col: u32, display_width, pixel: [u8; 4]| VisibleImage {
-            name: None,
-            source_rect: None,
-            image: image41::DecodedImage::single_frame(1, 1, pixel.to_vec()),
-            id: u64::from(screen_col),
-            placement_order: u64::from(screen_col),
-            kitty_image_id: Some(screen_col + 1),
-            kitty_pixel_revision: Some(1),
-            screen_row: 0,
-            screen_col: screen_col as i32,
-            clip_cell: None,
-            clip_bottom_row: None,
-            cell_fit: None,
-            cell_x_offset: 0,
-            cell_y_offset: 0,
-            clipped_top_px: 0,
-            display_width,
-            display_height: 16,
-            frame_index: 0,
-            next_frame_in: None,
-            z_index,
+        let image = |z_index, screen_col: u32, display_width, pixel: [u8; 4]| {
+            test_visible_image(
+                u64::from(screen_col),
+                image41::DecodedImage::single_frame(1, 1, pixel.to_vec()),
+                screen_col as i32,
+                display_width,
+                16,
+                z_index,
+            )
         };
         let images = vec![
             image(1, 3, 8, [255, 0, 255, 128]),
@@ -1105,22 +1067,12 @@ mod tests {
             image(-1_073_741_825, 0, 32, [255, 0, 0, 255]),
             image(0, 3, 8, [0, 255, 0, 255]),
         ];
-        let frame = build_startup_frame(&snap, &images, 0, Duration::ZERO);
-        let mut pixels = [0; 32 * 16];
-        paint_frame(
-            &mut pixels,
+        let (pixels, _) = harness.paint_with(
             (32, 16),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            frame,
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &images,
             false,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome::default(),
         );
 
@@ -1143,32 +1095,14 @@ mod tests {
         snap.cursor = Some((0, 0));
         snap.cursor_style.blink = true;
         snap.cursor_style.shape = config41::CursorShape::Block;
-        let image = VisibleImage {
-            name: None,
-            source_rect: None,
-            image: image41::DecodedImage::single_frame(
-                32,
-                1,
-                [255, 0, 0, 255, 0, 255, 0, 0].repeat(16),
-            ),
-            id: 1,
-            placement_order: 1,
-            kitty_image_id: Some(1),
-            kitty_pixel_revision: Some(1),
-            screen_row: 0,
-            screen_col: 0,
-            clip_cell: None,
-            clip_bottom_row: None,
-            cell_fit: None,
-            cell_x_offset: 0,
-            cell_y_offset: 0,
-            clipped_top_px: 0,
-            display_width: 8,
-            display_height: 16,
-            frame_index: 0,
-            next_frame_in: None,
-            z_index: 1,
-        };
+        let image = test_visible_image(
+            1,
+            image41::DecodedImage::single_frame(32, 1, [255, 0, 0, 255, 0, 255, 0, 0].repeat(16)),
+            0,
+            8,
+            16,
+            1,
+        );
         let started = Instant::now();
         let mut glyphs = GlyphCache::new();
         let mut render = |terminal: &mut TerminalFrameCache, elapsed| {
@@ -1209,8 +1143,7 @@ mod tests {
 
     #[test]
     fn hidden_working_tabs_do_not_schedule_spark_redraws() {
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut snap = test_snapshot(12, 2, &[0, 1]);
         snap.cursor = None;
         let activity = terminal41::TabActivity {
@@ -1224,30 +1157,18 @@ mod tests {
             activity: Some(&activity),
             drag_left: None,
         })];
-        let mut glyph_cache = GlyphCache::new();
-        let app_started = Instant::now();
         for (width, height, expect_redraw) in [
             (96, 56, false),
             (97, 56, true),
             (97, 4, false),
             (96, 56, false),
         ] {
-            let size = (width, height);
-            let mut pixels = vec![0; (size.0 * size.1) as usize];
-            let frame = paint_frame(
-                &mut pixels,
-                size,
-                &mut fonts,
-                &mut glyph_cache,
-                &mut TerminalPaintCache::default(),
-                &snap.rows,
-                build_startup_frame(&snap, &[], 0, Duration::ZERO),
-                TerminalFrameMode::Live,
-                app_started,
+            let (_, frame) = harness.paint_with(
+                (width, height),
+                &snap,
+                &[],
                 false,
-                None,
-                &mut None,
-                &Overlays::default().resolve(),
+                &Overlays::default(),
                 StartupChrome {
                     frame: FrameChrome {
                         tabs: &tabs,
@@ -1271,26 +1192,15 @@ mod tests {
         term.process("\x1b[?25l\x1b[38;2;255;0;0;48;2;0;0;255m\u{2584}\u{2580}".as_bytes());
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.output_buffer();
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
-        let mut glyph_cache = GlyphCache::new();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
 
         for height in [16, 8] {
-            let mut pixels = vec![0; WIDTH * height];
-            paint_frame(
-                &mut pixels,
+            let (pixels, _) = harness.paint_with(
                 (WIDTH as u32, height as u32),
-                &mut fonts,
-                &mut glyph_cache,
-                &mut TerminalPaintCache::default(),
-                &snap.rows,
-                build_startup_frame(snap, &[], 0, Duration::ZERO),
-                TerminalFrameMode::Live,
-                Instant::now(),
+                snap,
+                &[],
                 false,
-                None,
-                &mut None,
-                &Overlays::default().resolve(),
+                &Overlays::default(),
                 StartupChrome::default(),
             );
 
@@ -1313,8 +1223,7 @@ mod tests {
         const TAB_HEIGHT: usize = 30;
         const ROWS: u32 = 42;
 
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 20).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 20);
         let mut snap = test_snapshot(8, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         let background = Srgb::new(255, 0, 0);
@@ -1324,21 +1233,12 @@ mod tests {
             row.bg_source.fill(terminal41::ColorSource::Direct);
         }
 
-        let mut pixels = vec![0; WIDTH * HEIGHT];
-        paint_frame(
-            &mut pixels,
+        let (pixels, _) = harness.paint_with(
             (WIDTH as u32, HEIGHT as u32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            build_startup_frame(&snap, &[], 0, Duration::ZERO),
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             true,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome {
                 frame: FrameChrome {
                     tabs: &[TabBarEntry::DropSlot],
@@ -1362,8 +1262,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_reverse_video_starts_at_the_window_edge() {
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut snap = test_snapshot(8, 2, &[0, 1]);
         snap.on_alt_screen = true;
         snap.cursor = None;
@@ -1378,21 +1277,12 @@ mod tests {
         blocks.fg_source.fill(terminal41::ColorSource::Direct);
 
         // Eight columns share the 12 gutter pixels, giving a pitch of 9.5.
-        let mut pixels = vec![0; 76 * 32];
-        paint_frame(
-            &mut pixels,
+        let (pixels, _) = harness.paint_with(
             (76, 32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            build_startup_frame(&snap, &[], 0, Duration::ZERO),
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             true,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome::default(),
         );
         for line in pixels[..76 * 16].as_chunks::<76>().0 {
@@ -1408,8 +1298,7 @@ mod tests {
         const HEIGHT: usize = 396;
         const ROWS: u32 = 24;
 
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
@@ -1421,21 +1310,12 @@ mod tests {
         row.fg.fill(Srgb::new(255, 0, 0));
         row.fg_source.fill(terminal41::ColorSource::Direct);
 
-        let mut pixels = vec![0; WIDTH * HEIGHT];
-        let painted = paint_frame(
-            &mut pixels,
+        let (pixels, painted) = harness.paint_with(
             (WIDTH as u32, HEIGHT as u32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            build_startup_frame(&snap, &[], 0, Duration::ZERO),
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             true,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome::default(),
         );
         assert_eq!(painted.gutter_px, 12.0);
@@ -1460,8 +1340,7 @@ mod tests {
         const WIDTH: usize = 140;
         const HEIGHT: usize = 134; // 8 rows at 16.75 pixels.
 
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut term = terminal41::test_support::TestTerm::new(16, 8, 0, 16, 8);
         term.process(
             concat!(
@@ -1478,21 +1357,12 @@ mod tests {
         let mut snap = snapshots.read().as_ref().clone();
         std::sync::Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
 
-        let mut pixels = vec![0; WIDTH * HEIGHT];
-        let painted = paint_frame(
-            &mut pixels,
+        let (pixels, painted) = harness.paint_with(
             (WIDTH as u32, HEIGHT as u32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            build_startup_frame(&snap, &[], 0, Duration::ZERO),
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             true,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome::default(),
         );
         assert_eq!(painted.gutter_px, 12.0);
@@ -1523,8 +1393,7 @@ mod tests {
         const TAB_HEIGHT: usize = 24;
         const ROWS: u32 = 36;
 
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
         snap.cursor = None;
         for row in &mut snap.rows {
@@ -1534,21 +1403,12 @@ mod tests {
             row.fg_source.fill(terminal41::ColorSource::Direct);
         }
 
-        let mut pixels = vec![0; WIDTH * HEIGHT];
-        paint_frame(
-            &mut pixels,
+        let (pixels, _) = harness.paint_with(
             (WIDTH as u32, HEIGHT as u32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            build_startup_frame(&snap, &[], 0, Duration::ZERO),
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             false,
-            None,
-            &mut None,
-            &Overlays::default().resolve(),
+            &Overlays::default(),
             StartupChrome {
                 frame: FrameChrome {
                     tabs: &[TabBarEntry::DropSlot],
@@ -1571,8 +1431,7 @@ mod tests {
 
     #[test]
     fn find_paints_below_the_last_match_and_status_row() {
-        let mut fonts = FontSystem::embedded(16.0, 1);
-        fonts.set_cell_dimensions(8, 16).unwrap();
+        let mut harness = PaintHarness::with_cell_size(8, 16);
         let (width, height) = (80, 50);
         let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
         snap.total_rows = 3;
@@ -1605,22 +1464,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let frame = build_startup_frame(&snap, &[], 0, Duration::ZERO);
-        let mut pixels = vec![0; width * height];
-        paint_frame(
-            &mut pixels,
+        let (pixels, _) = harness.paint_with(
             (width as u32, height as u32),
-            &mut fonts,
-            &mut GlyphCache::new(),
-            &mut TerminalPaintCache::default(),
-            &snap.rows,
-            frame,
-            TerminalFrameMode::Live,
-            Instant::now(),
+            &snap,
+            &[],
             false,
-            None,
-            &mut None,
-            &overlays.resolve(),
+            &overlays,
             StartupChrome::default(),
         );
 
@@ -1638,15 +1487,15 @@ mod tests {
 
     #[test]
     fn large_status_line_marker_stays_in_its_gutter_and_reverses_with_the_border() {
-        let mut fonts = FontSystem::embedded(48.0, 1);
-        let gutter = compute_gutter_width(fonts.cell_width()) as usize;
+        let mut harness = PaintHarness::new(48.0);
+        let gutter = compute_gutter_width(harness.fonts.cell_width()) as usize;
         assert_eq!(gutter, 12);
-        let glyph = status_line_marker_glyph(&mut fonts).unwrap();
-        let raster = GlyphRasterRequest::unscaled(&glyph, [255; 3]).rasterize(&fonts);
+        let glyph = status_line_marker_glyph(&mut harness.fonts).unwrap();
+        let raster = GlyphRasterRequest::unscaled(&glyph, [255; 3]).rasterize(&harness.fonts);
         assert!(raster.width as usize > gutter);
 
-        let width = gutter + 4 * fonts.cell_width() as usize;
-        let cell_h = fonts.cell_height() as usize;
+        let width = gutter + 4 * harness.fonts.cell_width() as usize;
+        let cell_h = harness.fonts.cell_height() as usize;
         let height = 2 * cell_h;
         let mut snap = test_snapshot(4, 1, &[0]);
         snap.total_rows = 2;
@@ -1661,21 +1510,12 @@ mod tests {
 
         for (reverse, border, backing) in [(false, fg, bg), (true, bg, fg)] {
             snap.screen_reverse = reverse;
-            let mut pixels = vec![0; width * height];
-            paint_frame(
-                &mut pixels,
+            let (pixels, _) = harness.paint_with(
                 (width as u32, height as u32),
-                &mut fonts,
-                &mut GlyphCache::new(),
-                &mut TerminalPaintCache::default(),
-                &snap.rows,
-                build_startup_frame(&snap, &[], 0, Duration::ZERO),
-                TerminalFrameMode::Live,
-                Instant::now(),
+                &snap,
+                &[],
                 true,
-                None,
-                &mut None,
-                &Overlays::default().resolve(),
+                &Overlays::default(),
                 StartupChrome::default(),
             );
 
