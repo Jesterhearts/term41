@@ -383,18 +383,18 @@ a limit.
   `max_persistent_history_per_dir` under `[command_editor]`. The default is `200`. Both editor
   limits have a minimum of `1`. Recall can also show older commands from global history.
 
-term41 checks that a save has finished before it reduces scrollback in existing tabs or trims saved
-commands. If it cannot confirm the save, a lower scrollback limit may only affect new tabs.
+On all platforms, live config reloads do not automatically discard existing scrollback in open tabs
+or trim saved command history. A lower `scrollback_lines` limit applies only to new tabs until
+confirmed, and lower command history limits stay deferred.
 
 To apply pending limits, choose `Apply history limits` in the command palette. Check the displayed
 values before pressing Enter. This can delete older saved commands from every directory. Escape
 cancels. Approval lasts for this process.
 
-Without manual approval on Windows, you may need to close all windows and start term41 again after
-saving. On Windows, if another writer is still active at startup, term41 launches without waiting
-and retries in the background. On Linux and macOS, when `config.toml` exists at startup, term41
-keeps all saved commands even after a restart, so you may need to run `Apply history limits` again
-after restarting.
+When `config.toml` exists at startup, term41 keeps all saved commands rather than pruning persistent
+history automatically, so run `Apply history limits` after restarting if you want to enforce a
+configured `max_persistent_history_per_dir` cap. On Windows, if another writer holds the file open
+at startup, term41 launches without waiting and retries in the background.
 
 To delete individual commands from persistent history, choose `Clear history entries...` in the
 command palette. The picker starts with the 4,000 newest distinct command and directory pairs. Type

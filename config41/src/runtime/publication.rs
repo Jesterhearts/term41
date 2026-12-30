@@ -1,9 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use notify::EventKind;
-
-use super::ConfigReload;
 use super::RetryBackoff;
 use super::installation::ConfigLoadError;
 use super::installation::load_stable_config;
@@ -15,67 +12,101 @@ pub(super) struct DeferredWarning {
 }
 
 pub(super) fn deferred_settings_warning(
-    reload: ConfigReload,
     path: &Path,
-    deferred: &[&str],
+    deferred_limits: &[&str],
+    deferred_layout: &[&str],
+    has_pending_limits: bool,
 ) -> Option<DeferredWarning> {
-    if deferred.is_empty() || reload == ConfigReload::Confirmed {
+    if deferred_limits.is_empty() && deferred_layout.is_empty() {
         return None;
     }
-    let settings = deferred.join(", ");
     let path = path.display();
-    if cfg!(target_os = "windows") {
-        return Some(DeferredWarning {
-            log: format!(
-                "Deferred config settings: {settings}. Could not confirm the save of {path}: the \
-                 Windows file watcher cannot distinguish a completed save from an ongoing write. \
-                 Restart term41 after the save finishes to apply these settings."
-            ),
-            notification: "Config settings deferred; restart term41 after saving.",
-        });
+    match (deferred_limits.is_empty(), deferred_layout.is_empty()) {
+        (false, true) => {
+            let limits = deferred_limits.join(", ");
+            if has_pending_limits {
+                Some(DeferredWarning {
+                    log: format!(
+                        "Deferred config settings: {limits}. Destructive history reductions in \
+                         {path} require confirmation via 'Apply history limits' before taking \
+                         effect. For omitted settings, set an explicit limit and then run 'Apply \
+                         history limits'."
+                    ),
+                    notification: "History limit reductions deferred; run Apply history limits to \
+                                   confirm.",
+                })
+            } else {
+                Some(DeferredWarning {
+                    log: format!(
+                        "Deferred config settings: {limits}. Lower history limits from omitted \
+                         settings in {path} are not applied automatically; set an explicit value \
+                         and run 'Apply history limits' to apply them."
+                    ),
+                    notification: "History limit reductions deferred; set explicit limits and run \
+                                   Apply history limits.",
+                })
+            }
+        }
+        (true, false) => {
+            let layout = deferred_layout.join(", ");
+            Some(DeferredWarning {
+                log: format!(
+                    "Deferred layout config settings after watcher overflow: {layout}. Re-save \
+                     {path} or restart to apply layout changes."
+                ),
+                notification: "Layout config changes deferred after watcher overflow; re-save \
+                               config to apply.",
+            })
+        }
+        (false, false) => {
+            let limits = deferred_limits.join(", ");
+            let layout = deferred_layout.join(", ");
+            let limits_advice = if has_pending_limits {
+                "Confirm explicit history reductions via 'Apply history limits' (for omitted \
+                 settings, set an explicit value first)."
+            } else {
+                "Set explicit history limits and run 'Apply history limits' to apply omitted \
+                 reductions."
+            };
+            Some(DeferredWarning {
+                log: format!(
+                    "Deferred config settings in {path}: history limits ({limits}) and layout \
+                     after watcher overflow ({layout}). {limits_advice} Re-save {path} or restart \
+                     to apply layout changes."
+                ),
+                notification: "Config limit and layout changes deferred; re-save config or run \
+                               Apply history limits.",
+            })
+        }
+        (true, true) => None,
     }
-    let (watcher, notification) = if cfg!(target_os = "linux") {
-        (
-            "the Linux file watcher",
-            "Config settings deferred; Linux could not confirm the save.",
-        )
-    } else if cfg!(target_os = "macos") {
-        (
-            "the macOS file watcher",
-            "Config settings deferred; macOS could not confirm the save.",
-        )
-    } else {
-        (
-            "the file watcher",
-            "Config settings deferred; could not confirm the save.",
-        )
-    };
-    Some(DeferredWarning {
-        log: format!(
-            "Deferred config settings: {settings}. Could not confirm the save of {path}: \
-             {watcher} cannot distinguish a completed save from an ongoing write. Persistent \
-             history pruning stays deferred. Other settings can be applied by restarting after \
-             the save finishes."
-        ),
-        notification,
-    })
 }
 
-pub(super) type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ConfigReload);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReloadOrigin {
+    Save,
+    Rescan,
+}
 
-#[derive(Default)]
-enum PendingPublication {
-    #[default]
-    Idle,
-    Scheduled {
-        reload: ConfigReload,
-        deadline: Instant,
-    },
+pub(super) struct ConfigReplacement {
+    pub(super) parsed: Result<ParsedConfig, ConfigLoadError>,
+    pub(super) origin: ReloadOrigin,
+}
+
+#[cfg(test)]
+impl ConfigReplacement {
+    pub(super) fn save(parsed: Result<ParsedConfig, ConfigLoadError>) -> Self {
+        Self {
+            parsed,
+            origin: ReloadOrigin::Save,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct ConfigPublication {
-    state: PendingPublication,
+    deadline: Option<Instant>,
+    rescan_only: bool,
     save_backoff: RetryBackoff,
 }
 
@@ -92,59 +123,44 @@ impl ConfigPublication {
         &mut self,
         deadline: Instant,
     ) {
-        let reload = if cfg!(target_os = "windows") {
-            ConfigReload::Confirmed
-        } else {
-            ConfigReload::Debounced
-        };
-        self.schedule(reload, deadline);
+        self.schedule(deadline, false);
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        match self.state {
-            PendingPublication::Idle => None,
-            PendingPublication::Scheduled { deadline, .. } => Some(deadline),
-        }
+        self.deadline
     }
 
     pub(super) fn cancel(&mut self) {
-        self.state = PendingPublication::Idle;
+        self.deadline = None;
+        self.rescan_only = false;
     }
 
     pub(super) fn rescan(
         &mut self,
         deadline: Instant,
     ) {
-        self.schedule(ConfigReload::Unconfirmed, deadline);
+        self.schedule(deadline, true);
     }
 
     pub(super) fn saved(
         &mut self,
-        kind: EventKind,
         deadline: Instant,
     ) {
-        self.schedule(save_confidence(kind), deadline);
+        self.schedule(deadline, false);
     }
 
     fn schedule(
         &mut self,
-        reload: ConfigReload,
         deadline: Instant,
+        rescan_only: bool,
     ) {
-        self.state = PendingPublication::Scheduled { reload, deadline };
+        self.deadline = Some(deadline);
+        self.rescan_only = rescan_only;
         self.save_backoff = RetryBackoff::default();
     }
 
-    fn retry(
-        &mut self,
-        reload: ConfigReload,
-    ) {
-        self.state = self
-            .save_backoff
-            .retry_at(Instant::now())
-            .map_or(PendingPublication::Idle, |deadline| {
-                PendingPublication::Scheduled { reload, deadline }
-            });
+    fn retry(&mut self) {
+        self.deadline = self.save_backoff.retry_at(Instant::now());
     }
 
     pub(super) fn flush(
@@ -152,63 +168,34 @@ impl ConfigPublication {
         path: &Path,
         queued_at: Instant,
     ) -> Option<ConfigReplacement> {
-        let PendingPublication::Scheduled { reload, deadline } = self.state else {
-            return None;
-        };
+        let deadline = self.deadline?;
         // Events ahead of the flush marker may have postponed publication.
         if deadline > queued_at {
             return None;
         }
-        self.state = PendingPublication::Idle;
+        self.deadline = None;
         // A rename can publish a file whose writer is still open, and a file
         // can also be replaced mid-read. Retry when the handle cannot be read
         // stably.
-        let replacement = load_stable_config(path);
-        if read_would_block(&replacement) {
-            self.retry(reload);
+        let parsed = load_stable_config(path);
+        if read_would_block(&parsed) {
+            self.retry();
             return None;
         }
+        let origin = if self.rescan_only {
+            ReloadOrigin::Rescan
+        } else {
+            ReloadOrigin::Save
+        };
+        self.rescan_only = false;
         self.save_backoff = RetryBackoff::default();
-        Some((replacement, reload))
+        Some(ConfigReplacement { parsed, origin })
     }
 }
 
 fn read_would_block(replacement: &Result<ParsedConfig, ConfigLoadError>) -> bool {
     matches!(replacement, Err(ConfigLoadError::Read { source, .. })
         if source.kind() == std::io::ErrorKind::WouldBlock)
-}
-
-pub(super) fn save_confidence(kind: EventKind) -> ConfigReload {
-    if confirmed_save(kind) {
-        ConfigReload::Confirmed
-    } else {
-        ConfigReload::Debounced
-    }
-}
-
-pub(super) fn confirmed_save(kind: EventKind) -> bool {
-    use notify::event::AccessKind;
-    use notify::event::AccessMode;
-
-    // Even a rename or one writer closing cannot prove that every writer is
-    // done. Windows validates these events by excluding writers with share
-    // modes; Linux and macOS use debounced reloads and require manual approval
-    // for destructive history reductions.
-    cfg!(target_os = "windows")
-        && (matches!(
-            kind,
-            EventKind::Access(AccessKind::Close(AccessMode::Write))
-        ) || renamed_into_place(kind))
-}
-
-fn renamed_into_place(kind: EventKind) -> bool {
-    use notify::event::ModifyKind;
-    use notify::event::RenameMode;
-
-    matches!(
-        kind,
-        EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-    )
 }
 
 #[cfg(test)]
@@ -226,7 +213,7 @@ mod tests {
         let now = Instant::now();
         let mut publication = ConfigPublication::default();
         publication.rescan(now);
-        publication.saved(EventKind::Any, now + Duration::from_millis(50));
+        publication.saved(now + Duration::from_millis(50));
         publication.cancel();
         assert_eq!(publication.deadline(), None);
         assert!(
@@ -234,5 +221,25 @@ mod tests {
                 .flush(&path, now + Duration::from_secs(1))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rescan_marks_origin_until_superseded_by_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "opacity = 0.7").unwrap();
+
+        let now = Instant::now();
+        let mut publication = ConfigPublication::default();
+        publication.rescan(now);
+        let rescanned = publication.flush(&path, now).unwrap();
+        assert_eq!(rescanned.origin, ReloadOrigin::Rescan);
+
+        publication.rescan(now);
+        publication.saved(now + Duration::from_millis(10));
+        let saved = publication
+            .flush(&path, now + Duration::from_millis(10))
+            .unwrap();
+        assert_eq!(saved.origin, ReloadOrigin::Save);
     }
 }

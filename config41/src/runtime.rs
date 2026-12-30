@@ -1,16 +1,15 @@
 //! Runtime configuration loading and live filesystem watching.
 //!
-//! Design note (Unix debounced watching): Linux intentionally uses the same
-//! path-based, directory-watched debounced reload model
-//! (`ConfigReload::Debounced`) as macOS instead of Linux `F_SETLEASE` read
-//! leases or `O_PATH` inode watches. Keeping one Unix watch pipeline avoids
-//! ~2,000 lines of Linux-only lease and inode-attachment machinery while still
-//! protecting destructive history reductions behind explicit
-//! `Apply history limits` approval. As an accepted tradeoff matching macOS,
-//! writes made through a separate hard-link alias (whether inside or outside
-//! the watched directories, rather than through the watched config, script, or
-//! catalog path itself) are not observed automatically, and Linux startup or
-//! rescan reads do not take a kernel read lease against concurrent writers.
+//! Design note (cross-platform debounced watching): All platforms (Linux,
+//! macOS, and Windows) share one path-based, directory-watched debounced
+//! reload model (`ConfigReload::Applied` /
+//! `ConfigReload::PendingLimitApproval`) rather than kernel read leases,
+//! `O_PATH` inode watches, or Windows-only save-confirmation branches.
+//! Non-destructive settings apply immediately on reload; destructive scrollback
+//! and history reductions always require explicit confirmation via
+//! `apply_history_limits`. As an accepted tradeoff, writes made through a
+//! separate hard-link alias (rather than through the watched config, script, or
+//! catalog path itself) are not observed automatically.
 //!
 //! Design note (single watcher): External script and completion catalog
 //! directories share the single `RecommendedWatcher` on the `config-watcher`
@@ -43,7 +42,6 @@ use parking_lot::Mutex;
 use crate::Config;
 use crate::command_editor::CompletionCatalogs;
 use crate::command_editor::read_catalog;
-use crate::schema::ParsedConfig;
 
 mod catalog_events;
 mod catalog_loads;
@@ -63,7 +61,6 @@ use catalog_loads::CatalogSink;
 use catalog_loads::has_work;
 use catalog_loads::next_direct_result;
 pub use installation::ConfigChange;
-use installation::ConfigLoadError;
 use installation::ConfigObservation;
 pub use installation::ConfigReload;
 use installation::install_config;
@@ -86,19 +83,24 @@ pub struct HistoryLimits {
 }
 
 /// One publication of file settings and their reload and approval state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub settings: Arc<Config>,
     pub pending_limits: HistoryLimits,
-    pub approved_limits: HistoryLimits,
     pub reload: ConfigReload,
+    allow_scrollback_trim: bool,
+}
+
+impl Default for ConfigSnapshot {
+    fn default() -> Self {
+        Self::from(Config::default())
+    }
 }
 
 impl ConfigSnapshot {
     /// Whether these settings may discard existing scrollback.
     pub fn allows_scrollback_trim(&self) -> bool {
-        self.reload == ConfigReload::Confirmed
-            || self.approved_limits.scrollback == Some(self.scrollback_lines)
+        self.allow_scrollback_trim
     }
 }
 
@@ -107,8 +109,8 @@ impl From<Config> for ConfigSnapshot {
         Self {
             settings: Arc::new(settings),
             pending_limits: HistoryLimits::default(),
-            approved_limits: HistoryLimits::default(),
             reload: ConfigReload::default(),
+            allow_scrollback_trim: true,
         }
     }
 }
@@ -124,17 +126,16 @@ impl Deref for ConfigSnapshot {
 struct LiveConfig {
     config: Arc<ConfigSnapshot>,
     confirmed_scrollback: u32,
-    confirmed_history_limit: usize,
+    omitted_editor_limit_deferred: bool,
 }
 
 impl LiveConfig {
     fn new(config: ConfigSnapshot) -> Self {
         let confirmed_scrollback = config.scrollback_lines;
-        let confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
         Self {
             config: Arc::new(config),
             confirmed_scrollback,
-            confirmed_history_limit,
+            omitted_editor_limit_deferred: false,
         }
     }
 }
@@ -202,16 +203,14 @@ fn approve_limits(
     }
     if let Some(count) = reviewed.per_directory {
         config.command_editor.max_persistent_history_per_dir = count;
-        live.confirmed_history_limit = count;
     }
-    let preserved_scrollback = snapshot
-        .approved_limits
-        .scrollback
-        .filter(|&lines| lines == config.scrollback_lines);
+    let scrollback_lines = config.scrollback_lines;
     snapshot.pending_limits = Default::default();
-    snapshot.approved_limits = crate::HistoryLimits {
-        scrollback: reviewed.scrollback.or(preserved_scrollback),
-        ..reviewed
+    snapshot.allow_scrollback_trim = scrollback_lines >= live.confirmed_scrollback;
+    snapshot.reload = if snapshot.allow_scrollback_trim && !live.omitted_editor_limit_deferred {
+        ConfigReload::Applied
+    } else {
+        ConfigReload::PendingLimitApproval
     };
     Some(ConfigChange {
         persistent_history_trim: reviewed.per_directory,
@@ -641,22 +640,24 @@ fn publish_config(
     current: &ConfigRuntime,
     config_path: &Path,
     catalogs: &mut CompletionCatalogs,
-    replacement: Result<ParsedConfig, ConfigLoadError>,
-    reload: ConfigReload,
+    replacement: publication::ConfigReplacement,
 ) -> Option<ConfigChange> {
-    let mut replacement = match replacement {
-        Ok(replacement) => replacement,
+    let mut parsed = match replacement.parsed {
+        Ok(parsed) => parsed,
         Err(error) => {
             warn!("{error}; keeping the last valid configuration");
             return None;
         }
     };
 
-    catalogs.update_editor(&mut replacement.config.command_editor);
-    let installed = install_config(current, replacement, reload);
-    if let Some(warning) =
-        publication::deferred_settings_warning(reload, config_path, &installed.deferred)
-    {
+    catalogs.update_editor(&mut parsed.config.command_editor);
+    let installed = install_config(current, parsed, replacement.origin);
+    if let Some(warning) = publication::deferred_settings_warning(
+        config_path,
+        &installed.deferred_limits,
+        &installed.deferred_layout,
+        installed.has_pending_limits,
+    ) {
         warn!("{}", warning.log);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         tracing::warn!(target: "term41::user_notification", "{}", warning.notification);
@@ -868,19 +869,12 @@ fn handle_flush(
     current: &ConfigRuntime,
     queued_at: Instant,
 ) -> Option<ConfigChange> {
-    let change =
-        state
-            .publication
-            .flush(config_path, queued_at)
-            .and_then(|(replacement, reload)| {
-                publish_config(
-                    current,
-                    config_path,
-                    &mut state.catalogs,
-                    replacement,
-                    reload,
-                )
-            });
+    let change = state
+        .publication
+        .flush(config_path, queued_at)
+        .and_then(|replacement| {
+            publish_config(current, config_path, &mut state.catalogs, replacement)
+        });
     let config_changed = change.is_some();
     let scripts_changed = state.script_events.flush(queued_at);
     if config_changed {
@@ -970,5 +964,5 @@ fn handle_fs_event(
     };
     catch_up_newly_watched_dirs(state, current, &added, None);
 
-    record_config_publication(&mut state.publication, deadline, &event, &impact);
+    record_config_publication(&mut state.publication, deadline, &impact);
 }

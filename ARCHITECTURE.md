@@ -320,8 +320,8 @@ backends.
 - **Live configuration (`config41`):** Stores the active `Config` in a lock-free `ArcSwap` and
   watches `config.toml`, completion catalogs, and `scripts/*.lua` via `notify` with debounced
   reloads. Invalid saves are logged and leave the last valid configuration active. Lowering
-  `scrollback_lines` or persistent history limits trims stored data only after a confirmed save or
-  explicit approval in the command palette.
+  `scrollback_lines` or persistent history limits trims stored data only after explicit approval via
+  `Apply history limits` in the command palette.
 - **Shell integration (`hooks41`):** Optionally installs startup hooks for bash (when not using
   native POSIX startup), zsh, fish, nushell, and PowerShell. For bash, zsh, fish, and PowerShell,
   `hooks41` generates a per-session prompt authentication token so `terminal41` can distinguish

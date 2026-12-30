@@ -544,10 +544,10 @@ hooks = true
   startup, a missing or unreadable file falls back to built-in defaults. On reload, a read or parse
   error is logged and term41 keeps the last valid configuration until a later save succeeds. Run
   with `warn` logging to inspect ignored or invalid individual values.
-- **History and scrollback protection:** Lowering `scrollback_lines` or
-  `[command_editor].max_persistent_history_per_dir` trims existing tabs or saved history only after
-  term41 confirms that the save completed. When it cannot confirm a save automatically, you can
-  review and apply pending limits with `Apply history limits` in the command palette.
+- **History and scrollback protection:** Lowering `scrollback_lines`,
+  `[command_editor].max_history`, or `[command_editor].max_persistent_history_per_dir` never trims
+  existing tabs or saved history automatically on live reloads. Review and confirm pending limits
+  with `Apply history limits` in the command palette.
 - **Keybindings:** Setting `keybindings` replaces the default shortcuts by default. Set
   `merge_keybindings = true` to merge your entries with the defaults, and use `action = "None"` (or
   `"Unbind"`) to disable individual defaults. Unbound actions remain accessible from the command

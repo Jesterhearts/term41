@@ -16,6 +16,7 @@ use notify::event::ModifyKind;
 use notify::event::RemoveKind;
 use notify::event::RenameMode;
 
+use super::installation::ConfigLoadError;
 use super::installation::MAX_CONFIG_BYTES;
 use super::installation::load_from;
 #[cfg(unix)]
@@ -85,7 +86,7 @@ fn each_windows_rename_can_retry_after_its_writer_closes() {
         std::fs::rename(&staging, &path).unwrap();
 
         let now = Instant::now();
-        publication.saved(EventKind::Modify(ModifyKind::Name(RenameMode::To)), now);
+        publication.saved(now);
         assert!(publication.flush(&path, now).is_none());
         let retry_at = publication.deadline().unwrap();
         assert!(retry_at >= now + WATCH_DEBOUNCE);
@@ -93,10 +94,9 @@ fn each_windows_rename_can_retry_after_its_writer_closes() {
 
         write!(writer, "00").unwrap();
         drop(writer);
-        let (replacement, confidence) = publication.flush(&path, retry_at).unwrap();
-        assert_eq!(confidence, ConfigReload::Confirmed);
+        let replacement = publication.flush(&path, retry_at).unwrap();
         assert_eq!(
-            replacement.unwrap().configured_limits.per_directory,
+            replacement.parsed.unwrap().configured_limits.per_directory,
             Some(save * 100)
         );
         assert_eq!(publication.deadline(), None);
@@ -295,7 +295,7 @@ fn native_watcher_applies_debounced_fields_on_direct_symlink_publication() {
         assert_eq!(config.font_size, 25.0);
         assert!(!config.gutter);
         assert_eq!(config.status_line, crate::StatusLineMode::Indicator);
-        // Debounced reloads defer destructive command and persistent history
+        // Live reloads defer destructive command and persistent history
         // reductions until explicitly approved.
         assert_eq!(
             config.command_editor.max_history,
@@ -779,7 +779,7 @@ fn replacing_the_config_ancestor_preserves_config_and_script_watches() {
                     config.font_size == 28.0
                         && config.opacity == 0.7
                         && config.background_opacity == 0.6
-                        && config.reload == ConfigReload::Debounced
+                        && config.reload == ConfigReload::Applied
                 },
             );
 
@@ -790,7 +790,7 @@ fn replacing_the_config_ancestor_preserves_config_and_script_watches() {
                     changes,
                     "subsequent debounced config save",
                     |config| {
-                        config.font_size == size as f32 && config.reload == ConfigReload::Debounced
+                        config.font_size == size as f32 && config.reload == ConfigReload::Applied
                     },
                 );
             }
@@ -901,7 +901,7 @@ fn follows_external_config_ancestor_replacement_and_subsequent_saves() {
         std::os::unix::fs::symlink(&target, path).unwrap();
         let wait_for_size = |size| {
             wait_for_config(current, changes, "debounced external config", |config| {
-                config.font_size == size && config.reload == ConfigReload::Debounced
+                config.font_size == size && config.reload == ConfigReload::Applied
             });
         };
         wait_for_size(25.0);
@@ -1254,8 +1254,7 @@ fn reloading_an_invalid_replacement_does_not_enable_default_shortcuts() {
             &current,
             &path,
             &mut CompletionCatalogs::default(),
-            load_from(&path),
-            ConfigReload::Confirmed,
+            publication::ConfigReplacement::save(load_from(&path)),
         ),
         Some(ConfigChange::SETTINGS)
     );
@@ -1300,8 +1299,7 @@ keybindings = [
             &current,
             &path,
             &mut CompletionCatalogs::default(),
-            load_from(&path),
-            ConfigReload::Confirmed,
+            publication::ConfigReplacement::save(load_from(&path)),
         ),
         Some(ConfigChange::SETTINGS)
     );
@@ -1322,8 +1320,7 @@ keybindings = [{ keys = "Ctrl+Alt+F", action = "JumpToPreviousFailed" }]
             &current,
             &path,
             &mut CompletionCatalogs::default(),
-            load_from(&path),
-            ConfigReload::Confirmed,
+            publication::ConfigReplacement::save(load_from(&path)),
         ),
         Some(ConfigChange::SETTINGS)
     );
@@ -1686,8 +1683,7 @@ fn failed_publications_keep_the_last_config_until_a_valid_reload() {
             &current,
             &path,
             &mut catalogs,
-            replacement,
-            ConfigReload::Confirmed,
+            publication::ConfigReplacement::save(replacement),
         )
     };
     let assert_unchanged = || {
@@ -1695,7 +1691,7 @@ fn failed_publications_keep_the_last_config_until_a_valid_reload() {
         let config = &current.as_ref().unwrap().config;
         assert_eq!(config.font_size, 37.0);
         assert!(!config.gutter);
-        assert_eq!(config.reload, ConfigReload::Unconfirmed);
+        assert_eq!(config.reload, ConfigReload::Applied);
         assert_eq!(config.command_editor, previous_editor);
     };
 
@@ -1735,19 +1731,14 @@ fn failed_publications_keep_the_last_config_until_a_valid_reload() {
         ),
     )
     .unwrap();
-    assert_eq!(
-        publish(load_from(&path)),
-        Some(ConfigChange {
-            persistent_history_trim: Some(10),
-            ..ConfigChange::SETTINGS
-        })
-    );
+    assert_eq!(publish(load_from(&path)), Some(ConfigChange::SETTINGS));
     let current = current.lock();
     let config = &current.as_ref().unwrap().config;
     assert_eq!(config.font_size, 19.0);
     assert!(config.gutter);
-    assert_eq!(config.reload, ConfigReload::Confirmed);
-    assert_eq!(config.command_editor.max_persistent_history_per_dir, 10);
+    assert_eq!(config.reload, ConfigReload::PendingLimitApproval);
+    assert_eq!(config.command_editor.max_persistent_history_per_dir, 50);
+    assert_eq!(config.pending_limits.per_directory, Some(10));
     assert_eq!(config.command_editor.command_completions.as_ref(), entries);
 }
 

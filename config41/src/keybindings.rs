@@ -107,7 +107,7 @@ pub enum Action {
     CloseWindow,
     /// Review and close all windows in this process.
     QuitApplication,
-    /// Review explicit history limits from an unconfirmed save.
+    /// Review and confirm deferred history limit reductions.
     ApplyHistoryLimits,
     /// Switch to the next tab (wraps around).
     NextTab,

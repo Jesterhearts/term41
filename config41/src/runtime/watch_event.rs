@@ -10,7 +10,6 @@ use notify::event::ModifyKind;
 use notify::event::RenameMode;
 
 use super::publication::ConfigPublication;
-use super::publication::confirmed_save;
 use super::watch_paths::WatchPaths;
 use super::watch_paths::is_script_file_in;
 use super::watch_paths::touches_strict_ancestor;
@@ -206,7 +205,6 @@ fn classify_script_impact(
 pub(super) fn record_config_publication(
     publication: &mut ConfigPublication,
     deadline: Instant,
-    event: &Event,
     impact: &WatchEventImpact,
 ) {
     if !impact.touches_config {
@@ -217,13 +215,12 @@ pub(super) fn record_config_publication(
         publication.cancel();
         return;
     }
-    // Linux intentionally matches macOS by scheduling a debounced reload on
-    // `Create(_)` without `ACCESS_CLOSE_NOWRITE` / `F_SETLEASE` open tracking.
-    // This ensures empty symlink and hard-link replacements always reload; an
-    // active write after creation still cancels the debounce via `data_write`
-    // until `Close(Write)` arrives.
+    // Schedule a debounced reload on write completion or creation so empty
+    // symlink and hard-link replacements always reload; on Linux an active
+    // write after creation cancels the debounce via `data_write` until
+    // `Close(Write)` arrives.
     if impact.write_complete {
-        publication.saved(event.kind, deadline);
+        publication.saved(deadline);
     }
 }
 
@@ -239,7 +236,12 @@ pub(super) fn write_complete(kind: EventKind) -> bool {
                 | EventKind::Create(_)
         )
     } else {
-        confirmed_save(kind) || matches!(kind, EventKind::Modify(_) | EventKind::Create(_))
+        matches!(
+            kind,
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+                | EventKind::Modify(_)
+                | EventKind::Create(_)
+        )
     }
 }
 
@@ -270,8 +272,8 @@ mod tests {
 
         let mut publication = ConfigPublication::default();
         let deadline = Instant::now();
-        publication.saved(EventKind::Any, deadline);
-        record_config_publication(&mut publication, deadline, &event, &impact);
+        publication.saved(deadline);
+        record_config_publication(&mut publication, deadline, &impact);
         assert_eq!(publication.deadline(), None);
     }
 }

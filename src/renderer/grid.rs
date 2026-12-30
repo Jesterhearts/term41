@@ -1,10 +1,6 @@
 use std::sync::Arc;
 
 use config41::Config;
-#[cfg(test)]
-use config41::ConfigReload;
-#[cfg(test)]
-use config41::ConfigSnapshot;
 use font41::FontSystem;
 use renderer_sw41::StartupPresenter;
 use terminal41::Terminal;
@@ -145,7 +141,7 @@ fn apply_terminal_settings(
 
 #[cfg(test)]
 #[test]
-fn only_confirmed_or_explicitly_approved_limits_trim_existing_scrollback() {
+fn apply_terminal_settings_trims_existing_scrollback_only_when_allowed() {
     use terminal41::test_support::TestTerm;
     use terminal41::view::rendered_rows_len;
 
@@ -156,24 +152,18 @@ fn only_confirmed_or_explicitly_approved_limits_trim_existing_scrollback() {
     let rows = |term: &TestTerm| rendered_rows_len(term.active(), term.viewport());
     let initial_rows = rows(&term);
     assert!(initial_rows > 7);
-    let mut config = ConfigSnapshot::from(Config {
+    let mut config = Config {
         scrollback_lines: 5,
         ..Config::default()
-    });
-    for reload in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
-        config.reload = reload;
-        apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
-        assert_eq!(rows(&term), initial_rows);
-    }
-    config.approved_limits.scrollback = Some(6);
-    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
+    };
+    apply_terminal_settings(&mut term.inner, &config, false);
     assert_eq!(rows(&term), initial_rows);
-    config.approved_limits.scrollback = Some(5);
-    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
+
+    apply_terminal_settings(&mut term.inner, &config, true);
     assert_eq!(rows(&term), 7);
-    config.reload = ConfigReload::Confirmed;
-    Arc::make_mut(&mut config.settings).scrollback_lines = 3;
-    apply_terminal_settings(&mut term.inner, &config, config.allows_scrollback_trim());
+
+    config.scrollback_lines = 3;
+    apply_terminal_settings(&mut term.inner, &config, true);
     assert_eq!(rows(&term), 5);
 }
 

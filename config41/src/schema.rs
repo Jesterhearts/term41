@@ -208,14 +208,6 @@ struct InvalidHistoryLimits {
 }
 
 impl ParsedConfig {
-    #[cfg(feature = "file-config")]
-    pub(crate) fn valid_persistent_history_limit(&self) -> Option<usize> {
-        self.invalid_history
-            .max_persistent_history_per_dir
-            .is_none()
-            .then_some(self.config.command_editor.max_persistent_history_per_dir)
-    }
-
     pub(crate) fn resolve(
         mut self,
         previous: Option<&Config>,

@@ -179,9 +179,9 @@ impl crate::PaneCore {
 }
 
 impl crate::Terminal {
-    /// Apply live settings from a source that cannot confirm a completed save.
-    /// A lower scrollback limit would discard rows even if the next reload
-    /// restores it.
+    /// Apply live settings without lowering the existing scrollback limit.
+    /// Lowering the limit before confirmation would discard rows even if a
+    /// subsequent reload restores it.
     pub fn apply_settings_preserving_scrollback(
         &mut self,
         mut settings: RuntimeSettings<'_>,
