@@ -142,11 +142,7 @@ impl CachedBackground {
             });
             return (painted, None);
         }
-        let advanced = self
-            .playback
-            .advance_numbered()
-            .map(|(sequence, frame)| (sequence, Arc::clone(&frame)));
-        if let Some((sequence, frame)) = advanced {
+        if let Some((sequence, frame)) = self.playback.advance_numbered() {
             self.sequence = sequence;
             self.frame = Some(frame);
         } else if self.playback.last_sequence() == 0 && !self.playback.is_usable() {

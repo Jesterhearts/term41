@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(any(feature = "oxideav", test))]
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::io::Read;
@@ -19,10 +21,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use arc_swap::ArcSwap;
+use arc_swap::Guard;
 use arrayvec::ArrayVec;
-use atomic_refcell::AtomicRef;
-use atomic_refcell::AtomicRefCell;
-use atomic_refcell::AtomicRefMut;
 use utils41::Instant;
 
 use super::BackgroundFrame;
@@ -40,8 +41,6 @@ static STARTUP_DECODES: AtomicUsize = AtomicUsize::new(0);
 // Reopening a looping H.264 stream can take over 150 ms before the first
 // picture is ready. Allow about 267 ms at 30 fps, subject to the byte cap.
 const MAX_AHEAD_FRAMES: usize = 8;
-// Current frame, decode-ahead, and one spare for a stalled upload.
-const SLOT_COUNT: usize = MAX_AHEAD_FRAMES + 2;
 #[cfg(feature = "oxideav")]
 const MAX_AHEAD_BYTES: usize = 128 * 1024 * 1024;
 
@@ -238,7 +237,7 @@ impl BackgroundPlayback {
                 state.frame.is_none() && !state.finished
             })
             .unwrap();
-        shared.current_frame(&state, &mut self.seen)
+        state.current_frame(&mut self.seen)
     }
 
     /// Wait for the first frame while letting a superseded loader release its
@@ -251,7 +250,7 @@ impl BackgroundPlayback {
         let mut state = shared.state.lock().unwrap();
         while !canceled.load(Ordering::Acquire) {
             if state.frame.is_some() || state.finished {
-                return shared.current_frame(&state, &mut self.seen);
+                return state.current_frame(&mut self.seen);
             }
             (state, _) = shared
                 .changed
@@ -264,33 +263,22 @@ impl BackgroundPlayback {
     /// Return the current frame if it has changed, without waiting for
     /// decoding.
     pub fn advance(&mut self) -> Option<Arc<BackgroundFrame>> {
-        self.advance_borrowed().as_deref().cloned()
+        self.advance_numbered().map(|(_, frame)| frame)
     }
 
     /// Sample a published frame without activating playback, waiting for the
     /// decoder, or consuming the first frame of the live renderer.
     pub fn snapshot(&self) -> Option<Arc<BackgroundFrame>> {
-        let shared = &self.source.0;
-        shared
-            .read_frame(&shared.schedule(), &mut 0)
-            .as_deref()
-            .cloned()
+        self.source.0.schedule().read_frame(&mut 0)
     }
 
-    /// Pin just the selected slot while uploading its pixels. Drop the guard
-    /// after upload so the decoder can reuse the storage.
-    pub fn advance_borrowed(&mut self) -> Option<AtomicRef<'_, Arc<BackgroundFrame>>> {
-        self.advance_numbered().map(|(_, frame)| frame)
-    }
-
-    /// Return the sequence with the pinned pixels so shared uploaders can
+    /// Return the sequence with the frame pixels so shared uploaders can
     /// reject stale frames.
-    pub fn advance_numbered(&mut self) -> Option<(u64, AtomicRef<'_, Arc<BackgroundFrame>>)> {
+    pub fn advance_numbered(&mut self) -> Option<(u64, Arc<BackgroundFrame>)> {
         if !self.active {
             return None;
         }
-        let shared = &self.source.0;
-        let frame = shared.read_frame(&shared.schedule(), &mut self.seen)?;
+        let frame = self.source.0.schedule().read_frame(&mut self.seen)?;
         Some((self.seen, frame))
     }
 
@@ -414,20 +402,12 @@ struct SharedFrames {
     paused: Option<std::sync::mpsc::Sender<()>>,
     waiters: Mutex<Vec<(Weak<()>, std::thread::Thread)>>,
     changed: Condvar,
-    slots: [AtomicRefCell<Slot>; SLOT_COUNT],
-    schedules: [AtomicRefCell<FrameState>; 3],
-    head: AtomicUsize,
+    schedule: ArcSwap<FrameState>,
 }
 
-#[derive(Default)]
-struct Slot {
-    sequence: u64,
-    frame: Option<Arc<BackgroundFrame>>,
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ScheduledFrame {
-    slot: usize,
+    frame: Arc<BackgroundFrame>,
     delay: Option<Duration>,
 }
 
@@ -450,142 +430,19 @@ impl SharedFrames {
         }
     }
 
-    // The state mutex serializes publishers. Readers borrow a schedule only
-    // long enough to copy its indices and timing, never during an upload.
+    // The state mutex serializes publishers. Readers load the published
+    // schedule without locking or cloning pixel buffers.
     fn publish(
         &self,
         state: &FrameState,
     ) {
-        let head = self.head.load(Ordering::Relaxed);
-        loop {
-            for offset in 1..self.schedules.len() {
-                let index = (head + offset) % self.schedules.len();
-                if let Ok(mut target) = self.schedules[index].try_borrow_mut() {
-                    *target = state.clone();
-                    drop(target);
-                    self.head.store(index, Ordering::Release);
-                    self.changed.notify_all();
-                    return;
-                }
-            }
-            std::thread::yield_now();
-        }
+        self.schedule.store(Arc::new(state.clone()));
+        self.changed.notify_all();
     }
 
-    fn schedule(&self) -> FrameState {
-        // Only unpublished schedules are writable. A conflict means the
-        // head moved, so read its replacement rather than inventing a redraw.
-        loop {
-            let index = self.head.load(Ordering::Acquire);
-            if let Ok(schedule) = self.schedules[index].try_borrow()
-                && self.head.load(Ordering::Acquire) == index
-            {
-                return schedule.clone();
-            }
-            std::hint::spin_loop();
-        }
+    fn schedule(&self) -> Guard<Arc<FrameState>> {
+        self.schedule.load()
     }
-
-    fn current_frame(
-        &self,
-        state: &FrameState,
-        seen: &mut u64,
-    ) -> Option<Arc<BackgroundFrame>> {
-        let mut sequence = 0;
-        let frame = self.read_frame(state, &mut sequence)?;
-        *seen = sequence;
-        Some(frame.clone())
-    }
-
-    fn read_frame<'a>(
-        &'a self,
-        state: &FrameState,
-        seen: &mut u64,
-    ) -> Option<AtomicRef<'a, Arc<BackgroundFrame>>> {
-        let now = Instant::now();
-        let current = state.current_at(now);
-        if current.sequence == *seen {
-            return None;
-        }
-        let frame = current.frame?;
-        let slot = self.slots[frame.slot].try_borrow().ok()?;
-        // The decoder can retire and reuse a slot between the two borrows.
-        if slot.sequence != current.sequence {
-            return None;
-        }
-        if *seen != 0
-            && let Some(delay) = frame.delay
-            && let Some(end) = current.next_frame_at
-        {
-            log::trace!(
-                target: "term41_pacing",
-                "background sequence={} skipped={} budget_us={} late_us={}",
-                current.sequence,
-                current.sequence.saturating_sub(*seen).saturating_sub(1),
-                delay.as_micros(),
-                frame_lateness(now, end, delay).as_micros()
-            );
-        }
-        *seen = current.sequence;
-        Some(AtomicRef::map(slot, |entry| {
-            entry.frame.as_ref().expect("published frame")
-        }))
-    }
-
-    fn claim(
-        &self,
-        state: &FrameState,
-        count: usize,
-    ) -> Option<WriteSlot<'_>> {
-        // Keep the last slot in reserve. A large frame can cost 128 MiB,
-        // so only allocate the spare if a reader pins an older frame.
-        let normal = count - 1;
-        let start = state
-            .upcoming
-            .last()
-            .or(state.frame.as_ref())
-            .map_or(0, |f| f.slot + 1);
-        let mut retained = None;
-        for offset in 0..count {
-            let index = if offset == normal {
-                normal
-            } else {
-                (start + offset) % normal
-            };
-            if state
-                .frame
-                .iter()
-                .chain(&state.upcoming)
-                .any(|f| f.slot == index)
-            {
-                continue;
-            }
-            let Ok(mut slot) = self.slots[index].try_borrow_mut() else {
-                continue;
-            };
-            // Prefer recycling pixels, but a subscriber's owned frame must
-            // never hold a retired slot. Save one as a fallback.
-            if let Some(frame) = &mut slot.frame
-                && Arc::get_mut(frame).is_none()
-            {
-                retained.get_or_insert(WriteSlot { index, slot });
-                continue;
-            }
-            // A failed decode must not leave an old sequence pointing at
-            // storage that has already been taken for reuse.
-            slot.sequence = 0;
-            return Some(WriteSlot { index, slot });
-        }
-        let mut target = retained?;
-        target.slot.sequence = 0;
-        target.slot.frame = None;
-        Some(target)
-    }
-}
-
-struct WriteSlot<'a> {
-    index: usize,
-    slot: AtomicRefMut<'a, Slot>,
 }
 
 #[derive(Clone, Default)]
@@ -599,14 +456,51 @@ struct FrameState {
     finished: bool,
 }
 
-struct CurrentFrame {
-    frame: Option<ScheduledFrame>,
+struct CurrentFrame<'a> {
+    frame: Option<&'a ScheduledFrame>,
     sequence: u64,
     offset: usize,
     next_frame_at: Option<Instant>,
 }
 
 impl FrameState {
+    fn current_frame(
+        &self,
+        seen: &mut u64,
+    ) -> Option<Arc<BackgroundFrame>> {
+        let mut sequence = 0;
+        let frame = self.read_frame(&mut sequence)?;
+        *seen = sequence;
+        Some(frame)
+    }
+
+    fn read_frame(
+        &self,
+        seen: &mut u64,
+    ) -> Option<Arc<BackgroundFrame>> {
+        let now = Instant::now();
+        let current = self.current_at(now);
+        if current.sequence == *seen {
+            return None;
+        }
+        let scheduled = current.frame?;
+        if *seen != 0
+            && let Some(delay) = scheduled.delay
+            && let Some(end) = current.next_frame_at
+        {
+            log::trace!(
+                target: "term41_pacing",
+                "background sequence={} skipped={} budget_us={} late_us={}",
+                current.sequence,
+                current.sequence.saturating_sub(*seen).saturating_sub(1),
+                delay.as_micros(),
+                frame_lateness(now, end, delay).as_micros()
+            );
+        }
+        *seen = current.sequence;
+        Some(Arc::clone(&scheduled.frame))
+    }
+
     fn present(
         &mut self,
         frame: ScheduledFrame,
@@ -625,9 +519,9 @@ impl FrameState {
     fn current_at(
         &self,
         now: Instant,
-    ) -> CurrentFrame {
+    ) -> CurrentFrame<'_> {
         let mut current = CurrentFrame {
-            frame: self.frame,
+            frame: self.frame.as_ref(),
             sequence: self.sequence,
             offset: 0,
             next_frame_at: self.next_frame_at,
@@ -637,7 +531,7 @@ impl FrameState {
             let Some(deadline) = current.next_frame_at.filter(|&at| at <= now) else {
                 break;
             };
-            current.frame = Some(*frame);
+            current.frame = Some(frame);
             current.sequence += 1;
             current.offset += 1;
             current.next_frame_at = frame.delay.and_then(|delay| deadline.checked_add(delay));
@@ -812,16 +706,22 @@ fn publish_frame(
     shared: &SharedFrames,
     frame: BackgroundFrame,
 ) -> bool {
-    let Some(slot) = wait_for_decode_slot(shared, MAX_AHEAD_FRAMES) else {
-        return false;
-    };
-    publish_slot(shared, slot, frame)
+    publish_frame_arc(shared, Arc::new(frame))
 }
 
-fn publish_slot(
+fn publish_frame_arc(
     shared: &SharedFrames,
-    mut target: WriteSlot<'_>,
-    frame: BackgroundFrame,
+    frame: Arc<BackgroundFrame>,
+) -> bool {
+    if !wait_for_decode_capacity(shared, MAX_AHEAD_FRAMES) {
+        return false;
+    }
+    publish_decoded_frame(shared, frame)
+}
+
+fn publish_decoded_frame(
+    shared: &SharedFrames,
+    frame: Arc<BackgroundFrame>,
 ) -> bool {
     let mut state = shared.state.lock().unwrap();
     loop {
@@ -837,16 +737,9 @@ fn publish_slot(
     let now = Instant::now();
     state.present_due(now);
     let scheduled = ScheduledFrame {
-        slot: target.index,
         delay: frame.delay,
+        frame,
     };
-    target.slot.sequence = state.sequence + state.upcoming.len() as u64 + 1;
-    if let Some(existing) = target.slot.frame.as_mut().and_then(Arc::get_mut) {
-        *existing = frame;
-    } else {
-        target.slot.frame = Some(Arc::new(frame));
-    }
-    drop(target);
     let deadline = state.next_frame_at;
     if deadline.is_none_or(|at| at <= now) {
         // Start a fresh clock on startup or after the decoder fell behind.
@@ -870,10 +763,10 @@ fn publish_slot(
     true
 }
 
-fn wait_for_decode_slot(
+fn wait_for_decode_capacity(
     shared: &SharedFrames,
     capacity: usize,
-) -> Option<WriteSlot<'_>> {
+) -> bool {
     let mut state = shared.state.lock().unwrap();
     while !state.finished {
         if state.active == 0 && state.frame.is_some() {
@@ -891,27 +784,30 @@ fn wait_for_decode_slot(
         let sequence = state.sequence;
         state.present_due(now);
         if state.sequence != sequence {
-            // Readers walk the same deadlines in current_at, so removing
-            // an elapsed prefix does not change their presentation schedule.
-            shared.changed.notify_all();
+            // Publish the trimmed schedule so the previous Arc<FrameState>
+            // drops and releases retired Arc<BackgroundFrame> references for
+            // pixel buffer reuse.
+            shared.publish(&state);
         }
-        if state.upcoming.len() < capacity
-            && let Some(slot) = shared.claim(&state, capacity + 2)
-        {
-            return Some(slot);
+        if state.upcoming.len() < capacity {
+            return true;
         }
-        // An owned Arc can be released without notifying the decoder. Retry
-        // pinned slots even when the presentation clock has run dry.
-        let mut wait = state
+        let wait = state
             .next_frame_at
             .and_then(|at| at.checked_duration_since(now))
             .unwrap_or(DECODE_RETRY_INTERVAL);
-        if state.upcoming.len() < capacity {
-            wait = wait.min(Duration::from_millis(2));
-        }
         (state, _) = shared.changed.wait_timeout(state, wait).unwrap();
     }
-    None
+    false
+}
+
+#[cfg(any(feature = "oxideav", test))]
+fn take_recycled_pixels(pool: &mut VecDeque<Arc<BackgroundFrame>>) -> Vec<u8> {
+    let Some(index) = pool.iter().position(|frame| Arc::strong_count(frame) == 1) else {
+        return Vec::new();
+    };
+    let entry = pool.remove(index).expect("checked index");
+    Arc::try_unwrap(entry).map_or_else(|_| Vec::new(), |frame| frame.pixels)
 }
 
 fn decode_background(
@@ -961,7 +857,7 @@ fn decode_background(
         // slot for large videos, as required by the two-frame startup probe.
         let capacity = (MAX_AHEAD_BYTES / first.pixels.len().max(1)).clamp(1, MAX_AHEAD_FRAMES);
         let second = reader.next_into(&mut Vec::new());
-        let first = BackgroundFrame {
+        let first = Arc::new(BackgroundFrame {
             pixels: first.pixels,
             known_opaque: first.known_opaque,
             width,
@@ -969,40 +865,43 @@ fn decode_background(
             delay: second
                 .as_ref()
                 .map(|_| first.delay.max(Duration::from_millis(1))),
-        };
-        if !publish_frame(&worker.0, first) || second.is_none() {
+        });
+        if !publish_frame_arc(&worker.0, Arc::clone(&first)) || second.is_none() {
             return;
         }
-        if let Some(preview) = preview
-            && let Some(frame) = worker.0.read_frame(&worker.0.schedule(), &mut 0)
-        {
-            let _ = preview.first.send(frame.clone());
+        if let Some(preview) = preview {
+            let _ = preview.first.send(Arc::clone(&first));
         }
+        // Track recently published frames so retired pixel buffers can be
+        // unwrapped and reused once no subscriber holds them.
+        let max_pool = capacity + 2;
+        let mut recycle_pool = VecDeque::with_capacity(max_pool);
+        recycle_pool.push_back(first);
         let mut next = second;
         loop {
-            let Some(mut target) = wait_for_decode_slot(&worker.0, capacity) else {
+            if !wait_for_decode_capacity(&worker.0, capacity) {
                 return;
-            };
-            let recycled = target
-                .slot
-                .frame
-                .as_mut()
-                .and_then(Arc::get_mut)
-                .map(|frame| std::mem::take(&mut frame.pixels))
-                .unwrap_or_default();
-            let Some(decoded) = next.take().or_else(|| reader.next_frame_reusing(recycled)) else {
+            }
+            let Some(decoded) = next
+                .take()
+                .or_else(|| reader.next_frame_reusing(take_recycled_pixels(&mut recycle_pool)))
+            else {
                 break;
             };
-            let frame = BackgroundFrame {
+            let frame = Arc::new(BackgroundFrame {
                 pixels: decoded.pixels,
                 known_opaque: decoded.known_opaque,
                 width,
                 height,
                 delay: Some(decoded.delay.max(Duration::from_millis(1))),
-            };
-            if !publish_slot(&worker.0, target, frame) {
+            });
+            if !publish_decoded_frame(&worker.0, Arc::clone(&frame)) {
                 return;
             }
+            if recycle_pool.len() >= max_pool {
+                recycle_pool.pop_front();
+            }
+            recycle_pool.push_back(frame);
         }
         log::warn!(
             "background image: could not continue decoding {}",
@@ -1563,64 +1462,65 @@ mod tests {
     }
 
     #[test]
-    fn late_reader_skips_a_retired_slot_during_decode() {
+    fn retiring_an_elapsed_frame_releases_its_pixels_for_reuse() {
         let shared = Arc::new(SharedFrames::default());
         let mut view = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), true);
         let delay = Duration::from_secs(60);
-        assert!(publish_frame(&shared, test_frame(10, delay)));
-        assert!(publish_frame(&shared, test_frame(20, delay)));
+        let first = Arc::new(test_frame(10, delay));
+        let first_ptr = first.pixels.as_ptr();
+        let mut pool = std::collections::VecDeque::new();
+        assert!(super::publish_frame_arc(&shared, Arc::clone(&first)));
+        pool.push_back(first);
+        let second = Arc::new(test_frame(20, delay));
+        assert!(super::publish_frame_arc(&shared, Arc::clone(&second)));
+        pool.push_back(second);
         let mut state = shared.state.lock().unwrap();
-        let retired = state.frame.unwrap().slot;
         state.next_frame_at = Some(Instant::now());
         shared.publish(&state);
         drop(state);
 
-        // Keep the decoder inside the write while the reader still sees
-        // the schedule published before the first frame expired.
-        let writing = super::wait_for_decode_slot(&shared, 1).unwrap();
-        assert_eq!(writing.index, retired);
+        // Retiring the elapsed first frame publishes the trimmed schedule so
+        // the old Arc<FrameState> drops and the first frame's pixels are ready
+        // to recycle while a late reader still gets frame 20.
+        assert!(super::wait_for_decode_capacity(&shared, 1));
+        let recycled = super::take_recycled_pixels(&mut pool);
+        assert_eq!(recycled.as_ptr(), first_ptr);
         assert_eq!(view.next_frame_in(), Some(Duration::ZERO));
-        assert_eq!(view.advance_borrowed().unwrap().pixels[0], 20);
+        assert_eq!(view.advance().unwrap().pixels[0], 20);
         assert!(view.next_frame_in().unwrap() > Duration::ZERO);
-        drop(writing);
     }
 
     #[test]
-    fn borrowed_slots_are_skipped_and_stale_schedules_cannot_read_reused_pixels() {
+    fn retained_frames_are_skipped_by_recycling_and_keep_their_pixels() {
         let shared = Arc::new(SharedFrames::default());
         let source = Arc::new(PlaybackLease(shared.clone()));
         let mut slow = BackgroundPlayback::new(source.clone(), true);
         let mut fast = BackgroundPlayback::new(source, true);
-        let publish = |pixel| {
-            let slot = super::wait_for_decode_slot(&shared, 1).unwrap();
-            assert!(super::publish_slot(
-                &shared,
-                slot,
-                test_frame(pixel, Duration::ZERO)
-            ));
+        let mut pool = std::collections::VecDeque::new();
+        let mut publish = |pixel| {
+            assert!(super::wait_for_decode_capacity(&shared, 1));
+            let frame = Arc::new(test_frame(pixel, Duration::ZERO));
+            let ptr = frame.pixels.as_ptr();
+            assert!(super::publish_decoded_frame(&shared, Arc::clone(&frame)));
+            pool.push_back(frame);
+            ptr
         };
         publish(10);
-        let pinned = slow.advance_borrowed().unwrap();
+        let pinned = slow.advance().unwrap();
         publish(20);
-        let stale = shared.schedule();
         let owned = fast.advance().unwrap();
-        publish(30);
+        let unreferenced_ptr = publish(30);
         assert_eq!(fast.advance().unwrap().pixels[0], 30);
+        publish(40);
+
+        // Frames 10 and 20 are still held by readers, so recycling skips them
+        // and unwraps retired frame 30 instead without altering held frames.
+        let recycled = super::take_recycled_pixels(&mut pool);
+        assert_eq!(recycled.as_ptr(), unreferenced_ptr);
         assert_eq!(pinned.pixels[0], 10);
         assert_eq!(owned.pixels[0], 20);
-        // One slot is current and one is borrowed, so recycle the retired
-        // slot whose pixels the other reader still owns.
-        publish(40);
-        assert_eq!(
-            shared.schedule().frame.unwrap().slot,
-            stale.frame.unwrap().slot
-        );
-        assert_eq!(pinned.pixels[0], 10);
         drop(pinned);
-        let mut seen = 0;
-        assert!(shared.read_frame(&stale, &mut seen).is_none());
-        assert_eq!(seen, 0);
-        assert_eq!(slow.advance_borrowed().unwrap().pixels[0], 40);
+        assert_eq!(slow.advance().unwrap().pixels[0], 40);
         assert_eq!(owned.pixels[0], 20);
     }
 
@@ -1633,9 +1533,11 @@ mod tests {
         let mut active = BackgroundPlayback::new(source, true);
         let delay = Duration::from_secs(60);
         let publish = |pixel| {
-            let slot = shared.claim(&shared.state.lock().unwrap(), 3).unwrap();
-            assert!(slot.index < 3);
-            assert!(super::publish_slot(&shared, slot, test_frame(pixel, delay)));
+            assert!(super::wait_for_decode_capacity(&shared, 1));
+            assert!(super::publish_decoded_frame(
+                &shared,
+                Arc::new(test_frame(pixel, delay))
+            ));
         };
         let elapse_frame = || {
             let mut state = shared.state.lock().unwrap();

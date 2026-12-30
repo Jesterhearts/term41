@@ -4,9 +4,9 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
+arc-swap        = { workspace = true, optional = true }
 arrayvec        = { version = "0.7.9", optional = true }
 atoi            = { version = "3.1.1", optional = true }
-atomic_refcell  = { workspace = true, optional = true }
 base64          = { workspace = true, optional = true }
 flate2          = { workspace = true, optional = true }
 image           = { version = "0.25.10", default-features = false }
@@ -40,7 +40,7 @@ file-media        = ["dep:media-io41", "dep:rustix", "rustix?/process", "rustix?
 iterm-framing     = []
 oxideav           = ["dep:log", "dep:oxideav-core", "dep:oxideav-image", "dep:oxideav-meta", "dep:oxideav-mov", "dep:oxideav-mp4"]
 terminal-graphics = ["dep:atoi", "dep:base64", "dep:flate2", "dep:palette", "dep:parking_lot", "dep:vtepp", "iterm-framing", "utils41/base64", "utils41/palette", "utils41/web-time"]
-wallpaper         = ["dep:arrayvec", "dep:atomic_refcell", "dep:log", "dep:runtime41", "dep:rustix", "utils41/web-time"]
+wallpaper         = ["dep:arc-swap", "dep:arrayvec", "dep:log", "dep:runtime41", "dep:rustix", "utils41/web-time"]
 
 [lints]
 workspace = true
