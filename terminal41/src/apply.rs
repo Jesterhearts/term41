@@ -9,7 +9,6 @@ use crate::TerminalEffects;
 use crate::dispatch;
 use crate::graphics;
 use crate::mode::PrivateMode;
-use crate::osc::SplitOscRevisions;
 use crate::osc::shell_integration;
 use crate::osc::shell_integration::VscodeMetadataRevision;
 use crate::parser::BorrowedParams;
@@ -261,7 +260,7 @@ pub(crate) fn apply(
     access: &mut TerminalAccess<'_, '_>,
     action: Action<'_>,
     effects: &mut TerminalEffects,
-    split: Option<&SplitOscRevisions>,
+    pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
     // UTF-8 encoded C1 scalars are neither printable nor raw C1 commands.
     // Filter both contiguous text and scalars split across reads.
@@ -277,7 +276,7 @@ pub(crate) fn apply(
         Action::CancelApc { identifier } if identifier != Some(b'G') => {
             dispatch::PendingApplication::None
         }
-        _ => apply_action(access, action, effects, split),
+        _ => apply_action(access, action, effects, pending_osc),
     }
 }
 
@@ -285,7 +284,7 @@ fn apply_action(
     access: &mut TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
-    split: Option<&SplitOscRevisions>,
+    pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
     let (pane, views) = access.parts();
     // Plain SGR only mutates the active pen and erase defaults without
@@ -339,7 +338,9 @@ fn apply_action(
         {
             (modes, true)
         }
-        _ => return apply_classified(access, action, effects, trusted_prompt_before, split),
+        _ => {
+            return apply_classified(access, action, effects, trusted_prompt_before, pending_osc);
+        }
     };
     let private_modes_action = |modes| {
         Csi(if restore {
@@ -491,32 +492,33 @@ fn apply_classified(
     action: dispatch::TerminalAction<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
-    split: Option<&SplitOscRevisions>,
+    pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
     if let dispatch::TerminalAction::Osc(dispatch::OscAction::Shell(action)) = action {
-        let split_shell = split.and_then(|split| split.shell.as_deref());
         match action {
             shell_integration::ShellAction::Ready(marker) => {
-                let (pane, views) = access.parts();
-                if split_shell.is_some_and(|revision| !revision.accepts_marker(pane, &marker)) {
-                    return dispatch::PendingApplication::None;
+                if pending_osc
+                    .and_then(|guard| guard.shell.as_deref())
+                    .is_none_or(|revision| revision.accepts_marker(access.pane(), &marker))
+                {
+                    let (pane, views) = access.parts();
+                    apply_shell_action(pane, views, marker, effects, trusted_prompt_before);
                 }
-                apply_shell_action(pane, views, marker, effects, trusted_prompt_before);
             }
             shell_integration::ShellAction::Decode(metadata) => {
-                let captured;
-                let revision = if let Some(revision) = split_shell {
-                    revision
+                if let Some(revision) = pending_osc.and_then(|guard| guard.shell.as_deref()) {
+                    if !metadata.is_current(access.pane(), revision) {
+                        return dispatch::PendingApplication::None;
+                    }
+                    let marker = access.without_lock(|| metadata.decode());
+                    let (pane, views) = access.parts();
+                    apply_decoded_shell_action(pane, views, revision, marker, effects);
                 } else {
-                    captured = VscodeMetadataRevision::capture(access.pane());
-                    &captured
-                };
-                if !metadata.is_current(access.pane(), revision) {
-                    return dispatch::PendingApplication::None;
+                    let revision = VscodeMetadataRevision::capture(access.pane());
+                    let marker = access.without_lock(|| metadata.decode());
+                    let (pane, views) = access.parts();
+                    apply_decoded_shell_action(pane, views, &revision, marker, effects);
                 }
-                let marker = access.without_lock(|| metadata.decode());
-                let (pane, views) = access.parts();
-                apply_decoded_shell_action(pane, views, revision, marker, effects);
             }
         }
         return dispatch::PendingApplication::None;
@@ -610,7 +612,7 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
-            dispatch::apply_osc_action(action, access, effects, split);
+            dispatch::apply_osc_action(action, access, effects, pending_osc);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::Glyph(data)) => {

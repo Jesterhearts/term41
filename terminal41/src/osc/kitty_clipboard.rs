@@ -129,60 +129,50 @@ impl ClipboardTransfer {
         }
     }
 
+    pub(super) fn cancel_unfinished_write(
+        &mut self,
+        payload: &[u8],
+        payload_complete: bool,
+    ) {
+        if !payload_complete && !payload.contains(&b';') {
+            return;
+        }
+        if let Some(packet) = parse_clipboard(payload).filter(Packet::is_write_part)
+            && let WriteState::Receiving(transfer) = &self.state
+            && packet.matches_write(&transfer.reply)
+        {
+            self.cancel();
+        }
+    }
+
     pub(super) fn refresh_partial_write(
         &mut self,
         payload: &[u8],
         payload_complete: bool,
-        revision: super::ProtocolRevision,
-        owner: u64,
         deadline: Instant,
-    ) -> bool {
-        if self.revision() != revision || (!payload_complete && !payload.contains(&b';')) {
-            return false;
+    ) {
+        if !payload_complete && !payload.contains(&b';') {
+            return;
         }
         let Some(packet) = parse_clipboard(payload).filter(Packet::is_write_part) else {
-            return false;
+            return;
         };
-        match &mut self.state {
-            WriteState::Receiving(transfer) if packet.matches_write(&transfer.reply) => {
-                if transfer.partial_owner.is_some_and(|held| held != owner) {
-                    self.cancel();
-                    return false;
-                }
-                transfer.partial_owner = Some(owner);
-                if packet.action == b"wdata"
-                    && (!packet.payload.is_empty()
-                        || (payload_complete
-                            && (packet.is_write_end()
-                                || (packet.mime.is_some()
-                                    && !packet.repeats_empty_data(transfer.parts.last())))))
-                {
-                    transfer.deadline = transfer.deadline.max(deadline);
-                }
-                true
-            }
-            WriteState::Decoding { reply, .. } if packet.matches_write(reply) => {
-                self.cancel();
-                false
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn abort_partial_write(
-        &mut self,
-        owner: u64,
-    ) {
-        if matches!(&self.state, WriteState::Receiving(transfer) if transfer.partial_owner == Some(owner))
+        if let WriteState::Receiving(transfer) = &mut self.state
+            && packet.matches_write(&transfer.reply)
+            && packet.action == b"wdata"
+            && (!packet.payload.is_empty()
+                || (payload_complete
+                    && (packet.is_write_end()
+                        || (packet.mime.is_some()
+                            && !packet.repeats_empty_data(transfer.parts.last())))))
         {
-            self.cancel();
+            transfer.deadline = transfer.deadline.max(deadline);
         }
     }
 
     fn begin_part(
         &mut self,
         packet: &Packet<'_>,
-        owner: Option<u64>,
         now: Instant,
         effects: &mut TerminalEffects,
     ) -> Option<Transfer> {
@@ -199,16 +189,11 @@ impl ClipboardTransfer {
             self.cancel();
             return None;
         }
-        if !packet.matches_write(&transfer.reply)
-            || transfer
-                .partial_owner
-                .is_some_and(|held| Some(held) != owner)
-        {
+        if !packet.matches_write(&transfer.reply) {
             self.cancel();
             transfer.reply.status(&mut effects.host_bytes, "EINVAL");
             return None;
         }
-        transfer.partial_owner = None;
         if packet.repeats_empty_data(transfer.parts.last()) {
             self.state = WriteState::Receiving(transfer);
             return None;
@@ -227,7 +212,6 @@ impl ClipboardTransfer {
 #[derive(Debug)]
 struct Transfer {
     pub(crate) deadline: Instant,
-    partial_owner: Option<u64>,
     revision: super::ProtocolRevision,
     kind: ClipboardKind,
     reply: Arc<KittyReply>,
@@ -555,11 +539,10 @@ fn apply_write_part(
     packet: Packet<'_>,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-    owner: Option<u64>,
 ) {
     let state = &mut access.pane().protocol.kitty_clipboard;
     let now = Instant::now();
-    let Some(mut transfer) = state.begin_part(&packet, owner, now, effects) else {
+    let Some(mut transfer) = state.begin_part(&packet, now, effects) else {
         return;
     };
     let aliases_before = transfer.aliases.len();
@@ -614,7 +597,7 @@ fn pending_clipboard_decode_refreshes_the_idle_deadline() {
     let original = state.deadline().unwrap();
     let activity = original - std::time::Duration::from_secs(1);
     let mut transfer = state
-        .begin_part(&packet, None, activity, &mut term.effects)
+        .begin_part(&packet, activity, &mut term.effects)
         .unwrap();
     let mut processor = TerminalProcessor::new();
     processor.expire_payloads(&mut term.inner, original);
@@ -655,7 +638,7 @@ fn interleaved_write_parts_fail_without_replacing_clipboard_data() {
         .pane
         .protocol
         .kitty_clipboard
-        .begin_part(&first, None, Instant::now(), &mut term.effects)
+        .begin_part(&first, Instant::now(), &mut term.effects)
         .unwrap();
 
     term.process(b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;ZA==\x07");
@@ -678,10 +661,9 @@ pub(super) fn apply(
     mut packet: Packet<'_>,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-    owner: Option<u64>,
 ) {
     if packet.is_write_part() {
-        return apply_write_part(packet, access, effects, owner);
+        return apply_write_part(packet, access, effects);
     }
     let term = access.pane();
     let permissions = &term.protocol.feature_permissions.clipboard;
@@ -716,7 +698,6 @@ pub(super) fn apply(
         }
         term.protocol.kitty_clipboard.state = WriteState::Receiving(Transfer {
             deadline: Instant::now() + PAYLOAD_IDLE_TIMEOUT,
-            partial_owner: None,
             revision: term.protocol.kitty_clipboard.revision(),
             kind,
             reply: Arc::new(reply),
@@ -870,43 +851,4 @@ fn off_lock_clipboard_read_checks_the_instance_after_decoding() {
             );
         }
     }
-}
-
-#[test]
-fn a_partial_write_invalidates_an_off_lock_final_write() {
-    use config41::PermissionPolicy;
-
-    use crate::TerminalProcessor;
-    use crate::test_support::TestTerm;
-
-    let mut term = TestTerm::new_80x24();
-    term.pane.clipboard = clip41::Clipboard::in_memory();
-    term.pane
-        .clipboard
-        .set(ClipboardKind::Clipboard, "original");
-    term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
-    term.process(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QUFB\x07");
-    let final_packet = parse_clipboard(b"type=wdata").unwrap();
-    let mut transfer = term
-        .inner
-        .pane
-        .protocol
-        .kitty_clipboard
-        .begin_part(&final_packet, None, Instant::now(), &mut term.effects)
-        .unwrap();
-    let mut other = TerminalProcessor::new();
-    other.process_bytes(
-        &mut term.inner,
-        b"\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;Qk",
-    );
-    let result = transfer.decode_part(final_packet);
-    assert!(matches!(result, Ok(Some(_))));
-    complete_write_part(&mut term.inner.pane, transfer, result, &mut term.effects);
-    let late = other.process_bytes(&mut term.inner, b"JC\x07\x1b]5522;type=wdata\x07");
-    assert!(late.host_bytes.is_empty());
-    assert!(term.take_pending_output().is_empty());
-    assert_eq!(
-        term.pane.clipboard.get(ClipboardKind::Clipboard).as_deref(),
-        Some("original")
-    );
 }

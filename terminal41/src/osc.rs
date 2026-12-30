@@ -158,7 +158,7 @@ pub(super) fn handle_osc(
     terminator: vtepp::OscTerminator,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-    split: Option<&SplitOscRevisions>,
+    pending: Option<&PendingOscGuard>,
 ) {
     let (prefix, rest) = split_osc(payload);
     let Some(command) = osc_number(prefix).and_then(|number| OscCommand::try_from(number).ok())
@@ -168,21 +168,17 @@ pub(super) fn handle_osc(
     // These handlers bind incoming data to an active write before decoding.
     match command {
         OscCommand::KittyTransfer => {
-            return kitty_transfer::apply(
-                kitty_transfer::parse_transfer(rest),
-                access,
-                effects,
-                split.map(|revs| revs.transfer),
-            );
+            if pending.is_none_or(|guard| guard.accepts_transfer(&access.pane().protocol)) {
+                kitty_transfer::apply(kitty_transfer::parse_transfer(rest), access, effects);
+            }
+            return;
         }
         OscCommand::KittyClipboard => {
-            if let Some(packet) = kitty_clipboard::parse_clipboard(rest) {
-                kitty_clipboard::apply(
-                    packet,
-                    access,
-                    effects,
-                    split.and_then(|revs| revs.partial_owner),
-                );
+            if let Some(packet) = kitty_clipboard::parse_clipboard(rest)
+                && pending
+                    .is_none_or(|guard| guard.accepts_clipboard(&packet, &access.pane().protocol))
+            {
+                kitty_clipboard::apply(packet, access, effects);
             }
             return;
         }
@@ -344,144 +340,120 @@ struct ProtocolRevision {
     revision: u64,
 }
 
-pub(super) struct SplitOscRevisions {
-    transfer: ProtocolRevision,
+/// Single-processor state for an OSC string spanning multiple reads.
+pub(super) enum PendingOsc {
+    /// Active split OSC guarded against host-side protocol/metadata changes.
+    Active(PendingOscGuard),
+    /// Timed-out or overflowed OSC whose Kitty cancellation already ran, so
+    /// the trailing `CancelOsc` emitted at the terminator does not cancel
+    /// subsequent transfers.
+    Cancelled,
+}
+
+/// Guard captured when an OSC string starts spanning multiple reads.
+/// Prevents a split packet from mutating or reading host-replaced protocol or
+/// metadata state or crossing clipboard write policy changes.
+pub(super) struct PendingOscGuard {
+    transfer_reset: ProtocolRevision,
     clipboard: ProtocolRevision,
     pub(super) shell: Option<Box<shell_integration::VscodeMetadataRevision>>,
-    partial_owner: Option<u64>,
-    claimed: Option<PartialOscTarget>,
-    kitty_cancellation_handled: bool,
 }
 
-enum PartialOscTarget {
-    Transfer,
-    Clipboard,
-}
-
-impl SplitOscRevisions {
+impl PendingOscGuard {
     pub(super) fn capture(
         terminal: &PaneCore,
-        payload: Option<&[u8]>,
-        partial_owner: Option<u64>,
+        payload: &[u8],
     ) -> Self {
-        let shell = payload.filter(|payload| {
-            [b"633;E;".as_slice(), b"633;P;Cwd="]
-                .iter()
-                .any(|prefix| prefix.starts_with(payload) || payload.starts_with(prefix))
-        });
+        let needs_shell_guard = [b"633;E;".as_slice(), b"633;P;Cwd="]
+            .iter()
+            .any(|prefix| prefix.starts_with(payload) || payload.starts_with(prefix));
         Self {
-            transfer: terminal.protocol.kitty_transfers.revision(),
+            transfer_reset: terminal.protocol.kitty_transfers.reset_token(),
             clipboard: terminal.protocol.kitty_clipboard.revision(),
-            shell: shell
-                .map(|_| Box::new(shell_integration::VscodeMetadataRevision::capture(terminal))),
-            partial_owner,
-            claimed: None,
-            kitty_cancellation_handled: false,
+            shell: needs_shell_guard
+                .then(|| Box::new(shell_integration::VscodeMetadataRevision::capture(terminal))),
         }
     }
 
-    pub(super) fn accepts_protocol_packet(
+    fn accepts_transfer(
         &self,
-        payload: &[u8],
         protocol: &crate::TerminalProtocolState,
     ) -> bool {
-        let transfers = &protocol.kitty_transfers;
-        let transfer_changed = self.transfer != transfers.revision();
-        let clipboard_revision = protocol.kitty_clipboard.revision();
-        let clipboard_changed = self.clipboard != clipboard_revision;
-        if !transfer_changed && !clipboard_changed {
-            return true;
-        }
-        let (command, rest) = split_osc(payload);
-        match osc_number(command) {
-            Some(5113) if transfer_changed => transfers.accepts_split_packet(rest, self.transfer),
-            Some(5522) if clipboard_changed => {
-                self.clipboard.instance == clipboard_revision.instance
-                    && kitty_clipboard::parse_clipboard(rest)
-                        .is_none_or(|packet| !packet.is_write())
-            }
-            _ => true,
+        self.transfer_reset == protocol.kitty_transfers.reset_token()
+    }
+
+    fn accepts_clipboard(
+        &self,
+        packet: &kitty_clipboard::Packet<'_>,
+        protocol: &crate::TerminalProtocolState,
+    ) -> bool {
+        let current = protocol.kitty_clipboard.revision();
+        if packet.is_write() {
+            self.clipboard == current
+        } else {
+            self.clipboard.instance == current.instance
         }
     }
 
     pub(super) fn refresh_deadline(
-        &mut self,
+        &self,
         payload: &[u8],
         payload_complete: bool,
         protocol: &mut crate::TerminalProtocolState,
         deadline: utils41::Instant,
     ) {
-        let Some(owner) = self.partial_owner else {
-            return;
-        };
         let (command, rest) = split_osc(payload);
         match osc_number(command) {
-            Some(5113)
-                if protocol.kitty_transfers.refresh_partial_chunk(
-                    rest,
-                    payload_complete,
-                    self.transfer,
-                    owner,
-                    deadline,
-                ) =>
-            {
-                self.claimed = Some(PartialOscTarget::Transfer);
+            Some(5113) if self.transfer_reset == protocol.kitty_transfers.reset_token() => {
+                protocol
+                    .kitty_transfers
+                    .refresh_partial_chunk(rest, payload_complete, deadline);
             }
-            Some(5522)
-                if protocol.kitty_clipboard.refresh_partial_write(
-                    rest,
-                    payload_complete,
-                    self.clipboard,
-                    owner,
-                    deadline,
-                ) =>
-            {
-                self.claimed = Some(PartialOscTarget::Clipboard);
+            Some(5522) if self.clipboard == protocol.kitty_clipboard.revision() => {
+                protocol
+                    .kitty_clipboard
+                    .refresh_partial_write(rest, payload_complete, deadline);
             }
             _ => {}
         }
     }
+}
 
-    pub(super) fn abort_partial(
-        &mut self,
-        protocol: &mut crate::TerminalProtocolState,
-    ) {
-        let Some(owner) = self.partial_owner.take() else {
-            return;
-        };
-        match self.claimed.take() {
-            Some(PartialOscTarget::Transfer) => protocol.kitty_transfers.abort_partial_chunk(owner),
-            Some(PartialOscTarget::Clipboard) => {
-                protocol.kitty_clipboard.abort_partial_write(owner);
-            }
-            None => return,
-        }
-        // A timed-out packet can still emit CancelOsc at its terminator.
-        self.kitty_cancellation_handled = true;
-    }
+pub(super) fn cancel_discarded_payload(
+    payload: &[u8],
+    payload_complete: bool,
+    protocol: &mut crate::TerminalProtocolState,
+    guard: Option<&PendingOscGuard>,
+) {
+    let (command, rest) = split_discarded_osc(payload);
+    cancel_kitty_protocols(protocol, command, rest, payload_complete, guard);
+}
 
-    pub(super) fn release_transfer_claim(
-        &mut self,
-        protocol: &mut crate::TerminalProtocolState,
-    ) {
-        if matches!(self.claimed, Some(PartialOscTarget::Transfer))
-            && let Some(owner) = self.partial_owner.take()
+pub(super) fn cancel_unfinished_data_payload(
+    payload: &[u8],
+    payload_complete: bool,
+    protocol: &mut crate::TerminalProtocolState,
+    guard: Option<&PendingOscGuard>,
+) {
+    let (command, rest) = split_discarded_osc(payload);
+    match command {
+        Some(5113)
+            if guard.is_none_or(|guard| {
+                guard.transfer_reset == protocol.kitty_transfers.reset_token()
+            }) =>
         {
-            protocol.kitty_transfers.release_partial_chunk(owner);
-            self.claimed = None;
+            protocol
+                .kitty_transfers
+                .cancel_unfinished_chunk(rest, payload_complete);
         }
-    }
-
-    pub(super) fn cancel_discarded_payload(
-        &mut self,
-        payload: &[u8],
-        payload_complete: bool,
-        protocol: &mut crate::TerminalProtocolState,
-    ) {
-        let (command, rest) = split_discarded_osc(payload);
-        cancel_kitty_protocols(protocol, command, rest, payload_complete, Some(self));
-        // The parser can still emit CancelOsc when this discarded OSC ends.
-        self.kitty_cancellation_handled = true;
+        Some(5522)
+            if guard.is_none_or(|guard| guard.clipboard == protocol.kitty_clipboard.revision()) =>
+        {
+            protocol
+                .kitty_clipboard
+                .cancel_unfinished_write(rest, payload_complete);
+        }
+        _ => {}
     }
 }
 
@@ -499,31 +471,21 @@ fn cancel_kitty_protocols(
     command: Option<u16>,
     rest: &[u8],
     payload_complete: bool,
-    revisions: Option<&mut SplitOscRevisions>,
+    guard: Option<&PendingOscGuard>,
 ) {
-    let (transfer_revision, clipboard_revision) = match revisions {
-        Some(revs) => {
-            revs.release_transfer_claim(protocol);
-            (Some(revs.transfer), Some(revs.clipboard))
-        }
-        None => (None, None),
-    };
-    match command {
-        None => protocol
-            .kitty_transfers
-            .cancel_packet(b"", false, transfer_revision),
-        Some(5113) => {
-            protocol
+    if guard.is_none_or(|guard| guard.transfer_reset == protocol.kitty_transfers.reset_token()) {
+        match command {
+            None => protocol.kitty_transfers.cancel_packet(b"", false),
+            Some(5113) => protocol
                 .kitty_transfers
-                .cancel_packet(rest, payload_complete, transfer_revision)
+                .cancel_packet(rest, payload_complete),
+            _ => {}
         }
-        _ => {}
     }
-    let clipboard = &mut protocol.kitty_clipboard;
-    if matches!(command, None | Some(5522))
-        && clipboard_revision.is_none_or(|revision| revision == clipboard.revision())
+    if guard.is_none_or(|guard| guard.clipboard == protocol.kitty_clipboard.revision())
+        && matches!(command, None | Some(5522))
     {
-        clipboard.cancel();
+        protocol.kitty_clipboard.cancel();
     }
 }
 
@@ -532,7 +494,7 @@ pub(super) fn cancel(
     prefix: &[u8],
     interrupted: bool,
     payload_complete: bool,
-    revisions: Option<&mut SplitOscRevisions>,
+    pending: Option<&PendingOsc>,
 ) {
     let (discarded, rest) = split_discarded_osc(prefix);
     // An unknown prefix could have dropped a file part. Never offer a
@@ -546,17 +508,26 @@ pub(super) fn cancel(
     {
         terminal.images.cancel_iterm_upload();
     }
-    if revisions
-        .as_ref()
-        .is_none_or(|revs| !revs.kitty_cancellation_handled)
-    {
-        cancel_kitty_protocols(
-            &mut terminal.protocol,
-            discarded,
-            rest,
-            payload_complete,
-            revisions,
-        );
+    match pending {
+        Some(PendingOsc::Cancelled) => {}
+        Some(PendingOsc::Active(guard)) => {
+            cancel_kitty_protocols(
+                &mut terminal.protocol,
+                discarded,
+                rest,
+                payload_complete,
+                Some(guard),
+            );
+        }
+        None => {
+            cancel_kitty_protocols(
+                &mut terminal.protocol,
+                discarded,
+                rest,
+                payload_complete,
+                None,
+            );
+        }
     }
     if matches!(discarded, None | Some(99)) {
         terminal.protocol.notifications.clear();

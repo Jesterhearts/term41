@@ -284,7 +284,7 @@ pub(super) fn apply_osc_action(
     action: OscAction<'_>,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-    split: Option<&crate::osc::SplitOscRevisions>,
+    pending: Option<&crate::osc::PendingOscGuard>,
 ) {
     match action {
         OscAction::TextSizing(data) => {
@@ -303,7 +303,7 @@ pub(super) fn apply_osc_action(
             );
         }
         OscAction::Standard(data, terminator) => {
-            handle_osc(data, terminator, access, effects, split)
+            handle_osc(data, terminator, access, effects, pending)
         }
         OscAction::ItermGraphics(_) | OscAction::Shell(_) => {
             unreachable!("image and shell actions are dispatched before OSC application")

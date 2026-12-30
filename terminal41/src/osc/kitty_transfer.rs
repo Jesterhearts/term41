@@ -26,17 +26,9 @@ const MAX_CHUNK_BYTES: usize = 4096;
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
     sessions: HashMap<String, Session>,
-    partial_chunks: HashMap<u64, PartialChunkClaim>,
     instance: ProtocolInstance,
-    revision: u64,
     reset_revision: u64,
     reserved_bytes: Arc<AtomicUsize>,
-}
-
-#[derive(Debug)]
-struct PartialChunkClaim {
-    target: ChunkTarget<String>,
-    revision: ProtocolRevision,
 }
 
 #[derive(Debug)]
@@ -59,55 +51,6 @@ impl<Id> ChunkTarget<Id> {
     }
 }
 
-impl ChunkTarget<&str> {
-    fn into_owned(self) -> ChunkTarget<String> {
-        match self {
-            Self::Transfer => ChunkTarget::Transfer,
-            Self::Session(id) => ChunkTarget::Session(id.to_owned()),
-            Self::File { id, fid } => ChunkTarget::File {
-                id: id.to_owned(),
-                fid: fid.to_owned(),
-            },
-        }
-    }
-}
-
-impl PartialChunkClaim {
-    fn has_live_target(
-        &self,
-        sessions: &HashMap<String, Session>,
-    ) -> bool {
-        let revision = self.revision.revision;
-        let covers_file = |file: &Incoming| file.revision <= revision;
-        let covers_session = |session: &Session| session.files.values().any(covers_file);
-        match &self.target {
-            ChunkTarget::Transfer => sessions.values().any(covers_session),
-            ChunkTarget::Session(id) => sessions.get(id).is_some_and(covers_session),
-            ChunkTarget::File { id, fid } => sessions
-                .get(id)
-                .and_then(|session| session.files.get(fid))
-                .is_some_and(covers_file),
-        }
-    }
-
-    fn covers_file(
-        &self,
-        id: &str,
-        fid: &str,
-        revision: u64,
-    ) -> bool {
-        revision <= self.revision.revision
-            && match &self.target {
-                ChunkTarget::Transfer => true,
-                ChunkTarget::Session(session) => session == id,
-                ChunkTarget::File {
-                    id: session,
-                    fid: file,
-                } => session == id && file == fid,
-            }
-    }
-}
-
 struct ArchiveJob<'a> {
     members: ArchiveMembers,
     id: &'a str,
@@ -124,7 +67,6 @@ struct ArchiveMembers {
 
 #[derive(Debug)]
 struct Session {
-    revision: u64,
     quiet: u8,
     deadline: Instant,
     files: HashMap<String, Incoming>,
@@ -142,7 +84,6 @@ enum Kind {
 
 #[derive(Debug)]
 struct Incoming {
-    revision: u64,
     kind: Kind,
     complete: bool,
     deadline: Instant,
@@ -312,7 +253,6 @@ impl Incoming {
         packet: &Packet<'_>,
         limit: usize,
         deadline: Instant,
-        revision: u64,
     ) -> Result<Self, &'static str> {
         let kind = match packet.kind.unwrap_or("regular") {
             "regular" => Kind::Regular,
@@ -344,7 +284,6 @@ impl Incoming {
             .map_err(|&error| error)?
             .clone();
         Ok(Self {
-            revision,
             kind,
             complete: kind == Kind::Directory,
             deadline,
@@ -443,203 +382,71 @@ impl IncomingData {
 impl Transfers {
     pub(crate) fn clear(&mut self) {
         self.sessions.clear();
-        self.partial_chunks.clear();
-        self.revision += 1;
-        self.reset_revision = self.revision;
+        self.reset_revision += 1;
     }
 
-    pub(super) fn revision(&self) -> ProtocolRevision {
-        ProtocolRevision {
-            instance: self.instance,
-            revision: self.revision,
-        }
-    }
-
-    fn reset_token(&self) -> ProtocolRevision {
+    pub(super) fn reset_token(&self) -> ProtocolRevision {
         ProtocolRevision {
             instance: self.instance,
             revision: self.reset_revision,
         }
     }
 
-    pub(super) fn accepts_split_packet(
-        &self,
-        payload: &[u8],
-        revision: ProtocolRevision,
-    ) -> bool {
-        if !self.accepts_revision(revision) {
-            return false;
-        }
-        let TransferPacket::Valid(packet) = parse_transfer(payload) else {
-            return true;
-        };
-        let fid = match packet.action {
-            Some("file" | "data" | "end_data") if packet.file_id.is_some() => packet.file_id,
-            Some("receive" | "send" | "finish" | "cancel" | "status") => None,
-            // Malformed packets invalidate only files old enough to be
-            // affected.
-            _ => return true,
-        };
-        packet
-            .id
-            .is_none_or(|id| self.target_not_replaced_since(id, fid, revision.revision))
-    }
-
-    fn accepts_revision(
-        &self,
-        revision: ProtocolRevision,
-    ) -> bool {
-        self.instance == revision.instance && self.reset_revision <= revision.revision
-    }
-
-    fn target_not_replaced_since(
-        &self,
-        id: &str,
-        fid: Option<&str>,
-        revision: u64,
-    ) -> bool {
-        self.sessions.get(id).is_none_or(|session| {
-            session.revision <= revision
-                && match fid {
-                    Some(fid) => session
-                        .files
-                        .get(fid)
-                        .is_none_or(|file| file.revision <= revision),
-                    None => session.files.values().all(|file| file.revision <= revision),
-                }
-        })
-    }
-
     pub(super) fn cancel_packet(
         &mut self,
         prefix: &[u8],
         payload_complete: bool,
-        revision: Option<ProtocolRevision>,
     ) {
-        self.invalidate_target(resolve_chunk_target(prefix, payload_complete), revision);
+        self.invalidate_target(resolve_chunk_target(prefix, payload_complete));
+    }
+
+    pub(super) fn cancel_unfinished_chunk(
+        &mut self,
+        payload: &[u8],
+        payload_complete: bool,
+    ) {
+        if let Some(chunk) = partial_chunk(payload, payload_complete) {
+            self.invalidate_target(chunk.target);
+        }
     }
 
     fn invalidate_target(
         &mut self,
-        target: ChunkTarget<impl AsRef<str>>,
-        revision: Option<ProtocolRevision>,
+        target: ChunkTarget<&str>,
     ) {
-        let (id, fid) = match target {
-            ChunkTarget::Transfer => return self.invalidate_files(None, revision),
-            ChunkTarget::Session(id) => return self.invalidate_files(Some(id.as_ref()), revision),
-            ChunkTarget::File { id, fid } => (id, fid),
-        };
-        let (id, fid) = (id.as_ref(), fid.as_ref());
-        if let Some(revision) = revision
-            && (!self.accepts_revision(revision)
-                || !self.target_not_replaced_since(id, Some(fid), revision.revision))
-        {
-            return;
-        }
-        if let Some(session) = self.sessions.get_mut(id) {
-            session.failed |= session.files.remove(fid).is_some();
-        }
-        self.prune_partial_claims();
-    }
-
-    fn invalidate_files(
-        &mut self,
-        id: Option<&str>,
-        revision: Option<ProtocolRevision>,
-    ) {
-        if revision.is_some_and(|revision| !self.accepts_revision(revision)) {
-            return;
-        }
-        let Some(revision) = revision.filter(|revision| revision.revision < self.revision) else {
-            if let Some(id) = id {
-                self.sessions.remove(id);
-                self.prune_partial_claims();
-            } else {
-                self.clear();
-            }
-            return;
-        };
-        let revision = revision.revision;
-        if let Some(id) = id {
-            if self
-                .sessions
-                .get_mut(id)
-                .is_some_and(|session| !session.keep_newer_files(revision))
-            {
+        match target {
+            ChunkTarget::Transfer => self.clear(),
+            ChunkTarget::Session(id) => {
                 self.sessions.remove(id);
             }
-        } else {
-            self.sessions
-                .retain(|_, session| session.keep_newer_files(revision));
+            ChunkTarget::File { id, fid } => {
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.failed |= session.files.remove(fid).is_some();
+                }
+            }
         }
-        self.prune_partial_claims();
-    }
-
-    fn prune_partial_claims(&mut self) {
-        let sessions = &self.sessions;
-        self.partial_chunks
-            .retain(|_, claim| claim.has_live_target(sessions));
     }
 
     pub(super) fn refresh_partial_chunk(
         &mut self,
         payload: &[u8],
         payload_complete: bool,
-        revision: ProtocolRevision,
-        owner: u64,
         deadline: Instant,
-    ) -> bool {
-        // The same packet can narrow or widen its scope as fields arrive.
-        self.release_partial_chunk(owner);
-        if self.sessions.is_empty() || !self.accepts_revision(revision) {
-            return false;
+    ) {
+        if self.sessions.is_empty() {
+            return;
         }
-        let Some(PartialChunk {
-            target,
-            makes_progress,
+        if let Some(PartialChunk {
+            target: ChunkTarget::File { id, fid },
+            makes_progress: true,
         }) = partial_chunk(payload, payload_complete)
-        else {
-            return false;
-        };
-        if makes_progress
-            && let ChunkTarget::File { id, fid } = target
             && let Some(session) = self.sessions.get_mut(id)
             && let Some(file) = session.files.get_mut(fid)
-            && file.revision <= revision.revision
             && !file.complete
             && file.decoding.is_none()
-            && !self
-                .partial_chunks
-                .values()
-                .any(|claim| claim.covers_file(id, fid, file.revision))
         {
             file.deadline = file.deadline.max(deadline);
             session.deadline = session.deadline.max(deadline);
-        }
-        self.partial_chunks.insert(
-            owner,
-            PartialChunkClaim {
-                target: target.into_owned(),
-                revision,
-            },
-        );
-        self.prune_partial_claims();
-        self.partial_chunks.contains_key(&owner)
-    }
-
-    pub(super) fn release_partial_chunk(
-        &mut self,
-        owner: u64,
-    ) {
-        self.partial_chunks.remove(&owner);
-    }
-
-    pub(super) fn abort_partial_chunk(
-        &mut self,
-        owner: u64,
-    ) {
-        if let Some(PartialChunkClaim { target, revision }) = self.partial_chunks.remove(&owner) {
-            self.invalidate_target(target, Some(revision));
         }
     }
 
@@ -670,7 +477,6 @@ impl Transfers {
             session.failed |= session.files.len() != count;
             session.deadline > now
         });
-        self.prune_partial_claims();
     }
 
     fn apply<'a>(
@@ -679,15 +485,14 @@ impl Transfers {
         limit: usize,
         mode: crate::C1Mode,
         effects: &mut TerminalEffects,
-        revision: Option<ProtocolRevision>,
     ) -> Option<ArchiveJob<'a>> {
         let packet = match parsed {
             TransferPacket::Valid(packet) => packet,
             TransferPacket::Invalid { id, fid, data } => {
                 if data {
-                    self.invalidate_target(ChunkTarget::from_ids(id, fid), revision);
-                } else if id.is_some() {
-                    self.invalidate_files(id, revision);
+                    self.invalidate_target(ChunkTarget::from_ids(id, fid));
+                } else if let Some(id) = id {
+                    self.sessions.remove(id);
                 }
                 return None;
             }
@@ -714,39 +519,22 @@ impl Transfers {
             "finish" => return self.finish_session(id, fid),
             "cancel" => {
                 self.sessions.remove(id);
-                self.prune_partial_claims();
                 Ok(("CANCELED", None))
             }
             "file" if !fid.is_empty() => {
-                let revision = self.revision + 1;
                 let count = self
                     .sessions
                     .values()
                     .filter(|session| !session.archive)
                     .map(|session| session.files.len())
                     .sum();
-                let result = self
-                    .sessions
+                self.sessions
                     .get_mut(id)?
-                    .begin_file(fid, &packet, limit, count, deadline, revision);
-                if result.is_ok() {
-                    self.revision = revision;
-                } else {
-                    self.prune_partial_claims();
-                }
-                result
+                    .begin_file(fid, &packet, limit, count, deadline)
             }
             "status" => return None,
             _ => {
-                if revision.is_some_and(|revision| {
-                    !self.accepts_revision(revision)
-                        || self.sessions[id].revision > revision.revision
-                }) {
-                    return None;
-                }
-                // Invalidation marks a surviving session as failed only if it
-                // lost a file.
-                self.invalidate_files(Some(id), revision);
+                self.sessions.remove(id);
                 reply(effects, mode, quiet, id, fid, Err("EINVAL"));
                 return None;
             }
@@ -769,11 +557,9 @@ impl Transfers {
         if self.sessions.len() >= MAX_PERMISSION_REQUESTS && !self.sessions.contains_key(id) {
             return Err("EBUSY");
         }
-        self.revision += 1;
-        let replaced = self.sessions.insert(
+        self.sessions.insert(
             id.to_owned(),
             Session {
-                revision: self.revision,
                 quiet,
                 deadline,
                 files: HashMap::new(),
@@ -781,9 +567,6 @@ impl Transfers {
                 failed: false,
             },
         );
-        if replaced.is_some() {
-            self.prune_partial_claims();
-        }
         Ok(("OK", None))
     }
 
@@ -793,7 +576,6 @@ impl Transfers {
         fid: &'a str,
     ) -> Option<ArchiveJob<'a>> {
         let session = self.sessions.remove(id)?;
-        self.prune_partial_claims();
         if !session.archive {
             return None;
         }
@@ -839,19 +621,6 @@ impl Transfers {
 }
 
 impl Session {
-    fn keep_newer_files(
-        &mut self,
-        revision: u64,
-    ) -> bool {
-        if self.revision > revision {
-            return true;
-        }
-        let count = self.files.len();
-        self.files.retain(|_, file| file.revision > revision);
-        self.failed |= self.files.len() != count;
-        !self.files.is_empty()
-    }
-
     fn begin_file(
         &mut self,
         fid: &str,
@@ -859,7 +628,6 @@ impl Session {
         limit: usize,
         count: usize,
         deadline: Instant,
-        revision: u64,
     ) -> TransferResult {
         if self.files.remove(fid).is_some() {
             return Err("EINVAL");
@@ -871,7 +639,7 @@ impl Session {
         {
             return Err("EBUSY");
         }
-        let file = Incoming::new(packet, limit, deadline, revision)?;
+        let file = Incoming::new(packet, limit, deadline)?;
         if matches!(file.kind, Kind::HardLink | Kind::Symlink) && !self.archive {
             return Err("ENOTSUP");
         }
@@ -934,13 +702,7 @@ fn stage_chunk<'a>(
     let result = match session.files.get_mut(chunk.fid) {
         None => Err("ENOENT"),
         Some(file) if file.complete => Err("EINVAL"),
-        Some(file)
-            if file.decoding.is_some()
-                || transfers
-                    .partial_chunks
-                    .values()
-                    .any(|claim| claim.covers_file(chunk.id, chunk.fid, file.revision)) =>
-        {
+        Some(file) if file.decoding.is_some() => {
             // A lost chunk would leave a gap even when the file has no expected
             // size.
             session.files.remove(chunk.fid);
@@ -977,9 +739,6 @@ fn stage_chunk<'a>(
         }
     };
     session.failed |= result.is_err();
-    if result.is_err() || (chunk.last && !session.archive) {
-        transfers.prune_partial_claims();
-    }
     Some((quiet, ChunkApplication::Applied(result)))
 }
 
@@ -1068,17 +827,6 @@ fn restore_chunk(
     {
         return None;
     }
-    if transfers
-        .partial_chunks
-        .values()
-        .any(|claim| claim.covers_file(chunk.id, chunk.fid, file.revision))
-    {
-        // A partial packet can claim this file while its decode runs off-lock.
-        session.files.remove(chunk.fid);
-        session.failed = true;
-        transfers.prune_partial_claims();
-        return None;
-    }
     let ChunkJob {
         data,
         reservation,
@@ -1096,9 +844,6 @@ fn restore_chunk(
     let result = session.complete_chunk(chunk, result, deadline, effects);
     drop(reservation);
     session.failed |= result.is_err();
-    if result.is_err() || (chunk.last && !session.archive) {
-        transfers.prune_partial_claims();
-    }
     Some(result)
 }
 
@@ -1106,7 +851,6 @@ pub(super) fn apply(
     parsed: TransferPacket<'_>,
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-    revision: Option<ProtocolRevision>,
 ) {
     if let Some(chunk) = Chunk::from_packet(&parsed) {
         return apply_data_chunk(access, effects, chunk);
@@ -1123,7 +867,7 @@ pub(super) fn apply(
     }) = terminal
         .protocol
         .kitty_transfers
-        .apply(parsed, limit, mode, effects, revision)
+        .apply(parsed, limit, mode, effects)
     else {
         return;
     };
@@ -1380,79 +1124,6 @@ mod tests {
         )
         .unwrap();
         application
-    }
-
-    #[test]
-    fn a_partial_chunk_invalidates_an_off_lock_final_chunk() {
-        for prefix in [
-            b"\x1b]5113;id=test;ac=data;fid=f;d=Q".as_slice(),
-            b"\x1b]5113;id=test;ac=data;broken;fid=f;",
-            b"\x1b]5113;id=test;ac=data;broken;",
-            b"\x1b]5113;ac=data;broken;",
-        ] {
-            let mut term = TestTerm::new_80x24();
-            send(&mut term, "send;q=2");
-            send(&mut term, "file;fid=f;n=YQ==");
-            send(&mut term, "data;fid=f;d=QQ==");
-            let end = format!("id=test;ac=end_data;fid=f;d={}", "Q0ND".repeat(1100));
-            let ChunkApplication::Decode(job) = stage_packet(&mut term, &end) else {
-                panic!("expected final file chunk to decode off-lock");
-            };
-            let mut other = crate::TerminalProcessor::new();
-            other.process_bytes(&mut term.inner, prefix);
-            assert_eq!(finish_decode(&mut term, job), None, "prefix {prefix:?}");
-            let late = other.process_bytes(
-                &mut term.inner,
-                b"g==\x07\x1b]5113;id=test;ac=end_data;fid=f\x07",
-            );
-            assert!(late.iterm_downloads.is_empty(), "prefix {prefix:?}");
-            assert!(term.effects.iterm_downloads.is_empty(), "prefix {prefix:?}");
-        }
-    }
-
-    #[test]
-    fn abandoned_partial_claims_are_pruned_when_their_files_expire_or_are_canceled() {
-        #[derive(Clone, Copy, Debug)]
-        enum Removal {
-            Expire,
-            CancelSession,
-            CancelFile,
-        }
-
-        let prefixes = [
-            b"\x1b]5113;id=test;ac=data;broken;fid=f;".as_slice(),
-            b"\x1b]5113;id=test;ac=data;broken;",
-            b"\x1b]5113;ac=data;broken;",
-        ];
-        for removal in [Removal::Expire, Removal::CancelSession, Removal::CancelFile] {
-            let mut term = TestTerm::new_80x24();
-            send(&mut term, "send;q=2");
-            send(&mut term, "file;fid=f;n=YQ==");
-            let deadline = term.pane.protocol.kitty_transfers.deadline().unwrap();
-            for index in 0..100 {
-                let mut processor = crate::TerminalProcessor::new();
-                processor.process_bytes(&mut term.inner, prefixes[index % prefixes.len()]);
-            }
-            assert_eq!(term.pane.protocol.kitty_transfers.partial_chunks.len(), 100);
-
-            match removal {
-                Removal::Expire => term.pane.protocol.kitty_transfers.expire(deadline),
-                Removal::CancelSession => send(&mut term, "cancel"),
-                Removal::CancelFile => {
-                    send(&mut term, "file;fid=new;n=Yg==");
-                    term.process(b"\x1b]5113;id=test;ac=data;fid=f;\x18");
-                }
-            }
-            assert_eq!(
-                term.pane.protocol.kitty_transfers.partial_chunks.len(),
-                0,
-                "{removal:?}"
-            );
-            if matches!(removal, Removal::CancelFile) {
-                send(&mut term, "end_data;fid=new;d=Qg==");
-                assert_eq!(term.effects.iterm_downloads[0].bytes, b"B");
-            }
-        }
     }
 
     fn finish_decode(
@@ -1763,7 +1434,6 @@ mod tests {
                     limit,
                     mode,
                     &mut effects,
-                    None,
                 )
                 .unwrap();
             let download = super::archive::build(job.members, limit).unwrap();
@@ -1812,7 +1482,6 @@ mod tests {
                     LIMIT,
                     mode,
                     &mut crate::TerminalEffects::default(),
-                    None,
                 )
                 .unwrap();
 
