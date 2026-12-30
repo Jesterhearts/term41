@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::process::ChildStdin;
 use tokio::process::ChildStdout;
 use tokio::sync::mpsc as pipe;
+use tokio::sync::watch;
 use tokio::time::Instant as AsyncInstant;
 use utils41::ScriptPermissions;
 
@@ -33,36 +34,39 @@ type TimedReply = io::Result<(AsyncInstant, Option<ScriptOutput>)>;
 
 pub(crate) enum UpdateReceiver {
     Snapshots {
-        receiver: pipe::Receiver<ScriptInput>,
+        receiver: watch::Receiver<Option<ScriptInput>>,
         next_generation: u64,
     },
-    Tagged(pipe::Receiver<WorkerInput>),
+    Tagged(watch::Receiver<Option<WorkerInput>>),
 }
 
 impl UpdateReceiver {
-    async fn recv(&mut self) -> Option<WorkerInput> {
+    fn take_latest(&mut self) -> Option<WorkerInput> {
         match self {
             Self::Snapshots {
                 receiver,
                 next_generation,
             } => receiver
-                .recv()
-                .await
+                .borrow_and_update()
+                .clone()
                 .map(|input| stamp(input, next_generation)),
-            Self::Tagged(receiver) => receiver.recv().await,
+            Self::Tagged(receiver) => receiver.borrow_and_update().clone(),
         }
     }
 
-    fn try_recv(&mut self) -> Result<WorkerInput, pipe::error::TryRecvError> {
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         match self {
-            Self::Snapshots {
-                receiver,
-                next_generation,
-            } => receiver
-                .try_recv()
-                .map(|input| stamp(input, next_generation)),
-            Self::Tagged(receiver) => receiver.try_recv(),
+            Self::Snapshots { receiver, .. } => receiver.changed().await,
+            Self::Tagged(receiver) => receiver.changed().await,
         }
+    }
+
+    fn poll_latest(&mut self) -> Result<Option<WorkerInput>, watch::error::RecvError> {
+        let changed = match self {
+            Self::Snapshots { receiver, .. } => receiver.has_changed()?,
+            Self::Tagged(receiver) => receiver.has_changed()?,
+        };
+        Ok(changed.then(|| self.take_latest()).flatten())
     }
 }
 
@@ -82,9 +86,8 @@ pub fn supervise(
     script_path: &Path,
     source: String,
     permissions: ScriptPermissions,
-    updates: pipe::Receiver<ScriptInput>,
+    updates: watch::Receiver<Option<ScriptInput>>,
     report: &impl Fn(ScriptOutput),
-    input_consumed: &impl Fn(),
 ) -> io::Result<()> {
     runtime41::io_runtime()?.block_on(supervise_async(
         executable,
@@ -96,7 +99,6 @@ pub fn supervise(
             next_generation: 0,
         },
         report,
-        input_consumed,
     ))
 }
 
@@ -107,7 +109,6 @@ pub(crate) async fn supervise_async(
     permissions: ScriptPermissions,
     updates: UpdateReceiver,
     report: &impl Fn(ScriptOutput),
-    input_consumed: &impl Fn(),
 ) -> io::Result<()> {
     validate_source_length(source.len())?;
     let executable = executable.to_owned();
@@ -115,7 +116,7 @@ pub(crate) async fn supervise_async(
     let mut child =
         tokio::task::spawn_blocking(move || start_worker(&executable, &script_path, permissions))
             .await??;
-    let result = supervise_pipes(&mut child, source, updates, report, input_consumed).await;
+    let result = supervise_pipes(&mut child, source, updates, report).await;
     // Killing the group and reaping the worker can block.
     tokio::task::spawn_blocking(move || drop(child)).await?;
     result
@@ -165,7 +166,6 @@ async fn supervise_pipes(
     source: String,
     updates: UpdateReceiver,
     report: &impl Fn(ScriptOutput),
-    input_consumed: &impl Fn(),
 ) -> io::Result<()> {
     let input = ChildStdin::from_std(child.child.stdin.take().expect("piped worker input"))?;
     let output = ChildStdout::from_std(child.child.stdout.take().expect("piped worker output"))?;
@@ -177,7 +177,7 @@ async fn supervise_pipes(
             let _ = output_tx.send(Err(error)).await;
         }
     };
-    let supervisor = supervise_channels(updates, &input_tx, &mut output_rx, report, input_consumed);
+    let supervisor = supervise_channels(updates, &input_tx, &mut output_rx, report);
     tokio::pin!(supervisor);
     tokio::select! {
         biased;
@@ -243,9 +243,8 @@ async fn supervise_channels(
     input_tx: &pipe::Sender<Arc<InputFrame>>,
     output_rx: &mut pipe::Receiver<TimedReply>,
     report: &impl Fn(ScriptOutput),
-    input_consumed: &impl Fn(),
 ) -> io::Result<()> {
-    let mut next = None;
+    let mut next = updates.take_latest();
     let mut last_frame: Option<Arc<InputFrame>> = None;
     let mut next_periodic_update = None;
     let mut deadline = None;
@@ -282,8 +281,10 @@ async fn supervise_channels(
             permit = input_tx.reserve(), if can_send => {
                 // Prefer the latest snapshot if it arrived while the worker
                 // was busy or as the periodic timer fired.
-                if !drain_updates(&mut updates, &mut next, false, input_consumed) {
-                    return Ok(());
+                match updates.poll_latest() {
+                    Ok(Some(latest)) => next = Some(latest),
+                    Ok(None) => {}
+                    Err(_) => return Ok(()),
                 }
                 let permit = permit.map_err(|_| io::Error::new(
                     io::ErrorKind::BrokenPipe,
@@ -320,37 +321,16 @@ async fn supervise_channels(
                 last_frame = Some(frame);
                 deadline = Some(now + WORKER_DEADLINE);
             }
-            input = updates.recv() => {
-                let Some(input) = input else { return Ok(()) };
-                next = Some(input);
-                if !drain_updates(&mut updates, &mut next, true, input_consumed) {
+            changed = updates.changed() => {
+                if changed.is_err() {
                     return Ok(());
+                }
+                if let Some(latest) = updates.take_latest() {
+                    next = Some(latest);
                 }
             }
         }
     }
-}
-
-fn drain_updates(
-    updates: &mut UpdateReceiver,
-    next: &mut Option<WorkerInput>,
-    mut received: bool,
-    input_consumed: &impl Fn(),
-) -> bool {
-    loop {
-        match updates.try_recv() {
-            Ok(input) => {
-                *next = Some(input);
-                received = true;
-            }
-            Err(pipe::error::TryRecvError::Empty) => break,
-            Err(pipe::error::TryRecvError::Disconnected) => return false,
-        }
-    }
-    if received {
-        input_consumed();
-    }
-    true
 }
 
 fn worker_timeout() -> io::Error {
@@ -393,26 +373,21 @@ fn decode_input_frame(frame: &InputFrame) -> WorkerInput {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
-    let (send_update, updates) = pipe::channel(1);
+    let (send_update, updates) = watch::channel(None);
     let (input_tx, mut worker_inputs) = pipe::channel(1);
     let (send_reply, mut replies) = pipe::channel(1);
-    let consumed = std::cell::Cell::new(false);
-    let input_consumed = || consumed.set(true);
     let supervisor = supervise_channels(
         UpdateReceiver::Tagged(updates),
         &input_tx,
         &mut replies,
         &|_| panic!("unexpected script output"),
-        &input_consumed,
     );
     let worker = async {
         tokio::time::sleep(WORKER_DEADLINE * 2).await;
-        assert!(!consumed.get());
         assert!(worker_inputs.is_empty());
-        send_update.send(WorkerInput::default()).await.unwrap();
+        send_update.send_replace(Some(WorkerInput::default()));
         let frame = worker_inputs.recv().await.unwrap();
         assert_eq!(decode_input_frame(&frame), WorkerInput::default());
-        assert!(consumed.get());
         send_reply
             .try_send(Ok((AsyncInstant::now(), None)))
             .unwrap();
@@ -428,9 +403,6 @@ async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn periodic_lua_calls_get_a_full_budget_after_idle() {
-    let (send_update, updates) = pipe::channel(1);
-    let (input_tx, mut worker_inputs) = pipe::channel(1);
-    let (send_reply, mut replies) = pipe::channel(1);
     let initial = WorkerInput::default();
     let changed = WorkerInput {
         input: ScriptInput {
@@ -439,7 +411,9 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
         },
         ..WorkerInput::default()
     };
-    send_update.try_send(initial.clone()).unwrap();
+    let (send_update, updates) = watch::channel(Some(initial.clone()));
+    let (input_tx, mut worker_inputs) = pipe::channel(1);
+    let (send_reply, mut replies) = pipe::channel(1);
     let report_count = std::cell::Cell::new(0);
     let report = |_| report_count.set(report_count.get() + 1);
     let supervisor = supervise_channels(
@@ -447,7 +421,6 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
         &input_tx,
         &mut replies,
         &report,
-        &|| {},
     );
     let worker = async {
         let reply = || {
@@ -465,7 +438,7 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
         assert!(Arc::ptr_eq(&worker_inputs.recv().await.unwrap(), &frame));
         assert!(AsyncInstant::now() >= after_load + IDLE_UPDATE_INTERVAL);
 
-        send_update.try_send(changed.clone()).unwrap();
+        send_update.send_replace(Some(changed.clone()));
         tokio::time::sleep(WORKER_DEADLINE - Duration::from_millis(500)).await;
         assert!(worker_inputs.is_empty());
         reply();
@@ -491,7 +464,7 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
 async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() {
     use std::cell::RefCell;
 
-    let (send_update, updates) = pipe::channel(1);
+    let (send_update, updates) = watch::channel(None);
     let (input_tx, mut worker_inputs) = pipe::channel(1);
     let (send_reply, mut replies) = pipe::channel(1);
     let reported = RefCell::new(Vec::new());
@@ -501,12 +474,11 @@ async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() 
         &input_tx,
         &mut replies,
         &report,
-        &|| {},
     );
 
     let worker = async {
         let initial = WorkerInput::default();
-        send_update.try_send(initial.clone()).unwrap();
+        send_update.send_replace(Some(initial.clone()));
         let frame = worker_inputs.recv().await.unwrap();
         assert_eq!(decode_input_frame(&frame), initial);
         let reply = || {
@@ -532,7 +504,7 @@ async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() 
         let mut valid = rejected.clone();
         valid.generation = 2;
         rejected.input.tab_title.as_mut().unwrap().push('a');
-        send_update.try_send(rejected).unwrap();
+        send_update.send_replace(Some(rejected));
         tokio::time::sleep(WORKER_DEADLINE * 2).await;
         assert!(worker_inputs.is_empty());
         assert!(reported.borrow().iter().any(|output: &ScriptOutput| {
@@ -543,7 +515,7 @@ async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() 
                     .is_some_and(|error| error.contains("frame limit"))
         }));
 
-        send_update.try_send(valid.clone()).unwrap();
+        send_update.send_replace(Some(valid.clone()));
         let frame = worker_inputs.recv().await.unwrap();
         assert_eq!(frame.0.len(), MAX_MESSAGE_BYTES);
         assert_eq!(decode_input_frame(&frame), valid);
@@ -564,17 +536,15 @@ async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() 
 #[tokio::test(start_paused = true)]
 async fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
     for reply_offset in [Some(Duration::ZERO), Some(Duration::from_nanos(1)), None] {
-        let (send_update, updates) = pipe::channel(1);
+        let (_send_update, updates) = watch::channel(Some(WorkerInput::default()));
         let (input_tx, mut worker_inputs) = pipe::channel(1);
         let (send_reply, mut replies) = pipe::channel(1);
-        send_update.try_send(WorkerInput::default()).unwrap();
         let deadline = AsyncInstant::now() + WORKER_DEADLINE;
         let supervisor = supervise_channels(
             UpdateReceiver::Tagged(updates),
             &input_tx,
             &mut replies,
             &|_| panic!("unexpected script output"),
-            &|| {},
         );
         tokio::pin!(supervisor);
         // Forward the snapshot, then hold the supervisor until after the
@@ -604,8 +574,7 @@ fn a_closed_worker_input_channel_fails_supervision() {
     let (input_tx, worker_inputs) = pipe::channel(1);
     drop(worker_inputs);
     let (_send_reply, mut replies) = pipe::channel(1);
-    let (send_update, updates) = pipe::channel(1);
-    send_update.try_send(WorkerInput::default()).unwrap();
+    let (_send_update, updates) = watch::channel(Some(WorkerInput::default()));
     let error = runtime41::io_runtime()
         .unwrap()
         .block_on(async {
@@ -616,7 +585,6 @@ fn a_closed_worker_input_channel_fails_supervision() {
                     &input_tx,
                     &mut replies,
                     &|_| panic!("unexpected script output"),
-                    &|| {},
                 ),
             )
             .await
@@ -647,7 +615,7 @@ mod pipe_tests {
     #[test]
     fn supervision_rejects_oversized_source_before_starting_the_worker() {
         let directory = tempfile::tempdir().unwrap();
-        let (_send, updates) = pipe::channel(1);
+        let (_send, updates) = watch::channel(None);
         let error = supervise(
             &directory.path().join("missing-worker"),
             Path::new("test.lua"),
@@ -655,7 +623,6 @@ mod pipe_tests {
             ScriptPermissions::default(),
             updates,
             &|_| panic!("unexpected script output"),
-            &|| {},
         )
         .unwrap_err();
         assert!(
@@ -689,7 +656,7 @@ mod pipe_tests {
                 directory.path(),
                 &format!("{command}\nexec 1>&-\ncat >/dev/null"),
             );
-            let (_send, updates) = pipe::channel(1);
+            let (_send, updates) = watch::channel(None);
             let error = supervise(
                 &executable,
                 Path::new("test.lua"),
@@ -697,7 +664,6 @@ mod pipe_tests {
                 ScriptPermissions::default(),
                 updates,
                 &|_| panic!("unexpected script output"),
-                &|| {},
             )
             .unwrap_err();
             assert_eq!(error.kind(), kind);
@@ -709,7 +675,7 @@ mod pipe_tests {
     fn supervision_reports_a_failed_write_while_worker_stdout_is_open() {
         let directory = tempfile::tempdir().unwrap();
         let executable = test_worker(directory.path(), "exec 0<&-\nsleep 1");
-        let (_send, updates) = pipe::channel(1);
+        let (_send, updates) = watch::channel(None);
         let error = supervise(
             &executable,
             Path::new("test.lua"),
@@ -717,7 +683,6 @@ mod pipe_tests {
             ScriptPermissions::default(),
             updates,
             &|_| panic!("unexpected script output"),
-            &|| {},
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
@@ -731,8 +696,7 @@ mod pipe_tests {
     fn supervision_enforces_the_deadline_while_a_write_is_blocked() {
         let directory = tempfile::tempdir().unwrap();
         let executable = test_worker(directory.path(), "sleep 10");
-        let (send, updates) = pipe::channel(1);
-        send.try_send(ScriptInput::default()).unwrap();
+        let (_send, updates) = watch::channel(Some(ScriptInput::default()));
         let error = supervise(
             &executable,
             Path::new("test.lua"),
@@ -740,7 +704,6 @@ mod pipe_tests {
             ScriptPermissions::default(),
             updates,
             &|_| panic!("unexpected script output"),
-            &|| {},
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -754,8 +717,7 @@ mod pipe_tests {
             "dd bs=4 count=1 >/dev/null 2>&1\nread -r update\nprintf \
              '{\"tab_id\":1,\"generation\":0,\"title\":\"last\"}\\nnull\\n'",
         );
-        let (send, updates) = pipe::channel(1);
-        send.try_send(ScriptInput::default()).unwrap();
+        let (_send, updates) = watch::channel(Some(ScriptInput::default()));
         let titles = RefCell::new(Vec::new());
         supervise(
             &executable,
@@ -764,7 +726,6 @@ mod pipe_tests {
             ScriptPermissions::default(),
             updates,
             &|output| titles.borrow_mut().push(output.title.unwrap()),
-            &|| {},
         )
         .unwrap();
         assert_eq!(titles.into_inner(), ["last"]);

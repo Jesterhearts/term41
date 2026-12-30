@@ -13,7 +13,7 @@ use discovery::Discovery;
 use discovery::DiscoveryUpdate;
 use discovery::ScriptSource;
 use runtime41::RenderWake;
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use utils41::ScriptPermissions;
 
 use crate::ScriptFile;
@@ -49,9 +49,8 @@ struct ScriptHandle {
     source: Option<String>,
     live: Arc<AtomicBool>,
     permissions: ScriptPermissions,
-    tx: mpsc::Sender<WorkerInput>,
+    tx: watch::Sender<Option<WorkerInput>>,
     output: Arc<ArcSwap<ScriptOutput>>,
-    delivered: Option<WorkerInput>,
     tab_status: BTreeMap<u64, (ScriptInput, StatusText)>,
     last_error: Option<String>,
 }
@@ -114,6 +113,7 @@ pub struct ScriptRuntime {
     // Name order keeps output priority independent of read completion order.
     scripts: Vec<ScriptHandle>,
     scripts_dir: Option<PathBuf>,
+    permissions: BTreeMap<String, ScriptPermissions>,
     latest_input: Option<WorkerInput>,
     discovery: Discovery,
 }
@@ -139,21 +139,31 @@ impl ScriptRuntime {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<RenderWake>,
     ) {
+        self.permissions.clone_from(permissions);
         if self.scripts_dir != scripts_dir {
             self.scripts.clear();
             self.scripts_dir.clone_from(&scripts_dir);
         }
-        self.discovery
-            .request(scripts_dir, permissions, render_thread_handle);
+        self.discovery.request(scripts_dir, render_thread_handle);
         // Revoked permissions take effect even if reading the new files is
         // slow.
         self.scripts.retain(|script| {
-            permissions
+            self.permissions
                 .get(&script.script.name)
                 .copied()
                 .unwrap_or_default()
                 == script.permissions
         });
+    }
+
+    fn permissions_for(
+        &self,
+        file: &ScriptFile,
+    ) -> ScriptPermissions {
+        self.permissions
+            .get(&file.name)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn install_discovered_scripts(
@@ -168,10 +178,10 @@ impl ScriptRuntime {
         for ScriptSource {
             file,
             source,
-            permissions,
             render_thread,
         } in update.sources
         {
+            let permissions = self.permissions_for(&file);
             let index = self
                 .scripts
                 .binary_search_by(|handle| handle.script.name.cmp(&file.name));
@@ -228,12 +238,13 @@ impl ScriptRuntime {
         input: &WorkerInput,
     ) {
         for script in &mut self.scripts {
-            if script.delivered.as_ref() == Some(input) {
-                continue;
-            }
-            if script.tx.try_send(input.clone()).is_ok() {
-                script.delivered = Some(input.clone());
-            }
+            script.tx.send_if_modified(|current| {
+                if current.as_ref() == Some(input) {
+                    return false;
+                }
+                *current = Some(input.clone());
+                true
+            });
         }
     }
 
@@ -290,7 +301,7 @@ fn spawn_script(
     permissions: ScriptPermissions,
     render_thread_handle: Arc<RenderWake>,
 ) -> ScriptHandle {
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, rx) = watch::channel(None);
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
     let thread_output = output.clone();
     let script_path = script.path.clone();
@@ -324,7 +335,6 @@ fn spawn_script(
                     permissions,
                     worker::UpdateReceiver::Tagged(rx),
                     &report,
-                    &|| render_thread_handle.notify(),
                 )
                 .await
             }
@@ -353,7 +363,6 @@ fn spawn_script(
         last_error: None,
         tx,
         output,
-        delivered: Default::default(),
         tab_status: BTreeMap::new(),
     }
 }
@@ -788,8 +797,8 @@ mod tests {
         fn script(
             root: &Path,
             name: &str,
-        ) -> (ScriptHandle, mpsc::Receiver<WorkerInput>) {
-            let (tx, rx) = mpsc::channel(1);
+        ) -> (ScriptHandle, watch::Receiver<Option<WorkerInput>>) {
+            let (tx, rx) = watch::channel(None);
             (
                 ScriptHandle {
                     script: ScriptFile {
@@ -801,7 +810,6 @@ mod tests {
                     permissions: ScriptPermissions::default(),
                     tx,
                     output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
-                    delivered: Default::default(),
                     tab_status: BTreeMap::new(),
                     last_error: None,
                 },
@@ -811,9 +819,9 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let (kept, mut kept_mailbox) = script(root.path(), "kept");
-        let (removed, mut removed_mailbox) = script(root.path(), "removed");
-        let (changed, mut changed_mailbox) = script(root.path(), "changed");
-        let (stopped, mut stopped_mailbox) = script(root.path(), "stopped");
+        let (removed, removed_mailbox) = script(root.path(), "removed");
+        let (changed, changed_mailbox) = script(root.path(), "changed");
+        let (stopped, stopped_mailbox) = script(root.path(), "stopped");
         stopped.live.store(false, Ordering::Release);
         fs::write(&kept.script.path, "return true").unwrap();
         fs::write(&changed.script.path, "return false").unwrap();
@@ -837,27 +845,19 @@ mod tests {
             ..Default::default()
         };
         runtime.update(input.clone());
-        assert_eq!(kept_mailbox.try_recv().unwrap().input, input);
-        assert!(matches!(
-            removed_mailbox.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
-        ));
-        assert!(matches!(
-            changed_mailbox.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
-        ));
-        assert!(matches!(
-            stopped_mailbox.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
-        ));
+        assert!(kept_mailbox.has_changed().unwrap());
+        assert_eq!(
+            kept_mailbox.borrow_and_update().as_ref().unwrap().input,
+            input
+        );
+        assert!(removed_mailbox.has_changed().is_err());
+        assert!(changed_mailbox.has_changed().is_err());
+        assert!(stopped_mailbox.has_changed().is_err());
         assert_eq!(runtime.scripts.len(), 3);
         assert_eq!(runtime.scripts[0].source.as_deref(), Some("return false"));
 
         runtime.update(input);
-        assert!(matches!(
-            kept_mailbox.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(!kept_mailbox.has_changed().unwrap());
     }
 
     #[test]
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_mailbox_retries_only_the_latest_snapshot_after_draining() {
+    fn rapid_updates_coalesce_to_the_latest_snapshot() {
         let (mut runtime, mut rx, _) = status_runtime();
         let first = ScriptInput {
             tab_id: 1,
@@ -886,39 +886,30 @@ mod tests {
             tab_id: 3,
             ..Default::default()
         };
-        runtime.update(first.clone());
+        runtime.update(first);
         runtime.update(ScriptInput {
             tab_id: 2,
             ..Default::default()
         });
         runtime.update(latest.clone());
+        assert!(rx.has_changed().unwrap());
         assert_eq!(
-            rx.try_recv().unwrap(),
-            WorkerInput {
-                generation: 0,
-                input: first
-            }
-        );
-        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
-
-        runtime.update(latest.clone());
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            WorkerInput {
+            rx.borrow_and_update().clone(),
+            Some(WorkerInput {
                 generation: 2,
                 input: latest.clone()
-            }
+            })
         );
         runtime.update(latest);
-        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(!rx.has_changed().unwrap());
     }
 
     fn status_runtime() -> (
         ScriptRuntime,
-        mpsc::Receiver<WorkerInput>,
+        watch::Receiver<Option<WorkerInput>>,
         Arc<ArcSwap<ScriptOutput>>,
     ) {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = watch::channel(None);
         let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
         let runtime = ScriptRuntime {
             scripts: vec![ScriptHandle {
@@ -932,12 +923,16 @@ mod tests {
                 last_error: None,
                 tx,
                 output: output.clone(),
-                delivered: Default::default(),
                 tab_status: BTreeMap::new(),
             }],
             ..ScriptRuntime::default()
         };
         (runtime, rx, output)
+    }
+
+    fn take_watch_input(rx: &mut watch::Receiver<Option<WorkerInput>>) -> WorkerInput {
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update().clone().unwrap()
     }
 
     #[test]
@@ -949,7 +944,7 @@ mod tests {
                 ..Default::default()
             };
             runtime.update(input.clone());
-            let request = rx.blocking_recv().unwrap();
+            let request = take_watch_input(&mut rx);
             output.store(Arc::new(ScriptOutput {
                 tab_id,
                 generation: request.generation,
@@ -968,7 +963,7 @@ mod tests {
                 .status_text,
             None
         );
-        rx.blocking_recv().unwrap();
+        take_watch_input(&mut rx);
         runtime.scripts[0].live.store(false, Ordering::Release);
         assert_eq!(
             runtime
@@ -989,7 +984,7 @@ mod tests {
             ..Default::default()
         };
         runtime.update(input.clone());
-        let request = rx.blocking_recv().unwrap();
+        let request = take_watch_input(&mut rx);
         output.store(Arc::new(ScriptOutput {
             tab_id: request.input.tab_id,
             generation: request.generation,
@@ -1017,7 +1012,7 @@ mod tests {
             ..Default::default()
         };
         runtime.update(a.clone());
-        let first = rx.blocking_recv().unwrap();
+        let first = take_watch_input(&mut rx);
         output.store(Arc::new(ScriptOutput {
             tab_id: first.input.tab_id,
             generation: first.generation,
@@ -1030,7 +1025,7 @@ mod tests {
             Some("Project A")
         );
         assert_eq!(runtime.update(b.clone()), ScriptOutput::default());
-        let second = rx.blocking_recv().unwrap();
+        let second = take_watch_input(&mut rx);
         output.store(Arc::new(ScriptOutput {
             tab_id: second.input.tab_id,
             generation: second.generation,
@@ -1045,7 +1040,7 @@ mod tests {
         let pending = runtime.update(a.clone());
         assert_eq!(pending.title, None);
         assert_eq!(pending.status_text, Some(StatusText::Replace("A".into())));
-        let refresh = rx.blocking_recv().unwrap();
+        let refresh = take_watch_input(&mut rx);
         output.store(Arc::new(ScriptOutput {
             tab_id: first.input.tab_id,
             generation: first.generation,
@@ -1068,5 +1063,50 @@ mod tests {
             }),
             ScriptOutput::default()
         );
+    }
+
+    #[test]
+    fn revoking_permissions_during_a_stalled_read_applies_the_updated_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        fs::write(&path, "return 1").unwrap();
+        let (release, blocked) = std_mpsc::channel();
+        let blocked = Arc::new(Mutex::new(Some(blocked)));
+        let (started, reading) = std_mpsc::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let read_source = move |file: &Path| {
+            if let Some(blocked) = blocked.lock().take() {
+                let source = discovery::read_source(file);
+                if let Some(started) = started.lock().take() {
+                    started.send(()).unwrap();
+                }
+                let _ = blocked.recv();
+                return source;
+            }
+            discovery::read_source(file)
+        };
+
+        let mut permissions = BTreeMap::from([(
+            "script".to_owned(),
+            ScriptPermissions {
+                filesystem: true,
+                ..ScriptPermissions::default()
+            },
+        )]);
+        let directory = Some(root.path().to_owned());
+        let mut runtime = ScriptRuntime::discover(directory.clone(), &permissions, Arc::default());
+        poll_discovery_until(&mut runtime, read_source.clone(), |_| {
+            reading.try_recv().is_ok()
+        });
+
+        permissions.clear();
+        runtime.reload(directory, &permissions, Arc::default());
+        release.send(()).unwrap();
+        poll_discovery_until(&mut runtime, read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+
+        assert_eq!(runtime.scripts.len(), 1);
+        assert_eq!(runtime.scripts[0].permissions, ScriptPermissions::default());
     }
 }

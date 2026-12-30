@@ -7,6 +7,7 @@ use mlua::Table;
 use mlua::Value;
 
 use crate::MAX_SCRIPT_TEXT_BYTES;
+use crate::ScriptInput;
 use crate::ScriptOutput;
 use crate::StatusText;
 use crate::WorkerInput;
@@ -50,18 +51,30 @@ pub(super) fn install_terminal_module(
     }
     terminal.set(
         "current_tab_title",
-        current_tab_title_fn(lua, context.clone())?,
+        input_getter(lua, &context, |input| input.tab_title.clone())?,
     )?;
-    terminal.set("current_cwd", current_cwd_fn(lua, context.clone())?)?;
-    terminal.set("tab_count", tab_count_fn(lua, context.clone())?)?;
+    terminal.set(
+        "current_cwd",
+        input_getter(lua, &context, |input| input.cwd.clone())?,
+    )?;
+    terminal.set(
+        "tab_count",
+        input_getter(lua, &context, |input| input.tab_count)?,
+    )?;
     terminal.set(
         "active_tab_index",
-        active_tab_index_fn(lua, context.clone())?,
+        input_getter(lua, &context, |input| input.active_tab_index)?,
     )?;
     terminal.set("info", info_fn(lua, context.clone())?)?;
     terminal.set(
         "set_current_tab_title",
-        set_current_tab_title_fn(lua, context.clone())?,
+        lua.create_function({
+            let context = context.clone();
+            move |_, value: Value| {
+                context.borrow_mut().output.title = lua_optional_text(value)?;
+                Ok(())
+            }
+        })?,
     )?;
     terminal.set(
         "set_status_text",
@@ -113,32 +126,13 @@ fn system_usage_fn(
     })
 }
 
-fn current_tab_title_fn(
+fn input_getter<T: mlua::IntoLua + 'static>(
     lua: &Lua,
-    context: Rc<RefCell<ScriptContext>>,
+    context: &Rc<RefCell<ScriptContext>>,
+    get: fn(&ScriptInput) -> T,
 ) -> mlua::Result<Function> {
-    lua.create_function(move |_, ()| Ok(context.borrow().input.input.tab_title.clone()))
-}
-
-fn current_cwd_fn(
-    lua: &Lua,
-    context: Rc<RefCell<ScriptContext>>,
-) -> mlua::Result<Function> {
-    lua.create_function(move |_, ()| Ok(context.borrow().input.input.cwd.clone()))
-}
-
-fn tab_count_fn(
-    lua: &Lua,
-    context: Rc<RefCell<ScriptContext>>,
-) -> mlua::Result<Function> {
-    lua.create_function(move |_, ()| Ok(context.borrow().input.input.tab_count))
-}
-
-fn active_tab_index_fn(
-    lua: &Lua,
-    context: Rc<RefCell<ScriptContext>>,
-) -> mlua::Result<Function> {
-    lua.create_function(move |_, ()| Ok(context.borrow().input.input.active_tab_index))
+    let context = Rc::clone(context);
+    lua.create_function(move |_, ()| Ok(get(&context.borrow().input.input)))
 }
 
 fn info_fn(
@@ -153,16 +147,6 @@ fn info_fn(
         table.set("tab_count", input.tab_count)?;
         table.set("active_tab_index", input.active_tab_index)?;
         Ok(table)
-    })
-}
-
-fn set_current_tab_title_fn(
-    lua: &Lua,
-    context: Rc<RefCell<ScriptContext>>,
-) -> mlua::Result<Function> {
-    lua.create_function(move |_, value: Value| {
-        context.borrow_mut().output.title = lua_optional_text(value)?;
-        Ok(())
     })
 }
 
