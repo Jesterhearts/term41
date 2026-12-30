@@ -359,26 +359,12 @@ pub(super) fn paint_cursor_overlay(
 #[cfg(test)]
 mod tests {
     use palette::Srgb;
+    use renderer41::test_support::plain_layout as layout;
     use terminal41::ColorSource;
     use terminal41::LineAttr;
 
     use super::super::tests::test_snapshot;
     use super::*;
-
-    fn layout(
-        cell_w: f32,
-        cell_h: f32,
-    ) -> FrameLayout {
-        FrameLayout {
-            cell_w,
-            cell_h,
-            baseline: 0.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-            sticky_prompt_at_top: false,
-        }
-    }
 
     fn visible_cursor(
         snap: &TermSnapshot,

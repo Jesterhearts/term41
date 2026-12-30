@@ -286,51 +286,20 @@ mod tests {
         device: &wgpu::Device,
         width: u32,
     ) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
+        crate::test_render_target(device, width, 1, TextureFormat::Rgba8Unorm)
     }
 
     fn read_target(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) -> Vec<u8> {
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(texture.width()) * 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &output,
-                layout: wgpu::TexelCopyBufferLayout::default(),
-            },
-            texture.size(),
-        );
-        queue.submit([encoder.finish()]);
-        output
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixel"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("read rendered pixels");
-        output.slice(..).get_mapped_range().unwrap().to_vec()
+        crate::read_texture_rows(device, queue, encoder, texture)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect()
     }
 
     #[test]
@@ -1174,47 +1143,10 @@ mod tests {
     fn read_target_rows(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) -> Vec<Vec<[u8; 4]>> {
-        let width = texture.width();
-        let height = texture.height();
-        let bytes_per_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(bytes_per_row) * u64::from(height),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &output,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            texture.size(),
-        );
-        queue.submit([encoder.finish()]);
-        output
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |result| result.expect("map pixels"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("read rendered pixels");
-        let mapped = output.slice(..).get_mapped_range().unwrap();
-        let stride = bytes_per_row as usize;
-        (0..height as usize)
-            .map(|row| {
-                mapped[row * stride..row * stride + width as usize * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .to_vec()
-            })
-            .collect()
+        crate::read_texture_rows(device, queue, encoder, texture)
     }
 
     #[test]

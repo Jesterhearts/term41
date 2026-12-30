@@ -149,24 +149,23 @@ impl ShapedRows {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use renderer41::Overlays;
-    use renderer41::frame_state::TerminalFrameMode;
+    use renderer41::frame_state::TerminalFrame;
     use utils41::Instant;
     use view41::ViewId;
 
-    use super::super::glyph_cache::GlyphCache;
+    use super::super::painter::Painter;
     use super::super::painter::StartupChrome;
-    use super::super::painter::TerminalFrameCache;
-    use super::super::painter::paint_frame;
     use super::super::tests::test_frame;
     use super::super::tests::test_snapshot;
     use super::*;
 
     #[test]
     fn row_reuse_follows_snapshot_changes_and_paint_inputs() {
-        let mut terminal = TerminalFrameCache::default();
-        let mut fonts = FontSystem::embedded(16.0, 1);
+        let now = Instant::now();
+        let mut painter = Painter::terminal(FontSystem::embedded(16.0, 1), now);
         let mut snap = test_snapshot(4, 3, &[0, 1, 2]);
         for row in &mut snap.rows {
             Arc::make_mut(row).cells.fill("A".into());
@@ -174,71 +173,82 @@ mod tests {
         Arc::make_mut(&mut snap.rows[0]).attrs[1] = CellAttrs::BLINK;
         Arc::make_mut(&mut snap.rows[1]).attrs[2] = CellAttrs::RAPID_BLINK;
         snap.cursor = None;
+        snap.cursor_style.blink = false;
         snap.cursor_style.shape = config41::CursorShape::Block;
-        let now = Instant::now();
-        let mut draw = |snap: &TermSnapshot, fonts: &mut FontSystem, tab, slow, rapid| {
-            let mut paint = |terminal: &mut TerminalFrameCache| {
-                let mut frame = terminal.prepare_frame(
-                    &renderer41::frame_state::TerminalFrame {
-                        view_id: ViewId(tab),
-                        ..test_frame(snap, &[], now)
-                    },
-                    now,
-                );
-                frame.blink_off = slow;
-                frame.rapid_blink_off = rapid;
-                let size = (4 * fonts.cell_width(), 3 * fonts.cell_height());
-                let mut pixels = vec![0; (size.0 * size.1) as usize];
-                paint_frame(
-                    &mut pixels,
-                    size,
-                    fonts,
-                    &mut GlyphCache::new(),
-                    &mut terminal.paint,
-                    terminal.rows.rows(),
-                    frame,
-                    TerminalFrameMode::Live,
-                    now,
-                    false,
-                    None,
-                    &mut None,
-                    &Overlays::default().resolve(),
-                    StartupChrome::default(),
-                );
-                pixels
+        let mut draw = |snap: &TermSnapshot, scale: Option<f32>, tab, slow, rapid| {
+            let elapsed_ms = match (slow, rapid) {
+                (false, false) => 0,
+                (false, true) => 250,
+                (true, false) => 500,
+                (true, true) => 750,
             };
-            let before = terminal.paint.shaped.misses;
-            assert_eq!(
-                paint(&mut terminal),
-                paint(&mut TerminalFrameCache::default())
+            let sampled_at = now + Duration::from_millis(elapsed_ms);
+            if let Some(scale) = scale {
+                painter.font_system.set_scale_factor(scale);
+                painter.glyph_cache.clear();
+            }
+            let view_id = ViewId(tab);
+            let before = painter
+                .pane_caches
+                .get(&view_id)
+                .map_or(0, |cache| cache.paint.shaped.misses);
+            let size = (
+                4 * painter.font_system.cell_width(),
+                3 * painter.font_system.cell_height(),
             );
-            terminal.paint.shaped.misses - before
+            let mut cached_pixels = vec![0; (size.0 * size.1) as usize];
+            painter.draw(
+                &mut cached_pixels,
+                size,
+                TerminalFrame {
+                    view_id,
+                    ..test_frame(snap, &[], sampled_at)
+                },
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+            let mut fresh = Painter::terminal(FontSystem::embedded(16.0, 1), now);
+            if let Some(scale) = scale {
+                fresh.font_system.set_scale_factor(scale);
+            }
+            let mut fresh_pixels = vec![0; (size.0 * size.1) as usize];
+            fresh.draw(
+                &mut fresh_pixels,
+                size,
+                TerminalFrame {
+                    view_id,
+                    ..test_frame(snap, &[], sampled_at)
+                },
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+            assert_eq!(cached_pixels, fresh_pixels);
+            painter.pane_caches[&view_id].paint.shaped.misses - before
         };
-        assert_eq!(draw(&snap, &mut fonts, 1, false, false), 3);
-        assert_eq!(draw(&snap, &mut fonts, 1, false, false), 0);
-        assert_eq!(draw(&snap, &mut fonts, 1, true, false), 1);
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 1);
+        assert_eq!(draw(&snap, None, 1, false, false), 3);
+        assert_eq!(draw(&snap, None, 1, false, false), 0);
+        assert_eq!(draw(&snap, None, 1, true, false), 1);
+        assert_eq!(draw(&snap, None, 1, true, true), 1);
         snap.cursor = Some((0, 0));
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 1);
+        assert_eq!(draw(&snap, None, 1, true, true), 1);
         snap.cursor = Some((2, 1));
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 2);
+        assert_eq!(draw(&snap, None, 1, true, true), 2);
         let row = Arc::make_mut(&mut snap.rows[1]);
         row.cells[0] = "B".into();
         row.generation += 1;
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 1);
+        assert_eq!(draw(&snap, None, 1, true, true), 1);
         snap.screen_reverse = true;
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
+        assert_eq!(draw(&snap, None, 1, true, true), 3);
         std::sync::Arc::make_mut(&mut snap.palette).cursor_text =
             Some(palette::Srgb::new(23, 45, 67));
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
+        assert_eq!(draw(&snap, None, 1, true, true), 3);
         std::sync::Arc::make_mut(&mut snap.dec_color).lookup_table =
             terminal41::DecColorLookupTable::Alternate;
-        assert_eq!(draw(&snap, &mut fonts, 1, true, true), 3);
-        assert_eq!(draw(&snap, &mut fonts, 1, false, false), 0);
-        fonts.set_scale_factor(1.0001);
-        assert_eq!(draw(&snap, &mut fonts, 1, false, false), 3);
+        assert_eq!(draw(&snap, None, 1, true, true), 3);
+        assert_eq!(draw(&snap, None, 1, false, false), 0);
+        assert_eq!(draw(&snap, Some(1.0001), 1, false, false), 3);
         Arc::make_mut(&mut snap.rows[0]).cells[0] = "C".into();
-        assert_eq!(draw(&snap, &mut fonts, 2, false, false), 3);
+        assert_eq!(draw(&snap, Some(1.0001), 2, false, false), 3);
     }
 
     #[test]

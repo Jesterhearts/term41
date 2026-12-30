@@ -314,43 +314,6 @@ pub(super) struct StartupChrome<'a> {
     pub(super) frame: FrameChrome<'a>,
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_frame(
-    buffer: &mut [u32],
-    size: (u32, u32),
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    terminal: &mut TerminalPaintCache,
-    rows: &[Arc<RowSnapshot>],
-    frame: StartupFrame<'_>,
-    mode: TerminalFrameMode,
-    app_started: Instant,
-    gutter_enabled: bool,
-    background: Option<&mut CachedBackground>,
-    bell_started: &mut Option<Instant>,
-    overlays: &ResolvedOverlays<'_>,
-    chrome: StartupChrome<'_>,
-) -> PaintedFrame {
-    super::split::paint_prepared_single_pane(
-        buffer,
-        size,
-        font_system,
-        glyph_cache,
-        terminal,
-        rows,
-        frame,
-        mode,
-        app_started,
-        gutter_enabled,
-        SurfaceAlpha::Opaque,
-        background,
-        bell_started,
-        overlays,
-        chrome,
-    )
-}
-
 impl TerminalFrameCache {
     pub(super) fn prepare_frame<'a>(
         &mut self,

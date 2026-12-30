@@ -15,6 +15,8 @@ pub mod permissions;
 pub mod row_cache;
 pub mod scene;
 mod tab_ui;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod text;
 mod ui_state;
 

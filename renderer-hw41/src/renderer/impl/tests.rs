@@ -1000,45 +1000,10 @@ fn frame_pixels(
 #[cfg(target_os = "linux")]
 fn read_terminal_pixels(
     renderer: &Renderer,
-    mut encoder: wgpu::CommandEncoder,
+    encoder: wgpu::CommandEncoder,
     target: &wgpu::Texture,
 ) -> Vec<Vec<[u8; 4]>> {
-    let stride = (4 * target.width()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(stride) * u64::from(target.height()),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        target.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &output,
-            layout: wgpu::TexelCopyBufferLayout {
-                bytes_per_row: Some(stride),
-                ..Default::default()
-            },
-        },
-        target.size(),
-    );
-    renderer.queue.submit([encoder.finish()]);
-    output.slice(..).map_async(wgpu::MapMode::Read, |result| {
-        result.expect("map terminal pixels")
-    });
-    renderer
-        .device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    let pixels = output.slice(..).get_mapped_range().unwrap();
-    pixels
-        .chunks_exact(stride as usize)
-        .map(|row| {
-            row[..4 * target.width() as usize]
-                .as_chunks::<4>()
-                .0
-                .to_vec()
-        })
-        .collect()
+    crate::read_texture_rows(&renderer.device, &renderer.queue, encoder, target)
 }
 
 #[cfg(target_os = "linux")]
@@ -1693,14 +1658,7 @@ pub(super) fn snapshot(
     cols: u32,
     rows: u32,
 ) -> TermSnapshot {
-    use renderer41::row_cache::blank_row;
-    use terminal41::test_support::empty_snapshot;
-
-    let mut snap = empty_snapshot(cols, rows);
-    snap.rows = (0..rows)
-        .map(|row| blank_row(row, cols, &snap.palette).into())
-        .collect();
-    snap
+    renderer41::test_support::full_snapshot(cols, rows)
 }
 
 mod geometry_tests {

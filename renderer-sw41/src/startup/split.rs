@@ -17,15 +17,11 @@ use renderer41::frame_state::PaneDivider;
 use renderer41::frame_state::PaneFrame;
 use renderer41::frame_state::SplitFrame;
 use renderer41::frame_state::TerminalFrame;
-#[cfg(test)]
-use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::order_image_layers;
-#[cfg(test)]
-use renderer41::layout::tab_bar_height;
 use renderer41::overlay::ImeAnchor;
 use renderer41::overlay::Overlay;
 use renderer41::paint::ImageCoverage;
@@ -521,88 +517,6 @@ pub(super) fn paint_overlay_scene_for_test(
         scene.overlays,
     );
     ime_anchor
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_prepared_single_pane(
-    buffer: &mut [u32],
-    size: (u32, u32),
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    terminal: &mut TerminalPaintCache,
-    rows: &[Arc<RowSnapshot>],
-    frame: StartupFrame<'_>,
-    mode: TerminalFrameMode,
-    app_started: Instant,
-    gutter_enabled: bool,
-    surface_alpha: SurfaceAlpha,
-    mut background: Option<&mut CachedBackground>,
-    bell_started: &mut Option<Instant>,
-    overlays: &ResolvedOverlays<'_>,
-    chrome: StartupChrome<'_>,
-) -> PaintedFrame {
-    let snap = frame.snap;
-    let tab_bar_h = if chrome.frame.tabs.is_empty() {
-        0
-    } else {
-        tab_bar_height(font_system.cell_height())
-    };
-    let pane_rect = ViewRect::new(0, tab_bar_h, size.0, size.1.saturating_sub(tab_bar_h));
-    let window = begin_window_paint(
-        buffer,
-        size,
-        font_system,
-        background.as_deref_mut(),
-        bell_started,
-        app_started,
-        gutter_enabled,
-        surface_alpha,
-        snap,
-        mode.is_frozen(),
-        chrome.frame.command_editor,
-        overlays,
-        &chrome,
-    );
-    let mut scratch = Vec::new();
-    let (ime_anchor, image_tooltip) = paint_pane_surface(
-        buffer,
-        (window.width, window.height),
-        pane_rect,
-        true,
-        font_system,
-        glyph_cache,
-        background.as_deref(),
-        &mut scratch,
-        terminal,
-        rows,
-        &frame,
-        window.gutter,
-        window.has_wallpaper,
-        window.window_backing,
-        0,
-        surface_alpha,
-        overlays,
-        window.scene.resolved_chrome.command_editor,
-        window.scene.resolved_chrome.image_tooltip_pointer,
-        window.scene.resolved_chrome.completion_editor,
-        &window.scene.card_style,
-        window.scene.bell,
-    );
-    finish_window_paint(
-        window,
-        buffer,
-        font_system,
-        glyph_cache,
-        surface_alpha,
-        snap,
-        &[],
-        true,
-        overlays,
-        ime_anchor,
-        image_tooltip,
-        None,
-    )
 }
 
 fn draw_panes(

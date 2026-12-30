@@ -21,6 +21,9 @@ utils41                  = { workspace = true, features = ["palette", "web-time"
 view41.workspace         = true
 winit                    = { workspace = true, optional = true }
 
+[dev-dependencies]
+renderer41 = { workspace = true, features = ["test-support"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 image41 = { workspace = true, features = ["wallpaper"] }
 

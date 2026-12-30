@@ -18,5 +18,8 @@ view41.workspace               = true
 [dev-dependencies]
 commands41.workspace = true
 
+[features]
+test-support = []
+
 [lints]
 workspace = true

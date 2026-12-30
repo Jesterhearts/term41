@@ -249,6 +249,7 @@ pub struct GlyphRaster {
     pub is_color: bool,
 }
 
+#[derive(Debug, Clone)]
 pub struct TerminalGlyphPlacement {
     /// Draw range in screen pixels and sample range in bitmap-relative texels.
     pub x: (Range<f32>, Range<f32>),
@@ -485,6 +486,7 @@ fn glyph_axis(
     Some((start..end, sample(start)..sample(end)))
 }
 
+#[derive(Debug, Clone)]
 pub struct GlyphPlacement {
     pub x: Range<f32>,
     pub y: Range<f32>,
