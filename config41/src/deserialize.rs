@@ -14,62 +14,53 @@ use crate::keybindings::KeybindingConfig;
 use crate::security::PermissionPolicy;
 use crate::security::ProgramAllowlist;
 
-fn tolerant_option<'de, D, T>(
-    deserializer: D,
-    setting: &str,
-) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    match Option::<T>::deserialize(deserializer) {
-        Ok(value) => Ok(value),
-        Err(e) => {
-            warn!("failed to parse {setting} in config: {e}");
-            Ok(None)
-        }
-    }
+pub(crate) trait SettingLabel {
+    const LABEL: &'static str;
 }
 
-macro_rules! tolerant_options {
-    ($($name:ident: $ty:ty => $setting:literal),+ $(,)?) => {
+macro_rules! setting_labels {
+    ($($ty:ty => $label:literal),+ $(,)?) => {
         $(
-            pub(crate) fn $name<'de, D>(deserializer: D) -> Result<Option<$ty>, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                tolerant_option(deserializer, $setting)
+            impl SettingLabel for $ty {
+                const LABEL: &'static str = $label;
             }
         )+
     };
 }
 
-tolerant_options! {
-    kitty_cursor_opt: crate::KittyCursorMovement => "Kitty cursor movement",
-    pixel_origin_opt: crate::SgrPixelOrigin => "SGR pixel origin",
-    dimensions_opt: crate::WindowDimensions => "dimensions",
-    fullscreen_opt: bool => "fullscreen",
-    log_level_opt: log::LevelFilter => "log_level",
-    smolstr_opt: SmolStr => "text",
-    float_opt: f32 => "float",
-    u32_opt: u32 => "integer",
-    usize_opt: usize => "non-negative integer",
-    cursor_shape_opt: CursorShape => "cursor shape",
-    cursor_blink_opt: bool => "cursor blink",
-    merge_keybindings_opt: bool => "merge_keybindings",
-    bell_mode_opt: BellMode => "bell mode",
-    gutter_opt: bool => "gutter setting",
-    allow_shift_escape_opt: bool => "allow_shift_escape",
-    detect_urls_opt: bool => "detect_urls",
-    status_line_mode_opt: StatusLineMode => "status_line mode",
-    program_allowlist_opt: ProgramAllowlist => "feature allowlist",
-    clipboard_permission_opt: PermissionPolicy => "clipboard permission",
-    permission_policy_opt: PermissionPolicy => "permission policy",
-    power_preference_opt: PowerPreference => "power preference",
-    vsync_opt: VSync => "vsync setting",
-    emoji_compatibility_mode_opt: EmojiCompatibilityMode => "emoji compatibility mode",
-    s8c1t_opt: S8C1T => "S8C1T policy",
-    bool_opt: bool => "boolean",
+setting_labels! {
+    bool => "boolean",
+    f32 => "float",
+    u32 => "integer",
+    usize => "non-negative integer",
+    SmolStr => "text",
+    log::LevelFilter => "log_level",
+    crate::WindowDimensions => "dimensions",
+    crate::KittyCursorMovement => "Kitty cursor movement",
+    crate::SgrPixelOrigin => "SGR pixel origin",
+    CursorShape => "cursor shape",
+    BellMode => "bell mode",
+    StatusLineMode => "status_line mode",
+    ProgramAllowlist => "feature allowlist",
+    PermissionPolicy => "permission policy",
+    PowerPreference => "power preference",
+    VSync => "vsync setting",
+    EmojiCompatibilityMode => "emoji compatibility mode",
+    S8C1T => "S8C1T policy",
+}
+
+pub(crate) fn tolerant_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + SettingLabel,
+{
+    match Option::<T>::deserialize(deserializer) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            warn!("failed to parse {} in config: {error}", T::LABEL);
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -220,5 +211,5 @@ pub(crate) fn bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    bool_opt(deserializer).map(Option::unwrap_or_default)
+    tolerant_opt::<D, bool>(deserializer).map(Option::unwrap_or_default)
 }

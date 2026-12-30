@@ -2,8 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::deserialize::float_opt;
-use crate::deserialize::u32_opt;
+use crate::deserialize::tolerant_opt;
 
 pub const DEFAULT_PANE_DIVIDER_WIDTH: u32 = 2;
 pub const MIN_PANE_DIVIDER_WIDTH: u32 = 1;
@@ -34,9 +33,9 @@ impl Default for PanesConfig {
 
 #[derive(Deserialize)]
 pub(crate) struct PanesSettings {
-    #[serde(default, deserialize_with = "u32_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     divider_width: Option<u32>,
-    #[serde(default, deserialize_with = "float_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     inactive_dim: Option<f32>,
 }
 

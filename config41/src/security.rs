@@ -9,10 +9,8 @@ use crate::MAX_DRCS_TOTAL_STORAGE_BYTES;
 use crate::MAX_MACRO_BYTES;
 use crate::MAX_MACRO_INVOCATION_DEPTH;
 use crate::MAX_UDK_BYTES;
-use crate::deserialize::clipboard_permission_opt;
-use crate::deserialize::permission_policy_opt;
-use crate::deserialize::program_allowlist_opt;
-use crate::deserialize::usize_opt;
+use crate::deserialize::bool_default;
+use crate::deserialize::tolerant_opt;
 
 /// Permission gates for terminal features that can execute stored data or
 /// otherwise need explicit host approval.
@@ -141,17 +139,13 @@ pub enum PermissionPolicy {
 
 #[derive(Deserialize)]
 struct ScriptPermissionSettings {
-    #[serde(deserialize_with = "crate::deserialize::bool_default")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_default")]
     pub filesystem: bool,
-    #[serde(deserialize_with = "crate::deserialize::bool_default")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_default")]
     pub shell: bool,
-    #[serde(deserialize_with = "crate::deserialize::bool_default")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_default")]
     pub process_info: bool,
-    #[serde(deserialize_with = "crate::deserialize::bool_default")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_default")]
     pub resource_usage: bool,
 }
 
@@ -178,77 +172,59 @@ pub(crate) struct BuiltSecurity {
 
 #[derive(Deserialize, Default)]
 struct AllowFeaturesConfig {
-    #[serde(deserialize_with = "crate::deserialize::bool_default")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bool_default")]
     host_resize: bool,
-    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    #[serde(default, deserialize_with = "bool_default")]
     notifications: bool,
-    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    #[serde(default, deserialize_with = "bool_default")]
     screen_checksums: bool,
-    #[serde(deserialize_with = "program_allowlist_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     macros: Option<ProgramAllowlist>,
-    #[serde(deserialize_with = "program_allowlist_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     udks: Option<ProgramAllowlist>,
 }
 
 #[derive(Deserialize, Default)]
 struct ClipboardPermissionsConfig {
-    #[serde(deserialize_with = "clipboard_permission_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     read: Option<PermissionPolicy>,
-    #[serde(deserialize_with = "clipboard_permission_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     write: Option<PermissionPolicy>,
 }
 
 #[derive(Deserialize, Default)]
 struct KittyGraphicsPermissionsConfig {
-    #[serde(deserialize_with = "permission_policy_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     files: Option<PermissionPolicy>,
-    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    #[serde(default, deserialize_with = "bool_default")]
     temporary_media: bool,
 }
 
 #[derive(Deserialize, Default)]
 struct LimitSettings {
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     macro_storage_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     macro_invocation_depth: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     udk_storage_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     decudk_payload_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     drcs_payload_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     xtgettcap_payload_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     drcs_storage_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     glyph_storage_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     kitty_graphics_payload_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     kitty_graphics_storage_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     inline_graphics_payload_bytes: Option<usize>,
-    #[serde(deserialize_with = "usize_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     inline_graphics_decoded_bytes: Option<usize>,
 }
 

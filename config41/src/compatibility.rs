@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::deserialize::emoji_compatibility_mode_opt;
+use crate::deserialize::tolerant_opt;
 
 /// Policy for eight-bit C1 controls at VT200 and higher conformance levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -96,20 +96,19 @@ impl Default for CompatibilityConfig {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct CompatibilitySettings {
-    #[serde(default, deserialize_with = "crate::deserialize::smolstr_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     default_pointer: Option<smol_str::SmolStr>,
-    #[serde(default, deserialize_with = "crate::deserialize::smolstr_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     grabbed_pointer: Option<smol_str::SmolStr>,
-    #[serde(default, deserialize_with = "crate::deserialize::kitty_cursor_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     kitty_cursor_movement: Option<KittyCursorMovement>,
-    #[serde(default, deserialize_with = "crate::deserialize::pixel_origin_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     sgr_pixel_origin: Option<SgrPixelOrigin>,
-    #[serde(default, deserialize_with = "crate::deserialize::s8c1t_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     s8c1t: Option<S8C1T>,
     /// Legacy shell emoji editing compatibility: `auto`, `off`, `on`, or
     /// `legacy`.
-    #[serde(deserialize_with = "emoji_compatibility_mode_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     emoji: Option<EmojiCompatibilityMode>,
 }
 
@@ -133,10 +132,9 @@ impl Default for ShellIntegrationConfig {
 #[derive(Deserialize, Default)]
 pub(crate) struct ShellIntegrationSettings {
     /// Install ephemeral shell hooks in spawned default shells.
-    #[serde(deserialize_with = "crate::deserialize::bool_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     hooks: Option<bool>,
-    #[serde(default, deserialize_with = "crate::deserialize::bool_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     notify_on_finish: Option<bool>,
 }
 

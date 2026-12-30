@@ -26,25 +26,10 @@ use crate::compatibility::build_compatibility;
 use crate::compatibility::build_shell_integration;
 use crate::deserialize::HistoryLimit;
 use crate::deserialize::KeybindingEntries;
-use crate::deserialize::allow_shift_escape_opt;
 use crate::deserialize::background_blur_opt;
-use crate::deserialize::bell_mode_opt;
-use crate::deserialize::cursor_blink_opt;
-use crate::deserialize::cursor_shape_opt;
-use crate::deserialize::detect_urls_opt;
-use crate::deserialize::dimensions_opt;
-use crate::deserialize::float_opt;
-use crate::deserialize::fullscreen_opt;
-use crate::deserialize::gutter_opt;
 use crate::deserialize::keybindings_opt;
-use crate::deserialize::log_level_opt;
-use crate::deserialize::merge_keybindings_opt;
-use crate::deserialize::power_preference_opt;
 use crate::deserialize::shaders_opt;
-use crate::deserialize::smolstr_opt;
-use crate::deserialize::status_line_mode_opt;
-use crate::deserialize::u32_opt;
-use crate::deserialize::vsync_opt;
+use crate::deserialize::tolerant_opt;
 use crate::keybindings::KeybindingConfig;
 use crate::keybindings::KeybindingRule;
 use crate::keybindings::Keybindings;
@@ -59,80 +44,67 @@ use crate::security::build_security;
 
 #[derive(Deserialize)]
 pub(crate) struct ConfigFile {
-    #[serde(default, deserialize_with = "log_level_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     log_level: Option<log::LevelFilter>,
-    #[serde(default, deserialize_with = "fullscreen_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     fullscreen: Option<bool>,
-    #[serde(default, deserialize_with = "dimensions_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     dimensions: Option<crate::WindowDimensions>,
-    #[serde(deserialize_with = "float_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     opacity: Option<f32>,
-    #[serde(deserialize_with = "background_blur_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "background_blur_opt")]
     background_blur: Option<BackgroundBlur>,
     #[serde(default)]
     fonts: Option<String>,
-    #[serde(deserialize_with = "float_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     font_size: Option<f32>,
     #[serde(default)]
     scrollback_lines: HistoryLimit<u32>,
     /// Default DEC status-line mode on startup and after hard reset.
     /// `off` hides it; `indicator` shows the emulator-owned indicator line.
-    #[serde(deserialize_with = "status_line_mode_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     status_line: Option<StatusLineMode>,
     /// Cursor shape: `block`, `underline`, or `beam`.
-    #[serde(deserialize_with = "cursor_shape_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     cursor_shape: Option<CursorShape>,
     /// Whether the cursor blinks. Defaults to true.
-    #[serde(deserialize_with = "cursor_blink_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     cursor_blink: Option<bool>,
     /// When true, `keybindings` merges with the built-in defaults instead of
     /// replacing them. Defaults to false.
-    #[serde(deserialize_with = "merge_keybindings_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     merge_keybindings: Option<bool>,
     /// Keybinding definitions. By default, setting this replaces the default
     /// keybindings entirely (an empty array disables all bindings). When
     /// `merge_keybindings = true`, entries override or unbind defaults while
     /// keeping all other defaults active.
-    #[serde(deserialize_with = "keybindings_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "keybindings_opt")]
     keybindings: Option<KeybindingEntries>,
     /// Bell behaviour: `off`, `visual`, or `urgent`.
-    #[serde(deserialize_with = "bell_mode_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     bell: Option<BellMode>,
     /// Show the shell-integration gutter on the left edge - a thin strip
     /// where OSC 133 prompt rows get a coloured dot marking the last
     /// command's exit status. Defaults to on; disable for a pure
     /// terminal-text view or when the shell doesn't emit OSC 133 at all.
-    #[serde(deserialize_with = "gutter_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     gutter: Option<bool>,
-    #[serde(default, deserialize_with = "allow_shift_escape_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     allow_shift_escape: Option<bool>,
     /// Detect plain-text http:// and https:// URLs in terminal output.
-    #[serde(default, deserialize_with = "detect_urls_opt")]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     detect_urls: Option<bool>,
     /// Preferred power mode for the GPU. See wgpu::PowerPreference docs for
     /// details.
-    #[serde(deserialize_with = "power_preference_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     power_preference: Option<PowerPreference>,
     /// Whether to enable vsync.
-    #[serde(deserialize_with = "vsync_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     vsync: Option<VSync>,
     /// Override the monitor's DPI scale factor. When absent, the system
     /// scale factor is used automatically. Set to `1.0` to disable DPI
     /// scaling entirely.
-    #[serde(deserialize_with = "float_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     dpi_scale: Option<f32>,
     /// Path to an image file to draw behind the terminal cells. PNG is
     /// always supported; GIF (including animated) requires the `oxideav`
@@ -145,24 +117,20 @@ pub(crate) struct ConfigFile {
     /// image at full brightness; `0.0` makes it invisible. Useful for
     /// dimming a busy wallpaper enough that text remains readable. The
     /// image's own alpha channel is preserved either way.
-    #[serde(deserialize_with = "float_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     background_opacity: Option<f32>,
     /// Ordered list of terminal-only post-processing shaders (built-in names
     /// such as `"crt"` or paths to Shadertoy-compatible GLSL files).
-    #[serde(deserialize_with = "shaders_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "shaders_opt")]
     shaders: Option<Vec<String>>,
 
-    #[serde(deserialize_with = "smolstr_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     new_tab_text: Option<SmolStr>,
 
     /// Supersampling factor for font rasterization. Higher values produce
     /// smoother results at the cost of increased CPU usage and memory
     /// consumption. Default is 4.
-    #[serde(deserialize_with = "u32_opt")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_opt")]
     font_supersampling: Option<u32>,
 
     /// Color palette in Rio format.
