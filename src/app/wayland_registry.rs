@@ -118,6 +118,17 @@ impl WaylandState {
                 SeatChange::Removed { name } => {
                     if let Some(drag) = &mut self.tab_drag {
                         drag_cancelled |= drag.remove_seat(name);
+                        if !drag.has_seat()
+                            && let Some((next_name, next_version)) =
+                                globals.contents().with_list(|list| {
+                                    list.iter().find_map(|global| {
+                                        (global.interface == "wl_seat" && global.version >= 3)
+                                            .then_some((global.name, global.version))
+                                    })
+                                })
+                        {
+                            drag.add_seat(globals.registry(), next_name, next_version);
+                        }
                     }
                     if let Some(keyboard) = &mut self.lock_keys {
                         keyboard.remove_seat(name);
