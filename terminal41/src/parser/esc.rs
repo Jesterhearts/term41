@@ -1005,35 +1005,21 @@ mod tests {
         assert_eq!(out, b"\x1b/Z\x1b[?2;1$y");
     }
 
-    /// VT52 ESC A/B/C/D cursor movement.
+    /// VT52 cursor movement (A/B/C/D/H) and top clamping.
     #[test]
-    fn vt52_cursor_up() {
-        let mut term = setup_term();
-        // CUP to row 2, col 3 (1-based: 3;4), then VT52 ESC A.
-        term.process(b"\x1b[3;4H\x1b[?2l\x1bA");
-        assert_eq!(term.cursor(), (1, 3));
-    }
-
-    #[test]
-    fn vt52_cursor_down() {
-        let mut term = setup_term();
-        // CUP to row 1, col 0, then VT52 ESC B.
-        term.process(b"\x1b[2;1H\x1b[?2l\x1bB");
-        assert_eq!(term.cursor(), (2, 0));
-    }
-
-    #[test]
-    fn vt52_cursor_right() {
-        let mut term = setup_term();
-        term.process(b"\x1b[1;3H\x1b[?2l\x1bC");
-        assert_eq!(term.cursor(), (0, 3));
-    }
-
-    #[test]
-    fn vt52_cursor_left() {
-        let mut term = setup_term();
-        term.process(b"\x1b[1;5H\x1b[?2l\x1bD");
-        assert_eq!(term.cursor(), (0, 3));
+    fn vt52_cursor_movement_and_home() {
+        for (input, expected) in [
+            (b"\x1b[3;4H\x1b[?2l\x1bA".as_slice(), (1, 3)),
+            (b"\x1b[2;1H\x1b[?2l\x1bB", (2, 0)),
+            (b"\x1b[1;3H\x1b[?2l\x1bC", (0, 3)),
+            (b"\x1b[1;5H\x1b[?2l\x1bD", (0, 3)),
+            (b"\x1b[?2l\x1bA", (0, 0)),
+            (b"\x1b[3;6H\x1b[?2l\x1bH", (0, 0)),
+        ] {
+            let mut term = setup_term();
+            term.process(input);
+            assert_eq!(term.cursor(), expected, "{input:?}");
+        }
     }
 
     #[test]
@@ -1059,24 +1045,6 @@ mod tests {
         let mut term = crate::test_support::TestTerm::new(8, 4, 0, 16, 8);
         term.process(b"\x1b[?69h\x1b[3;7s\x1b[1;8HX\x1b[?2l\x1bDy");
         assert_eq!(term.row_text(0), "      yX");
-    }
-
-    /// VT52 cursor up at row 0 does not underflow.
-    #[test]
-    fn vt52_cursor_up_clamps_at_top() {
-        let mut term = setup_term();
-        // Already at row 0 (home). VT52 mode, ESC A.
-        term.process(b"\x1b[?2l\x1bA");
-        assert_eq!(term.cursor_row(), 0);
-    }
-
-    /// VT52 ESC H homes the cursor.
-    #[test]
-    fn vt52_cursor_home() {
-        let mut term = setup_term();
-        // CUP to row 3, col 6 (1-based), then VT52 ESC H.
-        term.process(b"\x1b[3;6H\x1b[?2l\x1bH");
-        assert_eq!(term.cursor(), (0, 0));
     }
 
     #[test]
@@ -1189,19 +1157,13 @@ mod tests {
 
     /// VT52 ESC F/G toggle DEC Special Graphics on G0.
     #[test]
-    fn vt52_graphics_mode_on() {
+    fn vt52_graphics_mode_toggles_g0_charset() {
         let mut term = setup_term();
         term.process(b"\x1b[?2l\x1bF");
         assert_eq!(
             term.pane.active.charset.designated(GraphicSetSlot::G0),
             CharacterSet::DecSpecialGraphics
         );
-    }
-
-    #[test]
-    fn vt52_graphics_mode_off() {
-        let mut term = setup_term();
-        term.process(b"\x1b[?2l\x1bF");
         term.process(b"\x1bG");
         assert_eq!(
             term.pane.active.charset.designated(GraphicSetSlot::G0),

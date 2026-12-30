@@ -463,55 +463,116 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn worker_delivers_approval_before_the_reply_waiting_behind_it() {
-        let (_pty, _writer, mut reader) = spawn_shell(
-            TEST_GEOMETRY,
-            "printf '\\033[5n\\033]52;c;?\\007\\033[6n'",
-            Arc::new(OnceLock::from(thread::current())),
-        );
-        let timeout = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".len() {
-            assert!(
-                Instant::now() < timeout,
-                "PTY did not buffer the test input"
-            );
+    fn wait_for(
+        description: &str,
+        mut ready: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "{description}");
             thread::park_timeout(Duration::from_millis(1));
         }
+    }
 
-        let mut terminal = TestTerm::new_80x24().inner;
-        terminal.pane.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
-        let stop = Arc::new(AtomicBool::new(false));
-        let replies = Arc::new(Mutex::new(Vec::new()));
-        let delivered = replies.clone();
+    #[cfg(unix)]
+    fn spawn_shell_buffered(
+        script: &str,
+        min_buffered: usize,
+    ) -> (
+        pty_pipe41::Pty,
+        pty_pipe41::PtyWriter,
+        pty_pipe41::PtyReader,
+    ) {
+        let (pty, writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            script,
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        wait_for("PTY did not buffer the test input", || {
+            reader.buffered_output_len() >= min_buffered
+        });
+        (pty, writer, reader)
+    }
+
+    fn test_task_io<'a>(
+        mut terminal: crate::Terminal,
+        pty_reader: pty_pipe41::PtyReader,
+        snapshot_ready: &'a (dyn Fn() + Send + Sync),
+    ) -> (super::TaskIo<'a>, crate::TermSnapshotOutput) {
+        let (snapshot_publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader,
+            snapshot_publisher,
+            snapshot_ready,
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        (io, output)
+    }
+
+    fn test_worker_spec(
+        name: &str,
+        mut terminal: crate::Terminal,
+        pty_reader: pty_pipe41::PtyReader,
+    ) -> (crate::TerminalTaskSpec, crate::TermSnapshotOutput) {
+        let (snapshot_publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let spec = crate::TerminalTaskSpec {
+            name: name.into(),
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader,
+            snapshot_publisher,
+            snapshot_ready: Box::new(|| {}),
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+            output_drained: Box::new(|_| {}),
+        };
+        (spec, output)
+    }
+
+    fn run_task(
+        io: super::TaskIo<'_>,
+        stop: &Arc<AtomicBool>,
+        mut output_drained: Option<Box<dyn FnOnce(crate::TerminalOutputEnd) + Send>>,
+    ) {
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| stop.store(true, Ordering::Release),
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(move |effects| {
-                        delivered
-                            .lock()
-                            .push((effects.host_bytes, effects.clipboard_requests.len()));
-                        // Drop the approval to deny it. The host-report drain
-                        // must then deliver the cursor report without another
-                        // PTY read.
-                        drop(effects.clipboard_requests);
-                    }),
-                },
+                io,
                 super::TaskControl {
                     wake: &Arc::default(),
-                    stop: &stop,
+                    stop,
                     output_prefix: &Mutex::default(),
                     prefix: &mut None,
-                    output_drained: &mut None,
+                    output_drained: &mut output_drained,
                 },
             ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_delivers_approval_before_the_reply_waiting_behind_it() {
+        let (_pty, _writer, reader) = spawn_shell_buffered(
+            "printf '\\033[5n\\033]52;c;?\\007\\033[6n'",
+            b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".len(),
+        );
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        terminal.pane.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        let stop = Arc::new(AtomicBool::new(false));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let delivered = replies.clone();
+        let on_ready = || stop.store(true, Ordering::Release);
+        let (mut io, _) = test_task_io(terminal, reader, &on_ready);
+        io.deliver_effects = Box::new(move |effects| {
+            delivered
+                .lock()
+                .push((effects.host_bytes, effects.clipboard_requests.len()));
+            // Drop the approval to deny it. The host-report drain must then
+            // deliver the cursor report without another PTY read.
+            drop(effects.clipboard_requests);
+        });
+        run_task(io, &stop, None);
         assert_eq!(
             *replies.lock(),
             [(b"\x1b[0n".to_vec(), 1), (b"\x1b[1;1R".to_vec(), 0)]
@@ -541,33 +602,24 @@ mod tests {
             .unwrap()
             .approve(Some((foreground, group)), |_| {})
             .unwrap();
-        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_after_drain = stop.clone();
         let (send, received) = mpsc::channel();
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(term.inner)),
-                    pty_reader: reader_with_ended_output(b"\x1b[3b", PtyOutputEnd::Eof),
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {},
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(move |effects| {
-                        send.send(effects.clipboard_replies).unwrap();
-                    }),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut Some(Box::new(move |_| {
-                        stop_after_drain.store(true, Ordering::Release)
-                    })),
-                },
-            ));
+        let (mut io, mut output) = test_task_io(
+            term.inner,
+            reader_with_ended_output(b"\x1b[3b", PtyOutputEnd::Eof),
+            &|| {},
+        );
+        io.deliver_effects = Box::new(move |effects| {
+            send.send(effects.clipboard_replies).unwrap();
+        });
+        run_task(
+            io,
+            &stop,
+            Some(Box::new(move |_| {
+                stop_after_drain.store(true, Ordering::Release)
+            })),
+        );
         let replies = received.try_recv().unwrap();
         assert_eq!(replies.len(), 1);
         assert!(replies[0].is_guarded() && !replies[0].needs_encoding());
@@ -604,17 +656,11 @@ mod tests {
             .unwrap();
         }
 
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
-        let reader = reader_with_ended_output(&input, PtyOutputEnd::Eof);
-        let mut io = super::TaskIo {
-            terminal: Arc::new(Mutex::new(terminal)),
-            pty_reader: reader,
-            snapshot_publisher: publisher,
-            snapshot_ready: &|| {},
-            tee_read: Box::new(|_| {}),
-            deliver_effects: Box::new(|_| {}),
-        };
+        let (mut io, _) = test_task_io(
+            TestTerm::new_80x24().inner,
+            reader_with_ended_output(&input, PtyOutputEnd::Eof),
+            &|| {},
+        );
         let mut control = super::TaskControl {
             wake: &Arc::default(),
             stop: &AtomicBool::new(false),
@@ -706,43 +752,33 @@ mod tests {
             config41::PermissionPolicy::Allow;
         terminal.pane.protocol.feature_permissions.clipboard.write =
             config41::PermissionPolicy::Allow;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
-        let reader = reader_with_ended_output(
-            b"\x1b[5n\x1b]52;c;?\x07\x1b[6n\x1b]52;c;bmV3\x07\x1b]52;c;?\x07",
-            pty_pipe41::PtyOutputEnd::Eof,
-        );
         let stop = Arc::new(AtomicBool::new(false));
         let stop_after_drain = stop.clone();
         let replies = Arc::new(Mutex::new(Vec::new()));
         let delivered = replies.clone();
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {},
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(move |effects| {
-                        assert!(effects.clipboard_replies.is_empty());
-                        delivered.lock().extend(effects.host_bytes);
-                    }),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut Some(Box::new(move |end| {
-                        assert_eq!(
-                            end,
-                            crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
-                        );
-                        stop_after_drain.store(true, Ordering::Release);
-                    })),
-                },
-            ));
+        let (mut io, _) = test_task_io(
+            terminal,
+            reader_with_ended_output(
+                b"\x1b[5n\x1b]52;c;?\x07\x1b[6n\x1b]52;c;bmV3\x07\x1b]52;c;?\x07",
+                pty_pipe41::PtyOutputEnd::Eof,
+            ),
+            &|| {},
+        );
+        io.deliver_effects = Box::new(move |effects| {
+            assert!(effects.clipboard_replies.is_empty());
+            delivered.lock().extend(effects.host_bytes);
+        });
+        run_task(
+            io,
+            &stop,
+            Some(Box::new(move |end| {
+                assert_eq!(
+                    end,
+                    crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
+                );
+                stop_after_drain.store(true, Ordering::Release);
+            })),
+        );
         let replies = replies.lock();
         let encoded = replies
             .strip_prefix(b"\x1b[0n\x1b]52;c;")
@@ -1002,90 +1038,58 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn live_smooth_scroll_paces_with_an_output_completion_callback() {
-        let (_pty, _writer, mut reader) = spawn_shell(
-            TEST_GEOMETRY,
+        let (_pty, _writer, reader) = spawn_shell_buffered(
             "printf '\\033[?4hA\\r\\nB\\r\\nC'; exec cat",
-            Arc::new(OnceLock::from(thread::current())),
+            b"\x1b[?4hA\r\nB\r\nC".len(),
         );
-        let timeout = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"\x1b[?4hA\r\nB\r\nC".len() {
-            assert!(
-                Instant::now() < timeout,
-                "PTY did not buffer the test input"
-            );
-            thread::park_timeout(Duration::from_millis(1));
-        }
 
+        let now = Instant::now();
+        assert!(!super::can_pace_scroll(&reader, now, now, true));
         let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
         let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
         let snapshots = Mutex::new((output, None::<Instant>));
         let stop = Arc::new(AtomicBool::new(false));
-        let now = Instant::now();
-        assert!(!super::can_pace_scroll(&reader, now, now, true));
-        crate::thread::parser_runtime()
-            .unwrap()
-            .block_on(super::run_terminal_task(
-                super::TaskIo {
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: &|| {
-                        let (output, first_snapshot) = &mut *snapshots.lock();
-                        let snapshot = output.read();
-                        if let Some(first) = *first_snapshot {
-                            assert_eq!(snapshot.rows[1].cells[0], "C");
-                            assert!(first.elapsed() >= Duration::from_millis(16));
-                            stop.store(true, Ordering::Release);
-                        } else {
-                            assert_eq!(snapshot.rows[0].cells[0], "B");
-                            assert_eq!(snapshot.rows[1].cells[0], " ");
-                            *first_snapshot = Some(Instant::now());
-                        }
-                    },
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(|_| {}),
-                },
-                super::TaskControl {
-                    wake: &Arc::default(),
-                    stop: &stop,
-                    output_prefix: &Mutex::default(),
-                    prefix: &mut None,
-                    output_drained: &mut Some(Box::new(|end| {
-                        assert_eq!(end, crate::TerminalOutputEnd::Closed)
-                    })),
-                },
-            ));
+        let on_ready = || {
+            let (output, first_snapshot) = &mut *snapshots.lock();
+            let snapshot = output.read();
+            if let Some(first) = *first_snapshot {
+                assert_eq!(snapshot.rows[1].cells[0], "C");
+                assert!(first.elapsed() >= Duration::from_millis(16));
+                stop.store(true, Ordering::Release);
+            } else {
+                assert_eq!(snapshot.rows[0].cells[0], "B");
+                assert_eq!(snapshot.rows[1].cells[0], " ");
+                *first_snapshot = Some(Instant::now());
+            }
+        };
+        let io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher: publisher,
+            snapshot_ready: &on_ready,
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        run_task(
+            io,
+            &stop,
+            Some(Box::new(|end| {
+                assert_eq!(end, crate::TerminalOutputEnd::Closed)
+            })),
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn live_smooth_scroll_catches_up_after_its_delay_limit() {
-        let (_pty, _writer, mut reader) = spawn_shell(
-            TEST_GEOMETRY,
+        let (_pty, _writer, reader) = spawn_shell_buffered(
             "stty -opost; printf '\\033[?4h'; i=0; while [ \"$i\" -lt 4000 ]; do printf '\\n'; \
              i=$((i + 1)); done; printf Z; exec cat",
-            Arc::new(OnceLock::from(thread::current())),
+            b"\x1b[?4h".len() + 4001,
         );
-        let timeout = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"\x1b[?4h".len() + 4001 {
-            assert!(
-                Instant::now() < timeout,
-                "PTY did not buffer the test input"
-            );
-            thread::park_timeout(Duration::from_millis(1));
-        }
 
-        let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
-        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
-        let mut output = output;
-        let mut io = super::TaskIo {
-            terminal: Arc::new(Mutex::new(terminal)),
-            pty_reader: reader,
-            snapshot_publisher: publisher,
-            snapshot_ready: &|| {},
-            tee_read: Box::new(|_| {}),
-            deliver_effects: Box::new(|_| {}),
-        };
+        let (mut io, mut output) =
+            test_task_io(TestTerm::new(10, 2, 0, 16, 8).inner, reader, &|| {});
         let mut control = super::TaskControl {
             wake: &Arc::default(),
             stop: &AtomicBool::new(false),
@@ -1130,7 +1134,6 @@ mod tests {
     #[test]
     fn terminal_batch_yields_at_the_deadline_and_resumes_pending_output() {
         let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let start = Instant::now();
         let mut state = super::TaskLoopState::new(start);
         let mut budget = BatchBudget::new(start, 4096, false);
@@ -1142,14 +1145,11 @@ mod tests {
         );
         assert!(state.processor.has_pending_work());
 
-        let mut io = super::TaskIo {
-            terminal: Arc::new(Mutex::new(terminal)),
-            pty_reader: reader_with_ended_output(b"Z", PtyOutputEnd::Eof),
-            snapshot_publisher: publisher,
-            snapshot_ready: &|| {},
-            tee_read: Box::new(|_| {}),
-            deliver_effects: Box::new(|_| {}),
-        };
+        let (mut io, _) = test_task_io(
+            terminal,
+            reader_with_ended_output(b"Z", PtyOutputEnd::Eof),
+            &|| {},
+        );
         let mut control = super::TaskControl {
             wake: &Arc::default(),
             stop: &AtomicBool::new(false),
@@ -1183,11 +1183,9 @@ mod tests {
             "printf output; exec cat",
             worker.wake.clone(),
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() == 0 {
-            assert!(Instant::now() < deadline, "PTY did not buffer the prefix");
-            std::thread::park_timeout(Duration::from_millis(1));
-        }
+        wait_for("PTY did not buffer the prefix", || {
+            reader.buffered_output_len() > 0
+        });
         let (prefix_done, prefixes) = mpsc::channel();
         for request in 1..=2 {
             let prefix_done = prefix_done.clone();
@@ -1195,27 +1193,18 @@ mod tests {
                 prefix_done.send((request, result)).unwrap();
             });
         }
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, end) = mpsc::channel();
         let disable_input = writer.input_shutdown_handle();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "terminal-failure-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(|_| panic!("output consumer failed")),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(move |end| {
-                    if end == crate::TerminalOutputEnd::WorkerFailed {
-                        disable_input.stop();
-                    }
-                    done.send(end).unwrap();
-                }),
-            })
-            .unwrap();
+        let (mut spec, _) =
+            test_worker_spec("terminal-failure-test", TestTerm::new_80x24().inner, reader);
+        spec.tee_read = Box::new(|_| panic!("output consumer failed"));
+        spec.output_drained = Box::new(move |end| {
+            if end == crate::TerminalOutputEnd::WorkerFailed {
+                disable_input.stop();
+            }
+            done.send(end).unwrap();
+        });
+        worker.spawn(spec).unwrap();
         assert_eq!(
             end.recv_timeout(Duration::from_secs(5)).unwrap(),
             crate::TerminalOutputEnd::WorkerFailed
@@ -1245,39 +1234,32 @@ mod tests {
         let worker = crate::TerminalThread::new();
         let mut bytes = vec![0; super::MAX_READ_CHUNK];
         bytes.push(b'Z');
-        let reader = reader_with_ended_output(&bytes, PtyOutputEnd::Eof);
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (first_read, started) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let paused = Mutex::new(paused);
         let (done, drained) = mpsc::channel();
         let tail_received = Arc::new(AtomicBool::new(false));
         let received = tail_received.clone();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "terminal-buffered-close-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(move |chunk| {
-                    if chunk.len() == super::MAX_READ_CHUNK {
-                        first_read.send(()).unwrap();
-                        paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
-                    } else {
-                        assert_eq!(chunk, b"Z");
-                        received.store(true, Ordering::Release);
-                        assert!(!panic_on_tail, "shutdown output consumer failed");
-                    }
-                }),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(move |end| {
-                    done.send((end, tail_received.load(Ordering::Acquire)))
-                        .unwrap();
-                }),
-            })
-            .unwrap();
+        let (mut spec, _) = test_worker_spec(
+            "terminal-buffered-close-test",
+            TestTerm::new_80x24().inner,
+            reader_with_ended_output(&bytes, PtyOutputEnd::Eof),
+        );
+        spec.tee_read = Box::new(move |chunk| {
+            if chunk.len() == super::MAX_READ_CHUNK {
+                first_read.send(()).unwrap();
+                paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+            } else {
+                assert_eq!(chunk, b"Z");
+                received.store(true, Ordering::Release);
+                assert!(!panic_on_tail, "shutdown output consumer failed");
+            }
+        });
+        spec.output_drained = Box::new(move |end| {
+            done.send((end, tail_received.load(Ordering::Acquire)))
+                .unwrap();
+        });
+        worker.spawn(spec).unwrap();
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(worker);
         resume.send(()).unwrap();
@@ -1308,22 +1290,14 @@ mod tests {
     #[test]
     fn pty_read_failure_flushes_a_trailing_legacy_byte() {
         let worker = crate::TerminalThread::new();
-        let reader = reader_with_ended_output(b"A\xe9", PtyOutputEnd::ReadFailed);
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "pty-read-failure-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(|_| {}),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(move |end| done.send(end).unwrap()),
-            })
-            .unwrap();
+        let (mut spec, mut output) = test_worker_spec(
+            "pty-read-failure-test",
+            TestTerm::new_80x24().inner,
+            reader_with_ended_output(b"A\xe9", PtyOutputEnd::ReadFailed),
+        );
+        spec.output_drained = Box::new(move |end| done.send(end).unwrap());
+        worker.spawn(spec).unwrap();
         assert_eq!(
             drained.recv_timeout(Duration::from_secs(5)).unwrap(),
             crate::TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)
@@ -1337,27 +1311,17 @@ mod tests {
     fn worker_closure_reports_queued_prefix_as_incomplete() {
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(TEST_GEOMETRY, "exec cat", worker.wake.clone());
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (ready, first_snapshot) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let paused = Mutex::new(paused);
         let (prefix_done, prefix) = mpsc::channel();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "terminal-closure-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(move || {
-                    ready.send(()).unwrap();
-                    paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
-                }),
-                tee_read: Box::new(|_| {}),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(|_| {}),
-            })
-            .unwrap();
+        let (mut spec, _) =
+            test_worker_spec("terminal-closure-test", TestTerm::new_80x24().inner, reader);
+        spec.snapshot_ready = Box::new(move || {
+            ready.send(()).unwrap();
+            paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        worker.spawn(spec).unwrap();
         first_snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.drain_output_prefix(Duration::from_secs(5), move |result| {
             prefix_done.send(result).unwrap();
@@ -1379,11 +1343,9 @@ mod tests {
             "printf prefix; exec cat",
             worker.wake.clone(),
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"prefix".len() {
-            assert!(Instant::now() < deadline, "PTY did not buffer the prefix");
-            std::thread::park_timeout(Duration::from_millis(1));
-        }
+        wait_for("PTY did not buffer the prefix", || {
+            reader.buffered_output_len() >= b"prefix".len()
+        });
 
         let (done, completed) = mpsc::channel();
         let bytes = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1395,20 +1357,10 @@ mod tests {
             });
         }
 
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "queued-prefix-test".into(),
-                terminal: std::sync::Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(move |chunk| bytes.lock().extend_from_slice(chunk)),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(|_| {}),
-            })
-            .unwrap();
+        let (mut spec, _) =
+            test_worker_spec("queued-prefix-test", TestTerm::new_80x24().inner, reader);
+        spec.tee_read = Box::new(move |chunk| bytes.lock().extend_from_slice(chunk));
+        worker.spawn(spec).unwrap();
 
         for request in 1..=2 {
             assert_eq!(
@@ -1428,18 +1380,12 @@ mod tests {
             "trap '' HUP; /bin/sleep 8 & printf prefix",
             Arc::new(OnceLock::from(thread::current())),
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while reader.buffered_output_len() < b"prefix".len()
-            || reader
-                .next_exit_drain_deadline(Instant::now(), Instant::now())
-                .is_none()
-        {
-            assert!(
-                Instant::now() < deadline,
-                "PTY did not buffer the exit prefix"
-            );
-            thread::park_timeout(Duration::from_millis(1));
-        }
+        wait_for("PTY did not buffer the exit prefix", || {
+            reader.buffered_output_len() >= b"prefix".len()
+                && reader
+                    .next_exit_drain_deadline(Instant::now(), Instant::now())
+                    .is_some()
+        });
         assert_eq!(reader.output_end(), None);
 
         let start = Instant::now();
@@ -1449,19 +1395,11 @@ mod tests {
             deadline: start + Duration::from_secs(5),
             finish: Box::new(move |result| done.send(result).unwrap()),
         }]));
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (tee, bytes) = mpsc::channel();
         reader.begin_exit_drain_window(start);
         let mut state = super::TaskLoopState::new(start);
-        let mut io = super::TaskIo {
-            terminal: Arc::new(Mutex::new(terminal)),
-            pty_reader: reader,
-            snapshot_publisher: publisher,
-            snapshot_ready: &|| {},
-            tee_read: Box::new(move |chunk| tee.send(chunk.to_vec()).unwrap()),
-            deliver_effects: Box::new(|_| {}),
-        };
+        let (mut io, _) = test_task_io(TestTerm::new_80x24().inner, reader, &|| {});
+        io.tee_read = Box::new(move |chunk| tee.send(chunk.to_vec()).unwrap());
         let mut control = super::TaskControl {
             wake: &Arc::default(),
             stop: &AtomicBool::new(false),
@@ -1493,28 +1431,15 @@ mod tests {
         );
         let data = b"x\x1b[9000bZ";
         let start = Instant::now();
-        while reader.buffered_output_len() < data.len()
-            || reader.next_exit_drain_deadline(start, start).is_none()
-        {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "PTY did not buffer output and report child exit"
-            );
-            thread::park_timeout(Duration::from_millis(1));
-        }
+        wait_for("PTY did not buffer output and report child exit", || {
+            reader.buffered_output_len() >= data.len()
+                && reader.next_exit_drain_deadline(start, start).is_some()
+        });
 
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
         reader.begin_exit_drain_window(start);
         let mut state = super::TaskLoopState::new(start);
-        let mut io = super::TaskIo {
-            terminal: Arc::new(Mutex::new(terminal)),
-            pty_reader: reader,
-            snapshot_publisher: publisher,
-            snapshot_ready: &|| {},
-            tee_read: Box::new(move |chunk| assert_eq!(chunk, data)),
-            deliver_effects: Box::new(|_| {}),
-        };
+        let (mut io, mut output) = test_task_io(TestTerm::new_80x24().inner, reader, &|| {});
+        io.tee_read = Box::new(move |chunk| assert_eq!(chunk, data));
         let mut control = super::TaskControl {
             wake: &Arc::default(),
             stop: &AtomicBool::new(false),
@@ -1562,25 +1487,18 @@ mod tests {
             "printf '\\033[?2026hA'; exec cat",
             worker.wake.clone(),
         );
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
-        let output = Mutex::new(output);
         let (ready, snapshots) = mpsc::channel();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "synchronized-watchdog-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(move || {
-                    let mut output = output.lock();
-                    let _ = ready.send(output.read().clone());
-                }),
-                tee_read: Box::new(|_| {}),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(|_| {}),
-            })
-            .unwrap();
+        let (mut spec, output) = test_worker_spec(
+            "synchronized-watchdog-test",
+            TestTerm::new_80x24().inner,
+            reader,
+        );
+        let output = Mutex::new(output);
+        spec.snapshot_ready = Box::new(move || {
+            let mut output = output.lock();
+            let _ = ready.send(output.read().clone());
+        });
+        worker.spawn(spec).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_pending = false;
@@ -1606,26 +1524,20 @@ mod tests {
             "trap '' HUP; /bin/sleep 8 & printf 'before exit\\351'",
             worker.wake.clone(),
         );
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let tee = bytes.clone();
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "pty-drain-timeout-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(move |chunk| tee.lock().extend_from_slice(chunk)),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(move |end| {
-                    done.send(end == crate::TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout))
-                        .unwrap()
-                }),
-            })
-            .unwrap();
+        let (mut spec, mut output) = test_worker_spec(
+            "pty-drain-timeout-test",
+            TestTerm::new_80x24().inner,
+            reader,
+        );
+        spec.tee_read = Box::new(move |chunk| tee.lock().extend_from_slice(chunk));
+        spec.output_drained = Box::new(move |end| {
+            done.send(end == crate::TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout))
+                .unwrap()
+        });
+        worker.spawn(spec).unwrap();
         assert!(drained.recv_timeout(Duration::from_secs(6)).unwrap());
         assert_eq!(*bytes.lock(), b"before exit\xe9");
         output.update();
@@ -1643,29 +1555,20 @@ mod tests {
             "trap '' HUP; /usr/bin/head -c 524288 /dev/zero &",
             worker.wake.clone(),
         );
-        let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
         let length = Arc::new(AtomicUsize::new(0));
         let tee = length.clone();
         let delay = AtomicBool::new(true);
-        worker
-            .spawn(crate::TerminalTaskSpec {
-                name: "pty-finite-drain-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
-                pty_reader: reader,
-                snapshot_publisher: publisher,
-                snapshot_ready: Box::new(|| {}),
-                tee_read: Box::new(move |bytes| {
-                    if delay.swap(false, Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(2250));
-                    }
-                    tee.fetch_add(bytes.len(), Ordering::Relaxed);
-                }),
-                deliver_effects: Box::new(|_| {}),
-                output_drained: Box::new(move |end| done.send(end).unwrap()),
-            })
-            .unwrap();
+        let (mut spec, _) =
+            test_worker_spec("pty-finite-drain-test", TestTerm::new_80x24().inner, reader);
+        spec.tee_read = Box::new(move |bytes| {
+            if delay.swap(false, Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2250));
+            }
+            tee.fetch_add(bytes.len(), Ordering::Relaxed);
+        });
+        spec.output_drained = Box::new(move |end| done.send(end).unwrap());
+        worker.spawn(spec).unwrap();
         assert_eq!(
             drained.recv_timeout(Duration::from_secs(10)).unwrap(),
             crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
@@ -1687,21 +1590,14 @@ mod tests {
                 script,
                 worker.wake.clone(),
             );
-            let mut terminal = TestTerm::new(10, 4, 10, 16, 8).inner;
-            let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
             let (done, drained) = mpsc::channel();
-            worker
-                .spawn(crate::TerminalTaskSpec {
-                    name: "pty-encoding-test".into(),
-                    terminal: Arc::new(Mutex::new(terminal)),
-                    pty_reader: reader,
-                    snapshot_publisher: publisher,
-                    snapshot_ready: Box::new(|| {}),
-                    tee_read: Box::new(|_| {}),
-                    deliver_effects: Box::new(|_| {}),
-                    output_drained: Box::new(move |end| done.send(end).unwrap()),
-                })
-                .unwrap();
+            let (mut spec, mut output) = test_worker_spec(
+                "pty-encoding-test",
+                TestTerm::new(10, 4, 10, 16, 8).inner,
+                reader,
+            );
+            spec.output_drained = Box::new(move |end| done.send(end).unwrap());
+            worker.spawn(spec).unwrap();
             assert_eq!(
                 drained.recv_timeout(Duration::from_secs(5)).unwrap(),
                 crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)

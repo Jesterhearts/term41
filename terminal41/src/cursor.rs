@@ -177,61 +177,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_blinking_block() {
-        let s = CursorStyle::default();
-        assert_eq!(s.shape, CursorShape::Block);
-        assert!(s.blink);
-    }
+    fn decscusr_updates_cursor_style_and_ignores_out_of_range() {
+        let default = CursorStyle::default();
+        assert_eq!(default.shape, CursorShape::Block);
+        assert!(default.blink);
 
-    #[test]
-    fn decscusr_2_is_steady_block() {
-        let mut s = CursorStyle::default();
-        DecCusr::apply(2, &mut s);
-        assert_eq!(
-            s,
-            CursorStyle {
-                shape: CursorShape::Block,
-                blink: false
-            }
-        );
-    }
-
-    #[test]
-    fn decscusr_5_is_blinking_beam() {
-        let mut s = CursorStyle::default();
-        DecCusr::apply(5, &mut s);
-        assert_eq!(
-            s,
-            CursorStyle {
-                shape: CursorShape::Beam,
-                blink: true
-            }
-        );
-    }
-
-    #[test]
-    fn decscusr_zero_resets_to_blinking_block() {
-        let mut s = CursorStyle {
+        let steady_beam = CursorStyle {
             shape: CursorShape::Beam,
             blink: false,
         };
-        DecCusr::apply(0, &mut s);
-        assert_eq!(s, CursorStyle::default());
-    }
-
-    #[test]
-    fn decscusr_out_of_range_is_ignored() {
-        let mut s = CursorStyle {
-            shape: CursorShape::Beam,
-            blink: false,
-        };
-        DecCusr::apply(52, &mut s);
-        assert_eq!(
-            s,
-            CursorStyle {
-                shape: CursorShape::Beam,
-                blink: false
-            }
-        );
+        for (initial, param, expected) in [
+            (
+                default,
+                2,
+                CursorStyle {
+                    shape: CursorShape::Block,
+                    blink: false,
+                },
+            ),
+            (
+                default,
+                5,
+                CursorStyle {
+                    shape: CursorShape::Beam,
+                    blink: true,
+                },
+            ),
+            (steady_beam, 0, default),
+            (steady_beam, 52, steady_beam),
+        ] {
+            let mut style = initial;
+            DecCusr::apply(param, &mut style);
+            assert_eq!(style, expected, "param {param}");
+        }
     }
 }

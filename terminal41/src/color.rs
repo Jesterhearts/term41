@@ -315,71 +315,38 @@ mod tests {
         panic!("input did not produce a CSI 'm' dispatch");
     }
 
-    fn apply(input: &[u8]) -> (Srgb<u8>, Srgb<u8>) {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(input),
-            &pal,
-        );
-        (fg, bg)
+    struct SgrState {
+        fg: Srgb<u8>,
+        bg: Srgb<u8>,
+        attrs: CellAttrs,
+        ul_color: Option<Srgb<u8>>,
+        pal: ColorPalette,
     }
 
-    fn apply_with_attrs(
-        input: &[u8],
-        attrs: &mut CellAttrs,
-    ) -> (Srgb<u8>, Srgb<u8>) {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            attrs,
-            &mut ul_color,
-            &parse_sgr(input),
-            &pal,
-        );
-        (fg, bg)
-    }
+    impl SgrState {
+        fn new() -> Self {
+            Self {
+                fg: default_fg(),
+                bg: default_bg(),
+                attrs: CellAttrs::default(),
+                ul_color: None,
+                pal: ColorPalette::default(),
+            }
+        }
 
-    /// Like `apply_with_attrs` but also returns underline state.
-    fn apply_full(input: &[u8]) -> (CellAttrs, Option<Srgb<u8>>) {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(input),
-            &pal,
-        );
-        (attrs, ul_color)
-    }
-
-    #[test]
-    fn truncated_extended_colors_do_not_apply_their_parameters_as_sgr() {
-        for input in [
-            b"\x1b[1;48;5m".as_slice(),
-            b"\x1b[1;38;2;10;20m",
-            b"\x1b[1;58;2;0;5m",
-        ] {
-            let mut attrs = CellAttrs::empty();
-            let (fg, bg) = apply_with_attrs(input, &mut attrs);
-            assert_eq!(attrs, CellAttrs::BOLD, "{input:?}");
-            assert_eq!((fg, bg), (default_fg(), default_bg()));
+        fn apply(
+            &mut self,
+            input: &[u8],
+        ) -> &mut Self {
+            apply_sgr(
+                &mut self.fg,
+                &mut self.bg,
+                &mut self.attrs,
+                &mut self.ul_color,
+                &parse_sgr(input),
+                &self.pal,
+            );
+            self
         }
     }
 
@@ -390,540 +357,187 @@ mod tests {
     }
 
     #[test]
-    fn empty_sgr_resets_to_defaults() {
+    fn sgr_resets_restore_defaults_and_preserve_protected() {
+        for (input, initial_attrs, expected_attrs) in [
+            (
+                b"\x1b[m".as_slice(),
+                CellAttrs::BOLD | CellAttrs::SINGLE_UNDERLINE,
+                CellAttrs::default(),
+            ),
+            (
+                b"\x1b[0m",
+                CellAttrs::BOLD | CellAttrs::CURLY_UNDERLINE,
+                CellAttrs::default(),
+            ),
+            (b"\x1b[2;7;0m", CellAttrs::default(), CellAttrs::default()),
+            (
+                b"\x1b[0m",
+                CellAttrs::PROTECTED | CellAttrs::REVERSE | CellAttrs::DIM,
+                CellAttrs::PROTECTED,
+            ),
+        ] {
+            let mut s = SgrState::new();
+            s.fg = Srgb::new(1, 2, 3);
+            s.bg = Srgb::new(4, 5, 6);
+            s.attrs = initial_attrs;
+            s.ul_color = Some(Srgb::new(255, 0, 0));
+            s.apply(input);
+            assert_eq!(s.fg, default_fg(), "{input:?}");
+            assert_eq!(s.bg, default_bg(), "{input:?}");
+            assert_eq!(s.attrs, expected_attrs, "{input:?}");
+            assert_eq!(s.ul_color, None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sgr_foreground_and_background_colors() {
         let pal = ColorPalette::default();
-        let mut fg = Srgb::new(1, 2, 3);
-        let mut bg = Srgb::new(4, 5, 6);
-        let mut attrs = CellAttrs::BOLD | CellAttrs::SINGLE_UNDERLINE;
-        let mut ul_color = Some(Srgb::new(255, 0, 0));
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[m"),
-            &pal,
-        );
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-        assert_eq!(attrs, CellAttrs::default());
-        assert_eq!(ul_color, None);
+        let (dfg, dbg) = (default_fg(), default_bg());
+        for (input, expected_fg, expected_bg) in [
+            (b"\x1b[31m".as_slice(), pal.ansi[1], dbg),
+            (b"\x1b[37m", pal.ansi[7], dbg),
+            (b"\x1b[31;42;39m", dfg, pal.ansi[2]),
+            (b"\x1b[42m", dfg, pal.ansi[2]),
+            (b"\x1b[47m", dfg, pal.ansi[7]),
+            (b"\x1b[31;42;49m", pal.ansi[1], dbg),
+            (b"\x1b[90m", pal.ansi[8], dbg),
+            (b"\x1b[97m", pal.ansi[15], dbg),
+            (b"\x1b[100m", dfg, pal.ansi[8]),
+            (b"\x1b[107m", dfg, pal.ansi[15]),
+            (b"\x1b[38;5;196m", pal.indexed_color(196), dbg),
+            (b"\x1b[48;5;21m", dfg, pal.indexed_color(21)),
+            (b"\x1b[38;2;10;20;30m", Srgb::new(10, 20, 30), dbg),
+            (b"\x1b[48;2;200;100;50m", dfg, Srgb::new(200, 100, 50)),
+            (b"\x1b[38:5:196m", pal.indexed_color(196), dbg),
+            (b"\x1b[38:2:10:20:30m", Srgb::new(10, 20, 30), dbg),
+            // 38:2:0:10:20:30 skips the color-space id.
+            (b"\x1b[38:2:0:10:20:30m", Srgb::new(10, 20, 30), dbg),
+            (b"\x1b[31;42m", pal.ansi[1], pal.ansi[2]),
+            (b"\x1b[0;36;44m", pal.ansi[6], pal.ansi[4]),
+            (b"\x1b[31;42;0m", dfg, dbg),
+            // Malformed or out-of-range extended color specs are ignored.
+            (b"\x1b[38m", dfg, dbg),
+            (b"\x1b[38;2;10;20m", dfg, dbg),
+            (b"\x1b[48;5m", dfg, dbg),
+            (b"\x1b[38;5;256;48;2;0;0;256m", dfg, dbg),
+        ] {
+            let mut s = SgrState::new();
+            s.apply(input);
+            assert_eq!((s.fg, s.bg), (expected_fg, expected_bg), "{input:?}");
+        }
     }
 
     #[test]
-    fn sgr_0_resets_to_defaults() {
+    fn truncated_extended_colors_do_not_apply_their_parameters_as_sgr() {
+        for input in [
+            b"\x1b[1;48;5m".as_slice(),
+            b"\x1b[1;38;2;10;20m",
+            b"\x1b[1;58;2;0;5m",
+        ] {
+            let mut s = SgrState::new();
+            s.apply(input);
+            assert_eq!(s.attrs, CellAttrs::BOLD, "{input:?}");
+            assert_eq!((s.fg, s.bg), (default_fg(), default_bg()), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sgr_attributes_set_and_clear() {
+        for (set, expected, clear, after_clear) in [
+            (
+                b"\x1b[1m".as_slice(),
+                CellAttrs::BOLD,
+                b"\x1b[22m".as_slice(),
+                CellAttrs::empty(),
+            ),
+            (b"\x1b[2m", CellAttrs::DIM, b"\x1b[22m", CellAttrs::empty()),
+            (
+                b"\x1b[1;2m",
+                CellAttrs::BOLD | CellAttrs::DIM,
+                b"\x1b[22m",
+                CellAttrs::empty(),
+            ),
+            (
+                b"\x1b[3;4m",
+                CellAttrs::ITALIC | CellAttrs::SINGLE_UNDERLINE,
+                b"\x1b[23;24m",
+                CellAttrs::empty(),
+            ),
+            (
+                b"\x1b[1;3;4m",
+                CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::SINGLE_UNDERLINE,
+                b"\x1b[22m",
+                CellAttrs::ITALIC | CellAttrs::SINGLE_UNDERLINE,
+            ),
+            (
+                b"\x1b[7m",
+                CellAttrs::REVERSE,
+                b"\x1b[27m",
+                CellAttrs::empty(),
+            ),
+            (
+                b"\x1b[8m",
+                CellAttrs::HIDDEN,
+                b"\x1b[28m",
+                CellAttrs::empty(),
+            ),
+            (
+                b"\x1b[9m",
+                CellAttrs::STRIKETHROUGH,
+                b"\x1b[29m",
+                CellAttrs::empty(),
+            ),
+            (
+                b"\x1b[53m",
+                CellAttrs::OVERLINE,
+                b"\x1b[55m",
+                CellAttrs::empty(),
+            ),
+        ] {
+            let mut s = SgrState::new();
+            s.apply(set);
+            assert_eq!(s.attrs, expected, "set {set:?}");
+            s.apply(clear);
+            assert_eq!(s.attrs, after_clear, "clear {clear:?}");
+        }
+    }
+
+    #[test]
+    fn sgr_underline_styles_and_clear() {
+        for (input, expected) in [
+            (b"\x1b[4m".as_slice(), CellAttrs::SINGLE_UNDERLINE),
+            (b"\x1b[4:0m", CellAttrs::empty()),
+            (b"\x1b[4:1m", CellAttrs::SINGLE_UNDERLINE),
+            (b"\x1b[4:2m", CellAttrs::DOUBLE_UNDERLINE),
+            (b"\x1b[4:3m", CellAttrs::CURLY_UNDERLINE),
+            (b"\x1b[4:4m", CellAttrs::DOTTED_UNDERLINE),
+            (b"\x1b[4:5m", CellAttrs::DASHED_UNDERLINE),
+            (b"\x1b[21m", CellAttrs::DOUBLE_UNDERLINE),
+        ] {
+            let mut s = SgrState::new();
+            s.apply(input);
+            assert_eq!(s.attrs & CellAttrs::UNDERLINE_MASK, expected, "{input:?}");
+        }
+        let mut s = SgrState::new();
+        s.attrs = CellAttrs::CURLY_UNDERLINE;
+        s.apply(b"\x1b[24m");
+        assert_eq!(s.attrs & CellAttrs::UNDERLINE_MASK, CellAttrs::empty());
+    }
+
+    #[test]
+    fn sgr_underline_color_sets_and_resets() {
         let pal = ColorPalette::default();
-        let mut fg = Srgb::new(1, 2, 3);
-        let mut bg = Srgb::new(4, 5, 6);
-        let mut attrs = CellAttrs::BOLD | CellAttrs::CURLY_UNDERLINE;
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[0m"),
-            &pal,
-        );
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-        assert_eq!(attrs, CellAttrs::default());
-    }
-
-    #[test]
-    fn sgr_30_through_37_sets_foreground() {
-        let (fg, _) = apply(b"\x1b[31m");
-        assert_eq!(fg, ColorPalette::default().ansi[1]);
-        let (fg, _) = apply(b"\x1b[37m");
-        assert_eq!(fg, ColorPalette::default().ansi[7]);
-    }
-
-    #[test]
-    fn sgr_39_restores_default_foreground() {
-        let (fg, bg) = apply(b"\x1b[31;42;39m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, ColorPalette::default().ansi[2]);
-    }
-
-    #[test]
-    fn sgr_40_through_47_sets_background() {
-        let (_, bg) = apply(b"\x1b[42m");
-        assert_eq!(bg, ColorPalette::default().ansi[2]);
-        let (_, bg) = apply(b"\x1b[47m");
-        assert_eq!(bg, ColorPalette::default().ansi[7]);
-    }
-
-    #[test]
-    fn sgr_49_restores_default_background() {
-        let (fg, bg) = apply(b"\x1b[31;42;49m");
-        assert_eq!(fg, ColorPalette::default().ansi[1]);
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_90_through_97_sets_bright_foreground() {
-        let (fg, _) = apply(b"\x1b[90m");
-        assert_eq!(fg, ColorPalette::default().ansi[8]);
-        let (fg, _) = apply(b"\x1b[97m");
-        assert_eq!(fg, ColorPalette::default().ansi[15]);
-    }
-
-    #[test]
-    fn sgr_100_through_107_sets_bright_background() {
-        let (_, bg) = apply(b"\x1b[100m");
-        assert_eq!(bg, ColorPalette::default().ansi[8]);
-        let (_, bg) = apply(b"\x1b[107m");
-        assert_eq!(bg, ColorPalette::default().ansi[15]);
-    }
-
-    #[test]
-    fn sgr_38_5_sets_indexed_foreground() {
-        let (fg, _) = apply(b"\x1b[38;5;196m");
-        assert_eq!(fg, ColorPalette::default().indexed_color(196));
-    }
-
-    #[test]
-    fn sgr_48_5_sets_indexed_background() {
-        let (_, bg) = apply(b"\x1b[48;5;21m");
-        assert_eq!(bg, ColorPalette::default().indexed_color(21));
-    }
-
-    #[test]
-    fn sgr_38_2_sets_truecolor_foreground() {
-        let (fg, _) = apply(b"\x1b[38;2;10;20;30m");
-        assert_eq!(fg, Srgb::new(10, 20, 30));
-    }
-
-    #[test]
-    fn sgr_48_2_sets_truecolor_background() {
-        let (_, bg) = apply(b"\x1b[48;2;200;100;50m");
-        assert_eq!(bg, Srgb::new(200, 100, 50));
-    }
-
-    #[test]
-    fn sgr_chained_parameters_apply_in_order() {
-        let (fg, bg) = apply(b"\x1b[31;42m");
-        assert_eq!(fg, ColorPalette::default().ansi[1]);
-        assert_eq!(bg, ColorPalette::default().ansi[2]);
-    }
-
-    #[test]
-    fn sgr_reset_then_colors_applies_colors_after_reset() {
-        let (fg, bg) = apply(b"\x1b[0;36;44m");
-        assert_eq!(fg, ColorPalette::default().ansi[6]);
-        assert_eq!(bg, ColorPalette::default().ansi[4]);
-    }
-
-    #[test]
-    fn sgr_1_sets_bold() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[1m", &mut attrs);
-        assert!(attrs.contains(CellAttrs::BOLD));
-        assert!(!attrs.contains(CellAttrs::ITALIC));
-    }
-
-    #[test]
-    fn sgr_3_sets_italic_and_4_sets_underline() {
-        let (attrs, _) = apply_full(b"\x1b[3;4m");
-        assert!(attrs.contains(CellAttrs::ITALIC | CellAttrs::SINGLE_UNDERLINE));
-    }
-
-    #[test]
-    fn sgr_22_23_24_clear_individual_attrs() {
-        let pal = ColorPalette::default();
-        let (attrs, _) = apply_full(b"\x1b[1;3;4m");
-        assert!(attrs.contains(CellAttrs::BOLD));
-        assert!(attrs.contains(CellAttrs::ITALIC));
-        assert!(attrs.contains(CellAttrs::SINGLE_UNDERLINE));
-
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = attrs;
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[22m"),
-            &pal,
-        );
-        assert!(!attrs.contains(CellAttrs::BOLD));
-        assert!(attrs.contains(CellAttrs::ITALIC));
-        assert!(attrs.contains(CellAttrs::SINGLE_UNDERLINE));
-
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[23;24m"),
-            &pal,
-        );
-        assert_eq!(attrs, CellAttrs::default());
-    }
-
-    #[test]
-    fn sgr_0_clears_attrs() {
-        let (attrs, _) = apply_full(b"\x1b[1;3;4m");
-        assert_eq!(
-            attrs,
-            CellAttrs::BOLD | CellAttrs::ITALIC | CellAttrs::SINGLE_UNDERLINE
-        );
-        let (attrs, _) = apply_full(b"\x1b[0m");
-        assert_eq!(attrs, CellAttrs::default());
-    }
-
-    #[test]
-    fn sgr_38_without_subtype_is_ignored() {
-        let (fg, bg) = apply(b"\x1b[38m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_truncated_truecolor_is_ignored() {
-        let (fg, bg) = apply(b"\x1b[38;2;10;20m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_truncated_indexed_is_ignored() {
-        let (fg, bg) = apply(b"\x1b[48;5m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_out_of_range_color_components_are_ignored() {
-        let (fg, bg) = apply(b"\x1b[38;5;256;48;2;0;0;256m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_color_then_reset_returns_to_defaults() {
-        let (fg, bg) = apply(b"\x1b[31;42;0m");
-        assert_eq!(fg, default_fg());
-        assert_eq!(bg, default_bg());
-    }
-
-    #[test]
-    fn sgr_2_sets_dim() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[2m", &mut attrs);
-        assert!(attrs.contains(CellAttrs::DIM));
-        assert!(!attrs.contains(CellAttrs::BOLD));
-    }
-
-    #[test]
-    fn sgr_7_sets_reverse() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[7m", &mut attrs);
-        assert!(attrs.contains(CellAttrs::REVERSE));
-    }
-
-    #[test]
-    fn sgr_27_clears_reverse() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[7m", &mut attrs);
-        assert!(attrs.contains(CellAttrs::REVERSE));
-        apply_with_attrs(b"\x1b[27m", &mut attrs);
-        assert!(!attrs.contains(CellAttrs::REVERSE));
-    }
-
-    #[test]
-    fn sgr_22_clears_both_bold_and_dim() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[1;2m", &mut attrs);
-        assert!(attrs.contains(CellAttrs::BOLD));
-        assert!(attrs.contains(CellAttrs::DIM));
-        apply_with_attrs(b"\x1b[22m", &mut attrs);
-        assert!(!attrs.contains(CellAttrs::BOLD));
-        assert!(!attrs.contains(CellAttrs::DIM));
-    }
-
-    #[test]
-    fn sgr_0_clears_reverse_and_dim() {
-        let mut attrs = CellAttrs::default();
-        apply_with_attrs(b"\x1b[2;7m", &mut attrs);
-        apply_with_attrs(b"\x1b[0m", &mut attrs);
-        assert_eq!(attrs, CellAttrs::default());
-    }
-
-    #[test]
-    fn sgr_0_preserves_protected_attribute() {
-        let mut attrs = CellAttrs::PROTECTED | CellAttrs::REVERSE | CellAttrs::DIM;
-        apply_with_attrs(b"\x1b[0m", &mut attrs);
-        assert_eq!(attrs, CellAttrs::PROTECTED);
-    }
-
-    // -- strikethrough -------------------------------------------------------
-
-    #[test]
-    fn sgr_9_sets_strikethrough() {
-        let (attrs, _) = apply_full(b"\x1b[9m");
-        assert!(attrs.contains(CellAttrs::STRIKETHROUGH));
-    }
-
-    #[test]
-    fn sgr_29_clears_strikethrough() {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[9m"),
-            &pal,
-        );
-        assert!(attrs.contains(CellAttrs::STRIKETHROUGH));
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[29m"),
-            &pal,
-        );
-        assert!(!attrs.contains(CellAttrs::STRIKETHROUGH));
-    }
-
-    // -- curly / styled underline --------------------------------------------
-
-    #[test]
-    fn sgr_4_bare_sets_single_underline() {
-        let (attrs, _) = apply_full(b"\x1b[4m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::SINGLE_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_4_colon_0_clears_underline() {
-        let (attrs, _) = apply_full(b"\x1b[4:0m");
-        assert_eq!(attrs & CellAttrs::UNDERLINE_MASK, CellAttrs::empty());
-    }
-
-    #[test]
-    fn sgr_4_colon_1_sets_single() {
-        let (attrs, _) = apply_full(b"\x1b[4:1m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::SINGLE_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_4_colon_2_sets_double() {
-        let (attrs, _) = apply_full(b"\x1b[4:2m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::DOUBLE_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_4_colon_3_sets_curly() {
-        let (attrs, _) = apply_full(b"\x1b[4:3m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::CURLY_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_4_colon_4_sets_dotted() {
-        let (attrs, _) = apply_full(b"\x1b[4:4m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::DOTTED_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_4_colon_5_sets_dashed() {
-        let (attrs, _) = apply_full(b"\x1b[4:5m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::DASHED_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_21_sets_double_underline() {
-        let (attrs, _) = apply_full(b"\x1b[21m");
-        assert_eq!(
-            attrs & CellAttrs::UNDERLINE_MASK,
-            CellAttrs::DOUBLE_UNDERLINE
-        );
-    }
-
-    #[test]
-    fn sgr_24_clears_underline() {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = CellAttrs::CURLY_UNDERLINE;
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[24m"),
-            &pal,
-        );
-        assert_eq!(attrs & CellAttrs::UNDERLINE_MASK, CellAttrs::empty());
-    }
-
-    // -- underline color (SGR 58 / 59) ---------------------------------------
-
-    #[test]
-    fn sgr_58_5_sets_indexed_underline_color() {
-        let (_, ul_color) = apply_full(b"\x1b[58;5;196m");
-        assert_eq!(ul_color, Some(ColorPalette::default().indexed_color(196)));
-    }
-
-    #[test]
-    fn sgr_58_2_sets_truecolor_underline_color() {
-        let (_, ul_color) = apply_full(b"\x1b[58;2;10;20;30m");
-        assert_eq!(ul_color, Some(Srgb::new(10, 20, 30)));
-    }
-
-    #[test]
-    fn sgr_58_colon_5_sets_indexed_underline_color() {
-        let (_, ul_color) = apply_full(b"\x1b[58:5:196m");
-        assert_eq!(ul_color, Some(ColorPalette::default().indexed_color(196)));
-    }
-
-    #[test]
-    fn sgr_58_colon_2_sets_truecolor_underline_color() {
-        let (_, ul_color) = apply_full(b"\x1b[58:2:10:20:30m");
-        assert_eq!(ul_color, Some(Srgb::new(10, 20, 30)));
-    }
-
-    #[test]
-    fn sgr_59_resets_underline_color() {
-        let pal = ColorPalette::default();
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[58;5;196m"),
-            &pal,
-        );
-        assert!(ul_color.is_some());
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[59m"),
-            &pal,
-        );
-        assert_eq!(ul_color, None);
-    }
-
-    // -- colon-form extended colors ------------------------------------------
-
-    #[test]
-    fn sgr_38_colon_5_sets_indexed_foreground() {
-        let (fg, _) = apply(b"\x1b[38:5:196m");
-        assert_eq!(fg, ColorPalette::default().indexed_color(196));
-    }
-
-    #[test]
-    fn sgr_38_colon_2_sets_truecolor_foreground() {
-        let (fg, _) = apply(b"\x1b[38:2:10:20:30m");
-        assert_eq!(fg, Srgb::new(10, 20, 30));
-    }
-
-    #[test]
-    fn sgr_38_colon_2_with_colorspace_sets_truecolor_foreground() {
-        // 38:2:0:10:20:30 - the 0 is the color-space id, skipped.
-        let (fg, _) = apply(b"\x1b[38:2:0:10:20:30m");
-        assert_eq!(fg, Srgb::new(10, 20, 30));
-    }
-
-    // -- overline (SGR 53/55) ------------------------------------------------
-
-    #[test]
-    fn sgr_53_sets_overline() {
-        let (attrs, _) = apply_full(b"\x1b[53m");
-        assert!(attrs.contains(CellAttrs::OVERLINE));
-    }
-
-    #[test]
-    fn sgr_55_clears_overline() {
-        let pal = ColorPalette::default();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[53m"),
-            &pal,
-        );
-        assert!(attrs.contains(CellAttrs::OVERLINE));
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[55m"),
-            &pal,
-        );
-        assert!(!attrs.contains(CellAttrs::OVERLINE));
-    }
-
-    // -- hidden text (SGR 8/28) ----------------------------------------------
-
-    #[test]
-    fn sgr_8_sets_hidden() {
-        let (attrs, _) = apply_full(b"\x1b[8m");
-        assert!(attrs.contains(CellAttrs::HIDDEN));
-    }
-
-    #[test]
-    fn sgr_28_clears_hidden() {
-        let pal = ColorPalette::default();
-        let mut attrs = CellAttrs::default();
-        let mut ul_color = None;
-        let mut fg = default_fg();
-        let mut bg = default_bg();
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[8m"),
-            &pal,
-        );
-        assert!(attrs.contains(CellAttrs::HIDDEN));
-        apply_sgr(
-            &mut fg,
-            &mut bg,
-            &mut attrs,
-            &mut ul_color,
-            &parse_sgr(b"\x1b[28m"),
-            &pal,
-        );
-        assert!(!attrs.contains(CellAttrs::HIDDEN));
+        for (input, expected) in [
+            (b"\x1b[58;5;196m".as_slice(), pal.indexed_color(196)),
+            (b"\x1b[58;2;10;20;30m", Srgb::new(10, 20, 30)),
+            (b"\x1b[58:5:196m", pal.indexed_color(196)),
+            (b"\x1b[58:2:10:20:30m", Srgb::new(10, 20, 30)),
+        ] {
+            let mut s = SgrState::new();
+            s.apply(input);
+            assert_eq!(s.ul_color, Some(expected), "{input:?}");
+            s.apply(b"\x1b[59m");
+            assert_eq!(s.ul_color, None, "reset after {input:?}");
+        }
     }
 }
