@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::PaneCore;
-use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::TerminalProtocolState;
 use crate::metadata::TerminalMetadata;
@@ -201,10 +200,15 @@ fn reset_modes_and_cursor(
     *cursor = default_cursor;
 }
 
-fn soft_reset(
+pub(crate) fn soft_reset(
     state: ControlState<'_>,
     conformance: Option<(crate::ConformanceLevel, crate::C1Mode)>,
-) {
+) -> crate::dispatch::PendingApplication {
+    if conformance.is_none()
+        && (state.modes.vt52_mode || !state.modes.conformance_level.supports_c1_negotiation())
+    {
+        return crate::dispatch::PendingApplication::None;
+    }
     let ScreenBuffers {
         active,
         stash,
@@ -227,66 +231,41 @@ fn soft_reset(
         state.modes.select_c1(c1_mode);
         state.modes.vt52_mode = false;
     }
+    crate::dispatch::PendingApplication::ResetTextEncoding
 }
 
-pub(crate) fn apply_reset(
+pub(crate) fn reset_with_confirmation(
     state: ControlState<'_>,
-    action: crate::parser::ResetAction,
+    confirmation_param: Option<u16>,
     output: &mut Vec<u8>,
 ) -> crate::dispatch::PendingApplication {
-    use crate::dispatch::PendingApplication;
-    use crate::parser::ResetAction;
-
-    match action {
-        ResetAction::SoftReset
-            if state.modes.vt52_mode
-                || !state.modes.conformance_level.supports_c1_negotiation() =>
-        {
-            return PendingApplication::None;
-        }
-        ResetAction::SoftReset => soft_reset(state, None),
-        ResetAction::SetConformanceLevel { level, c1_mode } => {
-            soft_reset(state, Some((level, c1_mode)))
-        }
-        ResetAction::ResetWithConfirmation { confirmation_param } => {
-            let mode = state.hard_reset();
-            if let Some(value) = confirmation_param {
-                crate::conformance::write_csi(output, mode, format_args!("{value}*q"));
-            }
-        }
-        ResetAction::SelfTest { requested_tests }
-            if requested_tests.is_empty()
-                || requested_tests.iter().any(|test| matches!(test, 0 | 1)) =>
-        {
-            state.hard_reset();
-        }
-        ResetAction::SelfTest { .. } => return PendingApplication::None,
+    let mode = state.hard_reset();
+    if let Some(value) = confirmation_param {
+        crate::conformance::write_csi(output, mode, format_args!("{value}*q"));
     }
-    PendingApplication::ResetTextEncoding
+    crate::dispatch::PendingApplication::ResetTextEncoding
 }
 
-pub(crate) fn apply_esc(
-    pane: &mut PaneCore,
-    views: &mut [crate::ClientView],
-    action: crate::parser::ParsedEscAction,
-    effects: &mut TerminalEffects,
+pub(crate) fn self_test(
+    state: ControlState<'_>,
+    params: crate::parser::BorrowedParams<'_>,
 ) -> crate::dispatch::PendingApplication {
-    if matches!(action, crate::parser::ParsedEscAction::HardReset) {
-        ControlState::new(pane, views).hard_reset();
+    let mut groups = params.iter();
+    let _ = groups.next();
+    let mut any_param = false;
+    let mut triggers_reset = false;
+    for group in groups {
+        for &test in group {
+            any_param = true;
+            if matches!(test, 0 | 1) {
+                triggers_reset = true;
+            }
+        }
+    }
+    if !any_param || triggers_reset {
+        state.hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;
     }
-    let on_alt_screen = pane.on_alt_screen();
-    crate::parser::esc_apply(
-        action,
-        &mut pane.active,
-        &pane.viewport,
-        on_alt_screen,
-        &mut pane.modes,
-        &pane.colors.palette,
-        &pane.colors.dec_color,
-        &mut effects.host_bytes,
-        &mut pane.vt52_cursor_addr,
-    );
     crate::dispatch::PendingApplication::None
 }
 

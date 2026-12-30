@@ -8,16 +8,9 @@ use crate::Terminal;
 use crate::TerminalEffects;
 use crate::dispatch;
 use crate::graphics;
-use crate::mode::PrivateMode;
 use crate::osc::shell_integration;
 use crate::osc::shell_integration::VscodeMetadataRevision;
 use crate::parser::BorrowedParams;
-use crate::parser::CsiPlan;
-use crate::parser::CsiPreparation;
-use crate::parser::ModeAction;
-use crate::parser::ParsedCsiAction;
-use crate::parser::csi_plan;
-use crate::parser::esc_search_scope;
 use crate::processing::TerminalAccess;
 use crate::screen;
 use crate::snapshot_dirty;
@@ -73,7 +66,7 @@ pub(crate) fn emoji_policy(pane: &PaneCore) -> EmojiPolicy {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ScrollbackPreparation {
+pub(crate) enum ScrollbackPreparation {
     Unchanged,
     Preserve,
     Resize,
@@ -81,128 +74,112 @@ enum ScrollbackPreparation {
     Graphics,
 }
 
-struct ActionPlan {
-    csi: CsiPlan,
-    scrollback: ScrollbackPreparation,
-    snapshot: SnapshotDirtyScope,
-    search: SearchDirtyScope,
-    check_geometry: bool,
-    clear_history: bool,
-    preserve_grapheme: bool,
-    check_directory: bool,
+pub(crate) struct ActionPlan {
+    pub(crate) scrollback: ScrollbackPreparation,
+    pub(crate) snapshot: SnapshotDirtyScope,
+    pub(crate) search: SearchDirtyScope,
+    pub(crate) check_geometry: bool,
+    pub(crate) clear_history: bool,
+    pub(crate) preserve_grapheme: bool,
+    pub(crate) check_directory: bool,
 }
 
-fn action_plan(
-    action: &dispatch::TerminalAction<'_>,
+impl ActionPlan {
+    pub(crate) const fn new(
+        scrollback: ScrollbackPreparation,
+        snapshot: SnapshotDirtyScope,
+        search: SearchDirtyScope,
+    ) -> Self {
+        Self {
+            scrollback,
+            snapshot,
+            search,
+            check_geometry: false,
+            clear_history: false,
+            preserve_grapheme: false,
+            check_directory: false,
+        }
+    }
+
+    pub(crate) const fn csi(
+        snapshot: SnapshotDirtyScope,
+        search: SearchDirtyScope,
+    ) -> Self {
+        Self {
+            check_geometry: true,
+            ..Self::new(ScrollbackPreparation::Preserve, snapshot, search)
+        }
+    }
+
+    pub(crate) const fn csi_resize() -> Self {
+        Self {
+            scrollback: ScrollbackPreparation::Resize,
+            ..Self::csi(SnapshotDirtyScope::All, SearchDirtyScope::Snapshot)
+        }
+    }
+
+    pub(crate) const fn esc(search: SearchDirtyScope) -> Self {
+        Self::csi(SnapshotDirtyScope::All, search)
+    }
+}
+
+pub(crate) fn pane_search_rows(
+    screen: &crate::Screen,
+    viewport: &crate::Viewport,
+) -> SearchDirtyScope {
+    let whole_view = screen.scroll_top == 0
+        && screen.scroll_bottom == viewport.rows - 1
+        && screen.left_margin == 0
+        && screen.right_margin == viewport.cols - 1
+        && !screen::page_memory_active(screen);
+    if whole_view {
+        SearchDirtyScope::CursorRows
+    } else {
+        SearchDirtyScope::Snapshot
+    }
+}
+
+fn basic_action_plan(
+    action: &dispatch::BasicAction<'_>,
     screen: &crate::Screen,
     viewport: &crate::Viewport,
 ) -> ActionPlan {
     use SnapshotDirtyScope::All;
     use SnapshotDirtyScope::CursorRows;
     use dispatch::BasicAction;
-    use dispatch::OscAction;
-    use dispatch::TerminalAction;
-    let mut plan = ActionPlan {
-        csi: CsiPlan::default(),
-        scrollback: ScrollbackPreparation::Preserve,
-        snapshot: All,
-        search: SearchDirtyScope::Snapshot,
-        check_geometry: false,
-        clear_history: false,
-        preserve_grapheme: false,
-        check_directory: false,
-    };
+
     let status = screen::status_line_selected(screen);
-    let whole_view = screen.scroll_top == 0
-        && screen.scroll_bottom == viewport.rows - 1
-        && screen.left_margin == 0
-        && screen.right_margin == viewport.cols - 1
-        && !screen::page_memory_active(screen);
-    let search_rows = if whole_view {
-        SearchDirtyScope::CursorRows
-    } else {
-        SearchDirtyScope::Snapshot
+    let mut plan = ActionPlan {
+        preserve_grapheme: true,
+        ..ActionPlan::new(
+            ScrollbackPreparation::Preserve,
+            CursorRows,
+            pane_search_rows(screen, viewport),
+        )
     };
-    match action {
-        TerminalAction::Ignore => {
-            plan.snapshot = SnapshotDirtyScope::None;
+    let advance = match action {
+        BasicAction::PrintAscii(run) => run.len(),
+        BasicAction::PrintText(run) => run.len(),
+        BasicAction::Print(text) => text.len(),
+        BasicAction::Print8Bit(_) => 1,
+        BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => {
+            if !status && screen.cursor.row == screen.scroll_bottom {
+                plan.snapshot = All;
+            }
+            return plan;
+        }
+        BasicAction::Execute(_) => {
             plan.search = SearchDirtyScope::None;
+            return plan;
         }
-        TerminalAction::Basic(action) => {
-            plan.preserve_grapheme = true;
-            plan.search = search_rows;
-            plan.snapshot = CursorRows;
-            let advance = match action {
-                BasicAction::PrintAscii(run) => run.len(),
-                BasicAction::PrintText(run) => run.len(),
-                BasicAction::Print(text) => text.len(),
-                BasicAction::Print8Bit(_) => 1,
-                BasicAction::Execute(b'\n' | b'\x0b' | b'\x0c') => {
-                    if !status && screen.cursor.row == screen.scroll_bottom {
-                        plan.snapshot = All;
-                    }
-                    return plan;
-                }
-                BasicAction::Execute(_) => {
-                    plan.search = SearchDirtyScope::None;
-                    return plan;
-                }
-            };
-            if !status {
-                let view = screen::screen_viewport(screen, viewport);
-                let cols = screen::main_print_cols(screen, &view);
-                // Byte length bounds the cursor advance even for split UTF-8.
-                if (screen.cursor.col as usize).saturating_add(advance) > cols as usize {
-                    plan.snapshot = All;
-                }
-            }
+    };
+    if !status {
+        let view = screen::screen_viewport(screen, viewport);
+        let cols = screen::main_print_cols(screen, &view);
+        // Byte length bounds the cursor advance even for split UTF-8.
+        if (screen.cursor.col as usize).saturating_add(advance) > cols as usize {
+            plan.snapshot = All;
         }
-        TerminalAction::Vt52(action) => {
-            plan.snapshot = match action {
-                dispatch::Vt52Action::AwaitCursorColumn => SnapshotDirtyScope::None,
-                dispatch::Vt52Action::CursorPosition {
-                    trailing_ascii: [], ..
-                } => CursorRows,
-                _ => All,
-            };
-        }
-        TerminalAction::Csi(action) => {
-            plan.check_geometry = true;
-            let can_clear_history = !screen.is_alternate() && !screen::page_memory_active(screen);
-            let csi = csi_plan(action, status, search_rows, can_clear_history);
-            plan.csi = csi;
-            if csi.preparation == CsiPreparation::Resize {
-                plan.scrollback = ScrollbackPreparation::Resize;
-            }
-            plan.snapshot = csi.snapshot;
-            plan.search = csi.search;
-            plan.clear_history = csi.clear_history;
-            plan.preserve_grapheme = csi.preserve_grapheme;
-        }
-        TerminalAction::Esc(action) => {
-            plan.check_geometry = true;
-            plan.search = esc_search_scope(action, search_rows);
-        }
-        TerminalAction::Osc(action) => {
-            plan.check_directory = true;
-            match action {
-                OscAction::ItermGraphics(_) => plan.scrollback = ScrollbackPreparation::Graphics,
-                OscAction::TextSizing(_) => plan.preserve_grapheme = true,
-                OscAction::Standard(data, _) => {
-                    // A bookmark can create the row it marks.
-                    let bookmark = data
-                        .strip_suffix(b";SetMark")
-                        .and_then(crate::osc::osc_number)
-                        == Some(1337);
-                    if !bookmark {
-                        plan.scrollback = ScrollbackPreparation::Unchanged;
-                    }
-                }
-                OscAction::Shell(_) => {}
-            }
-        }
-        TerminalAction::Apc(dispatch::ApcAction::Glyph(_)) => {}
-        TerminalAction::Apc(_) => plan.scrollback = ScrollbackPreparation::Graphics,
     }
     plan
 }
@@ -287,6 +264,15 @@ fn apply_action(
     pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
     let (pane, views) = access.parts();
+    if let Some(vt52_action) = dispatch::classify_vt52_cursor_action(
+        &mut pane.vt52_cursor_addr,
+        &action,
+        pane.modes.grapheme_mode,
+    ) {
+        let trusted_prompt_before = pane.trusted_shell_prompt();
+        trace!("Classified action: Vt52({vt52_action:?})");
+        return apply_vt52(access, vt52_action, effects, trusted_prompt_before);
+    }
     // Plain SGR only mutates the active pen and erase defaults without
     // touching rows, cursor, modes, or dirty baselines.
     if let Action::CsiDispatch {
@@ -296,7 +282,6 @@ fn apply_action(
     } = &action
         && intermediates.as_slice().is_empty()
         && !pane.modes.vt52_mode
-        && pane.vt52_cursor_addr == crate::Vt52CursorAddr::Idle
     {
         trace!("Classified action: SetGraphicsRendition");
         crate::parser::apply_sgr(
@@ -308,92 +293,118 @@ fn apply_action(
         return dispatch::PendingApplication::None;
     }
     let trusted_prompt_before = pane.trusted_shell_prompt();
-    let action = dispatch::classify_action(
-        &pane.modes,
-        &pane.protocol.drcs,
-        &mut pane.vt52_cursor_addr,
-        &action,
-    );
-    match &action {
-        // Placement can release the lock and then capture the reading position.
-        dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_)) => {
-            pane.settle_scrollback_with_views(views);
-        }
-        dispatch::TerminalAction::Apc(_) => {}
-        _ => trace!("Classified action: {:?}", action),
-    }
-
-    use dispatch::TerminalAction::Csi;
-    let (modes, restore) = match action {
-        Csi(ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
-            enable: true,
-            modes,
-        })) => (modes, false),
-        Csi(ParsedCsiAction::Mode(ModeAction::RestorePrivateModes { modes }))
-            if access
-                .pane()
-                .saved_private_modes
-                .get(&PrivateMode::SynchronizedUpdate)
-                == Some(&true) =>
-        {
-            (modes, true)
-        }
-        _ => {
-            return apply_classified(access, action, effects, trusted_prompt_before, pending_osc);
-        }
-    };
-    let private_modes_action = |modes| {
-        Csi(if restore {
-            ParsedCsiAction::Mode(ModeAction::RestorePrivateModes { modes })
-        } else {
-            ParsedCsiAction::Mode(ModeAction::SetPrivateModes {
-                enable: true,
-                modes,
-            })
-        })
-    };
-    let mut remaining = modes;
-    while let Some(index) = synchronized_update_index(remaining) {
-        let (before, rest) = remaining.split_at(index);
-        if !before.is_empty() {
-            apply_classified(
-                access,
-                private_modes_action(before),
-                effects,
-                trusted_prompt_before,
-                None,
-            );
-        }
-        // The captured scene includes earlier modes in this CSI, after their
-        // screen changes and snapshot invalidation have settled.
-        let (pane, views) = access.parts();
-        crate::processing::prepare_synchronized_update(pane, views);
-        let (begin, after) = rest.split_at(1);
-        apply_classified(
+    let vt52_mode = pane.modes.vt52_mode;
+    match action {
+        Action::PrintAscii(run) => apply_basic(
             access,
-            private_modes_action(begin),
+            dispatch::BasicAction::PrintAscii(run),
             effects,
             trusted_prompt_before,
-            None,
-        );
-        if after.is_empty() {
-            return dispatch::PendingApplication::None;
+        ),
+        Action::PrintText(run) => apply_basic(
+            access,
+            dispatch::BasicAction::PrintText(run),
+            effects,
+            trusted_prompt_before,
+        ),
+        Action::Print(text) => apply_basic(
+            access,
+            dispatch::BasicAction::Print(text),
+            effects,
+            trusted_prompt_before,
+        ),
+        Action::Print8Bit(byte) => apply_basic(
+            access,
+            dispatch::BasicAction::Print8Bit(byte),
+            effects,
+            trusted_prompt_before,
+        ),
+        Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D | 0x8E | 0x8F)) if !vt52_mode => {
+            trace!("Classified action: Esc([], 0x{:02x})", byte - 0x40);
+            crate::parser::apply_esc(access, &[], byte - 0x40, effects, trusted_prompt_before)
         }
-        remaining = after;
+        Action::Execute(byte) => apply_basic(
+            access,
+            dispatch::BasicAction::Execute(byte),
+            effects,
+            trusted_prompt_before,
+        ),
+        Action::CsiDispatch { .. } if vt52_mode => {
+            pane.active.grapheme_continuation = false;
+            dispatch::PendingApplication::None
+        }
+        Action::CsiDispatch {
+            params,
+            intermediates,
+            action,
+        } => {
+            trace!(
+                "Classified action: Csi({:?}, {action:?})",
+                intermediates.as_slice()
+            );
+            crate::parser::apply_csi(
+                access,
+                params,
+                intermediates.as_slice(),
+                action,
+                effects,
+                trusted_prompt_before,
+            )
+        }
+        Action::EscDispatch {
+            intermediates,
+            byte,
+        } => {
+            trace!(
+                "Classified action: Esc({:?}, 0x{byte:02x})",
+                intermediates.as_slice()
+            );
+            crate::parser::apply_esc(
+                access,
+                intermediates.as_slice(),
+                byte,
+                effects,
+                trusted_prompt_before,
+            )
+        }
+        Action::OscDispatch(data, terminator) => {
+            let osc = dispatch::classify_osc_action(data, terminator);
+            if matches!(osc, dispatch::OscAction::ItermGraphics(_)) {
+                // Placement can release the lock and then capture the reading
+                // position.
+                pane.settle_scrollback_with_views(views);
+            } else {
+                trace!("Classified action: {osc:?}");
+            }
+            apply_osc(access, osc, effects, trusted_prompt_before, pending_osc)
+        }
+        Action::ApcDispatch(data) => apply_apc(access, data, effects, trusted_prompt_before),
+        Action::CancelApc {
+            identifier: Some(b'G'),
+        } => run_planned_action(
+            access,
+            ActionPlan::new(
+                ScrollbackPreparation::Graphics,
+                SnapshotDirtyScope::All,
+                SearchDirtyScope::Snapshot,
+            ),
+            effects,
+            trusted_prompt_before,
+            |access, _dirty_scope, _effects| {
+                access.pane().images.cancel_kitty_upload();
+                dispatch::PendingApplication::None
+            },
+        ),
+        Action::Hook { .. }
+        | Action::Put(_)
+        | Action::Unhook
+        | Action::CancelDcs
+        | Action::CancelApc { .. }
+        | Action::CancelOsc { .. } => {
+            pane.active.grapheme_continuation = false;
+            dispatch::PendingApplication::None
+        }
     }
-    apply_classified(
-        access,
-        private_modes_action(remaining),
-        effects,
-        trusted_prompt_before,
-        None,
-    )
-}
-
-fn synchronized_update_index(modes: BorrowedParams<'_>) -> Option<usize> {
-    modes
-        .iter()
-        .position(|group| group.first() == Some(&(PrivateMode::SynchronizedUpdate as u16)))
 }
 
 pub(crate) fn apply_columns(
@@ -404,13 +415,19 @@ pub(crate) fn apply_columns(
     let pane = access.pane();
     let old_cols = pane.viewport.cols;
     let trusted_prompt = pane.trusted_shell_prompt();
-    let action = ParsedCsiAction::Resize(crate::parser::ResizeAction::Columns(cols));
-    apply_classified(
+    run_pane_action(
         access,
-        dispatch::TerminalAction::Csi(action),
+        ActionPlan::csi_resize(),
         effects,
         trusted_prompt,
-        None,
+        |pane, views, _dirty_scope, effects| {
+            crate::parser::apply_resize(
+                crate::control::ControlState::new(pane, views),
+                crate::parser::ResizeAction::Columns(cols),
+                effects,
+            );
+            dispatch::PendingApplication::None
+        },
     );
     let changed = access.pane().viewport.cols != old_cols;
     effects.text_area_changed |= changed;
@@ -487,14 +504,187 @@ fn begin_action(
     }
 }
 
-fn apply_classified(
+pub(crate) fn run_planned_action(
     access: &mut TerminalAccess<'_, '_>,
-    action: dispatch::TerminalAction<'_>,
+    plan: ActionPlan,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+    apply_fn: impl FnOnce(
+        &mut TerminalAccess<'_, '_>,
+        &mut SnapshotDirtyScope,
+        &mut TerminalEffects,
+    ) -> dispatch::PendingApplication,
+) -> dispatch::PendingApplication {
+    let mut baseline = {
+        let (pane, views) = access.parts();
+        if matches!(
+            plan.scrollback,
+            ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
+        ) {
+            pane.settle_scrollback_with_views(views);
+        }
+        let mut baseline = begin_action(pane, views, &plan, trusted_prompt_before);
+        if plan.clear_history {
+            let completed_rows = screen::completed_block_rendered_rows_len(&pane.active);
+            let first_active_row = screen::active_block_document_base(&pane.active);
+            let grid_len = pane.active.grid.rows.len();
+            let first_visible =
+                screen::screen_viewport(&pane.active, &pane.viewport).top_index(grid_len) as u64;
+            for view in views.iter_mut() {
+                view.apply_clear_history(completed_rows, first_active_row, first_visible);
+                view.search.invalidate();
+                view.snapshot.mark_all();
+            }
+            screen::clear_command_history_blocks(&mut pane.active, &pane.viewport);
+            pane.sync_view_tracking(views);
+            baseline.reading_positions = snapshot_dirty::ReadingAnchors::None;
+        }
+        if !plan.preserve_grapheme {
+            pane.active.grapheme_continuation = false;
+        }
+        baseline
+    };
+    let pending = apply_fn(access, &mut baseline.dirty_scope, effects);
+    let (pane, views) = access.parts();
+    finish_action(pane, views, baseline, effects);
+    pending
+}
+
+pub(crate) fn run_pane_action(
+    access: &mut TerminalAccess<'_, '_>,
+    plan: ActionPlan,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+    apply_fn: impl FnOnce(
+        &mut PaneCore,
+        &mut [ClientView],
+        &mut SnapshotDirtyScope,
+        &mut TerminalEffects,
+    ) -> dispatch::PendingApplication,
+) -> dispatch::PendingApplication {
+    run_planned_action(
+        access,
+        plan,
+        effects,
+        trusted_prompt_before,
+        |access, dirty_scope, effects| {
+            let (pane, views) = access.parts();
+            apply_fn(pane, views, dirty_scope, effects)
+        },
+    )
+}
+
+fn apply_basic(
+    access: &mut TerminalAccess<'_, '_>,
+    action: dispatch::BasicAction<'_>,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) -> dispatch::PendingApplication {
+    let plan = {
+        let pane = access.pane();
+        basic_action_plan(&action, &pane.active, &pane.viewport)
+    };
+    trace!("Classified action: Basic({action:?})");
+    run_pane_action(
+        access,
+        plan,
+        effects,
+        trusted_prompt_before,
+        |pane, _views, _dirty_scope, effects| {
+            let preserve_top_origin_scrollback = !pane.active.is_alternate;
+            let legacy_emoji_compatibility = emoji_policy(pane);
+            dispatch::apply_basic_action(
+                action,
+                &mut pane.active,
+                &pane.viewport,
+                pane.modes.insert_mode,
+                pane.modes.newline_mode,
+                &mut effects.bell,
+                preserve_top_origin_scrollback,
+                legacy_emoji_compatibility,
+                pane.modes.grapheme_mode,
+                pane.ambiguous_width,
+            );
+            dispatch::PendingApplication::None
+        },
+    )
+}
+
+fn apply_vt52(
+    access: &mut TerminalAccess<'_, '_>,
+    action: dispatch::Vt52Action<'_>,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) -> dispatch::PendingApplication {
+    let snapshot = match action {
+        dispatch::Vt52Action::AwaitCursorColumn => SnapshotDirtyScope::None,
+        dispatch::Vt52Action::CursorPosition {
+            trailing_ascii: [], ..
+        } => SnapshotDirtyScope::CursorRows,
+        _ => SnapshotDirtyScope::All,
+    };
+    run_pane_action(
+        access,
+        ActionPlan::new(
+            ScrollbackPreparation::Preserve,
+            snapshot,
+            SearchDirtyScope::Snapshot,
+        ),
+        effects,
+        trusted_prompt_before,
+        |pane, _views, _dirty_scope, _effects| {
+            let preserve_top_origin_scrollback = !pane.active.is_alternate;
+            dispatch::apply_vt52_action(
+                action,
+                &mut pane.active,
+                &pane.viewport,
+                pane.modes.insert_mode,
+                preserve_top_origin_scrollback,
+            );
+            dispatch::PendingApplication::None
+        },
+    )
+}
+
+fn osc_action_plan(action: &dispatch::OscAction<'_>) -> ActionPlan {
+    use dispatch::OscAction;
+
+    let mut plan = ActionPlan {
+        check_directory: true,
+        ..ActionPlan::new(
+            ScrollbackPreparation::Preserve,
+            SnapshotDirtyScope::All,
+            SearchDirtyScope::Snapshot,
+        )
+    };
+    match action {
+        OscAction::ItermGraphics(_) => plan.scrollback = ScrollbackPreparation::Graphics,
+        OscAction::TextSizing(_) => plan.preserve_grapheme = true,
+        OscAction::Standard(data, _) => {
+            // A bookmark can create the row it marks.
+            let bookmark = data
+                .strip_suffix(b";SetMark")
+                .and_then(crate::osc::osc_number)
+                == Some(1337);
+            if !bookmark {
+                plan.scrollback = ScrollbackPreparation::Unchanged;
+            }
+        }
+        OscAction::Shell(_) => unreachable!("shell markers handled above"),
+    }
+    plan
+}
+
+fn apply_osc(
+    access: &mut TerminalAccess<'_, '_>,
+    action: dispatch::OscAction<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
     pending_osc: Option<&crate::osc::PendingOscGuard>,
 ) -> dispatch::PendingApplication {
-    if let dispatch::TerminalAction::Osc(dispatch::OscAction::Shell(action)) = action {
+    use dispatch::OscAction;
+
+    if let OscAction::Shell(action) = action {
         match action {
             shell_integration::ShellAction::Ready(marker) => {
                 if pending_osc
@@ -523,119 +713,65 @@ fn apply_classified(
         }
         return dispatch::PendingApplication::None;
     }
-    let (csi_prep, mut baseline) = {
-        let (pane, views) = access.parts();
-        let plan = action_plan(&action, &pane.active, &pane.viewport);
-        if matches!(
-            plan.scrollback,
-            ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
-        ) {
-            pane.settle_scrollback_with_views(views);
-        }
-        let mut baseline = begin_action(pane, views, &plan, trusted_prompt_before);
-        if plan.clear_history {
-            let completed_rows = screen::completed_block_rendered_rows_len(&pane.active);
-            let first_active_row = screen::active_block_document_base(&pane.active);
-            let grid_len = pane.active.grid.rows.len();
-            let first_visible =
-                screen::screen_viewport(&pane.active, &pane.viewport).top_index(grid_len) as u64;
-            for view in views.iter_mut() {
-                view.apply_clear_history(completed_rows, first_active_row, first_visible);
-                view.search.invalidate();
-                view.snapshot.mark_all();
-            }
-            screen::clear_command_history_blocks(&mut pane.active, &pane.viewport);
-            pane.sync_view_tracking(views);
-            baseline.reading_positions = snapshot_dirty::ReadingAnchors::None;
-        }
-        if !plan.preserve_grapheme {
-            pane.active.grapheme_continuation = false;
-        }
-        (plan.csi, baseline)
-    };
-    let pending = match action {
-        dispatch::TerminalAction::Ignore => dispatch::PendingApplication::None,
-        dispatch::TerminalAction::Basic(action) => {
-            let pane = access.pane();
-            let preserve_top_origin_scrollback = !pane.active.is_alternate;
-            let legacy_emoji_compatibility = emoji_policy(pane);
-            dispatch::apply_basic_action(
-                action,
-                &mut pane.active,
-                &pane.viewport,
-                pane.modes.insert_mode,
-                pane.modes.newline_mode,
-                &mut effects.bell,
-                preserve_top_origin_scrollback,
-                legacy_emoji_compatibility,
-                pane.modes.grapheme_mode,
-                pane.ambiguous_width,
-            );
-            dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Vt52(action) => {
-            let pane = access.pane();
-            let preserve_top_origin_scrollback = !pane.active.is_alternate;
-            dispatch::apply_vt52_action(
-                action,
-                &mut pane.active,
-                &pane.viewport,
-                pane.modes.insert_mode,
-                preserve_top_origin_scrollback,
-            );
-            dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Csi(action) => {
-            let (pane, views) = access.parts();
-            let text_before = pane.colors.dec_color.text;
-            let frame_before = pane.colors.dec_color.window_frame;
-            let pending = crate::parser::csi_apply(
-                crate::control::ControlState::new(pane, views),
-                action,
-                csi_prep,
-                effects,
-            );
-            if csi_prep.checks_dec_color_change
-                && pane.colors.dec_color.text == text_before
-                && pane.colors.dec_color.window_frame == frame_before
-            {
-                baseline.dirty_scope = SnapshotDirtyScope::None;
-            }
-            pending
-        }
-        dispatch::TerminalAction::Esc(action) => {
-            let (pane, views) = access.parts();
-            crate::control::apply_esc(pane, views, action, effects)
-        }
-        dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(data)) => {
-            graphics::handle_iterm_graphics(data.payload(), access, effects);
-            dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Osc(action) => {
-            dispatch::apply_osc_action(action, access, effects, pending_osc);
-            dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Apc(dispatch::ApcAction::Glyph(data)) => {
-            let pane = access.pane();
-            let before = pane.protocol.drcs.render_generation();
-            crate::glyph::handle(&data[5..], pane, &mut effects.host_bytes);
-            if pane.protocol.drcs.render_generation() == before {
-                baseline.dirty_scope = SnapshotDirtyScope::None;
+
+    let plan = osc_action_plan(&action);
+    run_planned_action(
+        access,
+        plan,
+        effects,
+        trusted_prompt_before,
+        |access, _dirty_scope, effects| {
+            match action {
+                OscAction::ItermGraphics(data) => {
+                    graphics::handle_iterm_graphics(data.payload(), access, effects);
+                }
+                other => dispatch::apply_osc_action(other, access, effects, pending_osc),
             }
             dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {
+        },
+    )
+}
+
+fn apply_apc(
+    access: &mut TerminalAccess<'_, '_>,
+    data: &[u8],
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) -> dispatch::PendingApplication {
+    if let Some(payload) = data.strip_prefix(b"25a1;") {
+        return run_pane_action(
+            access,
+            ActionPlan::new(
+                ScrollbackPreparation::Preserve,
+                SnapshotDirtyScope::All,
+                SearchDirtyScope::Snapshot,
+            ),
+            effects,
+            trusted_prompt_before,
+            |pane, _views, dirty_scope, effects| {
+                let before = pane.protocol.drcs.render_generation();
+                crate::glyph::handle(payload, pane, &mut effects.host_bytes);
+                if pane.protocol.drcs.render_generation() == before {
+                    *dirty_scope = SnapshotDirtyScope::None;
+                }
+                dispatch::PendingApplication::None
+            },
+        );
+    }
+    run_planned_action(
+        access,
+        ActionPlan::new(
+            ScrollbackPreparation::Graphics,
+            SnapshotDirtyScope::All,
+            SearchDirtyScope::Snapshot,
+        ),
+        effects,
+        trusted_prompt_before,
+        |access, _dirty_scope, effects| {
             graphics::handle_kitty_graphics(data, access, effects);
             dispatch::PendingApplication::None
-        }
-        dispatch::TerminalAction::Apc(dispatch::ApcAction::Cancel) => {
-            access.pane().images.cancel_kitty_upload();
-            dispatch::PendingApplication::None
-        }
-    };
-    let (pane, views) = access.parts();
-    finish_action(pane, views, baseline, effects);
-    pending
+        },
+    )
 }
 
 fn apply_decoded_shell_action(
@@ -675,18 +811,16 @@ fn apply_shell_action(
         pane.settle_scrollback_with_views(views);
     }
     let mut plan = ActionPlan {
-        csi: CsiPlan::default(),
-        scrollback: match marker {
-            _ if archive => ScrollbackPreparation::Archive,
-            ShellMarker::Lifecycle { .. } => ScrollbackPreparation::Preserve,
-            _ => ScrollbackPreparation::Unchanged,
-        },
-        snapshot: SnapshotDirtyScope::All,
-        search: SearchDirtyScope::Snapshot,
-        check_geometry: false,
-        clear_history: false,
-        preserve_grapheme: false,
         check_directory: matches!(marker, ShellMarker::SetDirectory(_)),
+        ..ActionPlan::new(
+            match marker {
+                _ if archive => ScrollbackPreparation::Archive,
+                ShellMarker::Lifecycle { .. } => ScrollbackPreparation::Preserve,
+                _ => ScrollbackPreparation::Unchanged,
+            },
+            SnapshotDirtyScope::All,
+            SearchDirtyScope::Snapshot,
+        )
     };
     if matches!(transition.observation, MarkerObservation::Ignore) {
         if transition.right_prompt.is_none() {
@@ -976,16 +1110,12 @@ fn transfer_and_clipboard_actions_preserve_user_scrolling_with_an_image() {
         b"52;c;YWJj",
     ] {
         term.set_viewport_offset(2);
-        let action = dispatch::OscAction::Standard(data, vtepp::OscTerminator::Bell);
-        let action = dispatch::TerminalAction::Osc(action);
-        let plan = action_plan(&action, &term.pane.active, &term.pane.viewport);
+        let osc = dispatch::OscAction::Standard(data, vtepp::OscTerminator::Bell);
+        let plan = osc_action_plan(&osc);
         let trusted = term.trusted_shell_prompt();
         let baseline = {
             let (pane, views) = term.inner.split_mut();
             begin_action(pane, views, &plan, trusted)
-        };
-        let dispatch::TerminalAction::Osc(osc) = action else {
-            unreachable!()
         };
         let mut access = TerminalAccess::Exclusive(&mut term.inner);
         dispatch::apply_osc_action(osc, &mut access, &mut term.effects, None);
@@ -1073,20 +1203,19 @@ pub(crate) fn apply_repeat_slice(
     count: u16,
     effects: &mut TerminalEffects,
 ) {
-    use crate::parser::ParsedCsiAction;
-    use crate::parser::ScreenEdit;
-    let classified =
-        dispatch::TerminalAction::Csi(ParsedCsiAction::Screen(ScreenEdit::RepeatLastChar {
-            count,
-        }));
-    let plan = action_plan(&classified, &pane.active, &pane.viewport);
-    let mut baseline = begin_action(pane, views, &plan, pane.trusted_shell_prompt());
-    // A host settings change between slices can change which display is
-    // selected. Keep repeating on the target captured by the original CSI.
-    if status_line != screen::status_line_selected(&pane.active) {
-        baseline.dirty_scope = SnapshotDirtyScope::All;
-        baseline.search_scope = SearchDirtyScope::Snapshot;
-    }
+    let plan = if status_line && screen::status_line_selected(&pane.active) {
+        ActionPlan::csi(SnapshotDirtyScope::CursorRows, SearchDirtyScope::None)
+    } else if !status_line && !screen::status_line_selected(&pane.active) {
+        ActionPlan::csi(
+            SnapshotDirtyScope::All,
+            pane_search_rows(&pane.active, &pane.viewport),
+        )
+    } else {
+        // A host settings change between slices can change which display is
+        // selected. Keep repeating on the target captured by the original CSI.
+        ActionPlan::csi(SnapshotDirtyScope::All, SearchDirtyScope::Snapshot)
+    };
+    let baseline = begin_action(pane, views, &plan, pane.trusted_shell_prompt());
     crate::parser::apply_repeat(
         crate::control::ControlState::new(pane, views),
         status_line,

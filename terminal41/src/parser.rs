@@ -3,17 +3,10 @@ use std::ops::Index;
 use smol_str::SmolStr;
 use vtepp::Params;
 
-use crate::C1Mode;
-use crate::ConformanceLevel;
 use crate::TerminalModes;
-use crate::charset::CharacterSet;
-use crate::charset::GraphicSetSlot;
-#[cfg(test)]
-use crate::drcs::DrcsStore;
 use crate::screen;
 use crate::screen::Screen;
 use crate::screen::current_row_display_cols;
-use crate::screen::grid;
 use crate::screen::grid::Viewport;
 use crate::screen::row_display_cols;
 use crate::screen::visible_cursor_column;
@@ -36,30 +29,23 @@ pub(crate) fn requested_columns(
     else {
         return None;
     };
-    if modes.vt52_mode || intermediates.as_slice() != b"$" {
+    if modes.vt52_mode || intermediates.as_slice() != b"$" || params.has_subparams() {
         return None;
     }
-    match csi_parse(modes, params, b"$", '|') {
-        ParsedCsiAction::Resize(csi::resize::ResizeAction::Columns(cols @ (80 | 132))) => {
-            Some(cols)
-        }
+    match params.group_first(0).unwrap_or(80) {
+        cols @ (80 | 132) => Some(cols),
         _ => None,
     }
 }
 
-pub(crate) use self::csi::CsiPlan;
-pub(crate) use self::csi::CsiPreparation;
+pub(crate) use self::csi::apply_csi;
 pub(crate) use self::csi::apply_repeat;
+pub(crate) use self::csi::apply_resize;
 pub(crate) use self::csi::apply_sgr;
-pub(crate) use self::csi::csi_apply;
-pub(crate) use self::csi::csi_parse;
-pub(crate) use self::csi::csi_plan;
 pub(crate) use self::csi::private_modes::set_left_right_margin_mode;
 pub(crate) use self::csi::private_modes::set_national_replacement_mode;
 pub(crate) use self::csi::resize::ResizeAction;
-pub(crate) use self::esc::esc_apply;
-pub(crate) use self::esc::esc_parse;
-pub(crate) use self::esc::esc_search_scope;
+pub(crate) use self::esc::apply_esc;
 pub(crate) use self::status::execute_status;
 pub(crate) use self::text::execute_with_scrollback_policy;
 
@@ -84,7 +70,7 @@ fn clamp_cursor_to_row_width(
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BorrowedParams<'a> {
+pub(crate) struct BorrowedParams<'a> {
     params: &'a Params,
     start: usize,
     len: usize,
@@ -156,204 +142,6 @@ impl Index<usize> for BorrowedParams<'_> {
     ) -> &Self::Output {
         self.get(index).expect("index in range")
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ParsedCsiAction<'a> {
-    Unsupported,
-    Screen(ScreenEdit<'a>),
-    Cursor(CursorAction),
-    Mode(ModeAction<'a>),
-    Query(QueryReport<'a>),
-    Extension(DecExtension<'a>),
-    Reset(ResetAction),
-    Rectangle(csi::rect::RectAction),
-    Resize(ResizeAction),
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ScreenEdit<'a> {
-    RepeatLastChar { count: u16 },
-    EraseInDisplay { mode: u16 },
-    EraseInLine { mode: u16 },
-    SetGraphicsRendition { params: BorrowedParams<'a> },
-    InsertLines { count: u16 },
-    DeleteLines { count: u16 },
-    DeleteChars { count: u16 },
-    InsertChars { count: u16 },
-    EraseChars { count: u16 },
-    ScrollUp { count: u16 },
-    ScrollDown { count: u16 },
-    SetScrollRegion { top: u16, bottom: Option<u16> },
-    SetLeftRightMargins { left: u16, right: Option<u16> },
-    SelectiveEraseDisplay { mode: u16 },
-    SelectiveEraseLine { mode: u16 },
-    ScrollLeft { count: u16 },
-    ScrollRight { count: u16 },
-    InsertColumns { count: u16 },
-    DeleteColumns { count: u16 },
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum CursorAction {
-    MoveCursor(CursorMove),
-    SaveCursor,
-    RestoreCursor,
-    NextPage { count: u16 },
-    PrevPage { count: u16 },
-    NextPageHome { count: u16 },
-    PrevPageHome { count: u16 },
-    TabClear { mode: u16 },
-    SelectPage { page: u16 },
-    SetCursorStyle { style: u16 },
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ModeAction<'a> {
-    SetAnsiModes {
-        enable: bool,
-        modes: BorrowedParams<'a>,
-    },
-    SetPrivateModes {
-        enable: bool,
-        modes: BorrowedParams<'a>,
-    },
-    SavePrivateModes {
-        modes: BorrowedParams<'a>,
-    },
-    RestorePrivateModes {
-        modes: BorrowedParams<'a>,
-    },
-    ShiftEscape(bool),
-    ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
-    KittyKeyboard {
-        intermediate: u8,
-        params: BorrowedParams<'a>,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum QueryReport<'a> {
-    ReportPrimaryDeviceAttrs,
-    DeviceStatusReport { selector: u16 },
-    ReportPixelSize,
-    ReportCellSize,
-    ReportTextSize,
-    ReportScreenSize,
-    ReportTerminalState,
-    ReportColorTable(crate::DecColorSpace),
-    PrivateDeviceStatusReport { selector: u16, request_id: u16 },
-    QueryPrivateMode { mode: u16 },
-    ReportStatus { selector: u16 },
-    QueryAnsiMode { mode: u16 },
-    RectangleChecksum(BorrowedParams<'a>),
-    ReportUserPreferredSupplementalSet,
-    ReportXtVersion,
-    ReportSecondaryDeviceAttrs,
-    ReportTertiaryDeviceAttrs,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum DecExtension<'a> {
-    PushTitle(crate::metadata::TitleTarget),
-    PopTitle(crate::metadata::TitleTarget),
-    ColorStack(crate::dynamic_color::StackAction),
-    InvokeMacro(u16),
-    AssignDecColor { item: u16, fg: u16, bg: u16 },
-    AssignDecAlternateTextColor { item: u16, fg: u16, bg: u16 },
-    SelectDecLookupTable(u16),
-    Locator(crate::locator::Command<'a>),
-    SelectActiveDisplay { mode: u16 },
-    ChecksumFlags(u16),
-    SetAttrChangeExtent { extent: grid::AttrChangeExtent },
-    SetCharacterProtection { mode: u16 },
-    SetLocalFunctions { params: BorrowedParams<'a> },
-    SetLocalFunctionKeys { params: BorrowedParams<'a> },
-    SetModifierKeyReporting { params: BorrowedParams<'a> },
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum ResetAction {
-    SoftReset,
-    SetConformanceLevel {
-        level: ConformanceLevel,
-        c1_mode: C1Mode,
-    },
-    ResetWithConfirmation {
-        confirmation_param: Option<u16>,
-    },
-    SelfTest {
-        requested_tests: Vec<u16>,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum CursorMove {
-    Up(u16),
-    Down(u16),
-    Forward(u16),
-    Backward(u16),
-    NextLine(u16),
-    PreviousLine(u16),
-    Position { row: u16, col: u16 },
-    LineAbsolute(u16),
-    HorizontalAbsolute(u16),
-    ForwardRelative(u16),
-    VerticalRelative(u16),
-    ForwardTab(u16),
-    BackwardTab(u16),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Vt52EscAction {
-    CursorUp,
-    CursorDown,
-    CursorRight,
-    CursorLeft,
-    EnterDecSpecialGraphics,
-    ExitDecSpecialGraphics,
-    CursorHome,
-    ReverseIndex,
-    EraseToEndOfScreen,
-    EraseToEndOfLine,
-    DirectCursorAddressStart,
-    Identify,
-    ExitVt52Mode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ParsedEscAction {
-    Unsupported,
-    Vt52(Vt52EscAction),
-    UseSevenBitC1Controls,
-    UseEightBitC1Controls,
-    DesignateCharset {
-        slot: GraphicSetSlot,
-        charset: CharacterSet,
-    },
-    ScreenAlignmentTest,
-    SetDoubleHeightTopLine,
-    SetDoubleHeightBottomLine,
-    SetSingleWidthLine,
-    SetDoubleWidthLine,
-    HardReset,
-    SaveCursor,
-    RestoreCursor,
-    Index,
-    NextLine,
-    SetTabStop,
-    ReverseIndex,
-    EnableApplicationKeypad,
-    DisableApplicationKeypad,
-    SingleShiftG2,
-    SingleShiftG3,
-    LockingShiftG2ToGl,
-    LockingShiftG3ToGl,
-    LockingShiftG1ToGr,
-    LockingShiftG2ToGr,
-    LockingShiftG3ToGr,
-    BackIndex,
-    ForwardIndex,
 }
 
 fn can_negotiate_c1(modes: &TerminalModes) -> bool {
@@ -476,8 +264,6 @@ fn cursor_tab_columns(
 pub(super) mod test_support {
     use config41::default_bg;
     use config41::default_fg;
-    use vtepp::Action;
-    use vtepp::Parser;
 
     use super::*;
     use crate::screen::Screen;
@@ -506,61 +292,6 @@ pub(super) mod test_support {
             top: 0,
         };
         (screen, viewport)
-    }
-
-    pub(super) fn with_csi_action<R>(
-        input: &[u8],
-        f: impl for<'a> FnOnce(ParsedCsiAction<'a>) -> R,
-    ) -> R {
-        let modes = TerminalModes::new();
-        with_csi_action_and(input, &modes, f)
-    }
-
-    pub(super) fn with_csi_action_and<R>(
-        input: &[u8],
-        modes: &TerminalModes,
-        f: impl for<'a> FnOnce(ParsedCsiAction<'a>) -> R,
-    ) -> R {
-        let mut parser = Parser::new();
-        let mut actions = parser.parse(input);
-        while let Some(action) = actions.next_action() {
-            if let Action::CsiDispatch {
-                params,
-                intermediates,
-                action,
-            } = action
-            {
-                return f(csi_parse(modes, params, intermediates.as_slice(), action));
-            }
-        }
-        panic!("no CSI dispatch from input {input:?}");
-    }
-
-    pub(super) fn parse_esc_action(
-        input: &[u8],
-        modes: &TerminalModes,
-    ) -> ParsedEscAction {
-        let drcs = DrcsStore::default();
-        parse_esc_action_with(input, modes, &drcs)
-    }
-
-    pub(super) fn parse_esc_action_with(
-        input: &[u8],
-        modes: &TerminalModes,
-        drcs: &DrcsStore,
-    ) -> ParsedEscAction {
-        let mut parser = Parser::new();
-        let mut actions = parser.parse(input);
-        while let Some(action) = actions.next_action() {
-            if let Action::EscDispatch {
-                intermediates,
-                byte,
-            } = action
-            {
-                return esc_parse(modes, drcs, intermediates.as_slice(), byte);
-            }
-        }
-        panic!("no ESC dispatch from input {input:?}");
     }
 }
 

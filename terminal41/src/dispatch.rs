@@ -4,13 +4,8 @@ use smol_str::SmolStr;
 use vtepp::Action;
 
 use crate::TerminalEffects;
-use crate::TerminalModes;
 use crate::Vt52CursorAddr;
 use crate::osc::handle_osc;
-use crate::parser::ParsedCsiAction;
-use crate::parser::ParsedEscAction;
-use crate::parser::csi_parse;
-use crate::parser::esc_parse;
 use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
 use crate::parser::write::WriteContext;
@@ -22,17 +17,6 @@ use crate::screen;
 use crate::screen::Screen;
 use crate::screen::current_row_display_cols;
 use crate::screen::grid::Viewport;
-
-#[derive(Debug)]
-pub(super) enum TerminalAction<'a> {
-    Ignore,
-    Basic(BasicAction<'a>),
-    Vt52(Vt52Action<'a>),
-    Csi(ParsedCsiAction<'a>),
-    Esc(ParsedEscAction),
-    Osc(OscAction<'a>),
-    Apc(ApcAction<'a>),
-}
 
 #[derive(Debug)]
 pub(super) enum BasicAction<'a> {
@@ -120,71 +104,11 @@ fn debug_clipboard(
         .finish()
 }
 
-#[derive(Debug)]
-pub(super) enum ApcAction<'a> {
-    Glyph(&'a [u8]),
-    KittyGraphics(&'a [u8]),
-    Cancel,
-}
-
 pub(crate) enum PendingApplication {
     None,
     ResetTextEncoding,
     Macro(u16),
     Repeat { status_line: bool, remaining: u16 },
-}
-
-pub(super) fn classify_action<'a>(
-    modes: &TerminalModes,
-    drcs: &crate::drcs::DrcsStore,
-    vt52_cursor_addr: &mut Vt52CursorAddr,
-    action: &Action<'a>,
-) -> TerminalAction<'a> {
-    if let Some(vt52_action) =
-        classify_vt52_cursor_action(vt52_cursor_addr, action, modes.grapheme_mode)
-    {
-        return TerminalAction::Vt52(vt52_action);
-    }
-
-    if modes.vt52_mode && matches!(action, Action::CsiDispatch { .. }) {
-        return TerminalAction::Ignore;
-    }
-
-    match action {
-        Action::PrintAscii(run) => TerminalAction::Basic(BasicAction::PrintAscii(run)),
-        Action::PrintText(run) => TerminalAction::Basic(BasicAction::PrintText(run)),
-        Action::Print(text) => TerminalAction::Basic(BasicAction::Print(text)),
-        Action::Print8Bit(byte) => TerminalAction::Basic(BasicAction::Print8Bit(*byte)),
-        Action::Execute(byte @ (0x84 | 0x85 | 0x88 | 0x8D | 0x8E | 0x8F)) if !modes.vt52_mode => {
-            TerminalAction::Esc(esc_parse(modes, drcs, &[], *byte - 0x40))
-        }
-        Action::Execute(byte) => TerminalAction::Basic(BasicAction::Execute(*byte)),
-        Action::CsiDispatch {
-            params,
-            intermediates,
-            action,
-        } => TerminalAction::Csi(csi_parse(modes, params, intermediates.as_slice(), *action)),
-        Action::EscDispatch {
-            intermediates,
-            byte,
-        } => TerminalAction::Esc(esc_parse(modes, drcs, intermediates.as_slice(), *byte)),
-        Action::OscDispatch(data, terminator) => {
-            TerminalAction::Osc(classify_osc_action(data, *terminator))
-        }
-        Action::ApcDispatch(data) if data.starts_with(b"25a1;") => {
-            TerminalAction::Apc(ApcAction::Glyph(data))
-        }
-        Action::ApcDispatch(data) => TerminalAction::Apc(ApcAction::KittyGraphics(data)),
-        Action::CancelApc {
-            identifier: Some(b'G'),
-        } => TerminalAction::Apc(ApcAction::Cancel),
-        Action::Hook { .. }
-        | Action::Put(_)
-        | Action::Unhook
-        | Action::CancelDcs
-        | Action::CancelApc { .. }
-        | Action::CancelOsc { .. } => TerminalAction::Ignore,
-    }
 }
 
 pub(super) fn apply_basic_action(
@@ -306,7 +230,7 @@ pub(super) fn apply_osc_action(
     }
 }
 
-fn classify_vt52_cursor_action<'a>(
+pub(super) fn classify_vt52_cursor_action<'a>(
     vt52_cursor_addr: &mut Vt52CursorAddr,
     action: &Action<'a>,
     grapheme_mode: bool,
@@ -361,7 +285,7 @@ fn classify_vt52_cursor_action<'a>(
     }
 }
 
-fn classify_osc_action(
+pub(super) fn classify_osc_action(
     data: &[u8],
     terminator: vtepp::OscTerminator,
 ) -> OscAction<'_> {
@@ -384,38 +308,6 @@ pub(super) fn classify_iterm_graphics(data: &[u8]) -> Option<image41::iterm::Fil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::QueryReport;
-    use crate::parser::ScreenEdit;
-
-    #[test]
-    fn classify_standard_csi_as_csi_dispatch() {
-        let mut parser = vtepp::Parser::new();
-        let mut actions = parser.parse(b"\x1b[31m");
-        let action = actions.next_action().expect("parsed action");
-        let modes = TerminalModes::new();
-        let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
-        assert!(matches!(
-            classified,
-            TerminalAction::Csi(ParsedCsiAction::Screen(
-                ScreenEdit::SetGraphicsRendition { .. }
-            ))
-        ));
-    }
-
-    #[test]
-    fn classify_special_csi_as_special_variant() {
-        let mut parser = vtepp::Parser::new();
-        let mut actions = parser.parse(b"\x1b[1$u");
-        let action = actions.next_action().expect("parsed action");
-        let modes = TerminalModes::new();
-        let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
-        assert!(matches!(
-            classified,
-            TerminalAction::Csi(ParsedCsiAction::Query(QueryReport::ReportTerminalState))
-        ));
-    }
 
     #[test]
     fn classified_clipboard_actions_redact_all_wire_forms() {
@@ -483,11 +375,11 @@ mod tests {
             let mut parser = vtepp::Parser::new();
             let mut actions = parser.parse(input.as_bytes());
             let action = actions.next_action().expect("parsed action");
-            let modes = TerminalModes::new();
-            let drcs = crate::drcs::DrcsStore::default();
-            let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
-            let TerminalAction::Osc(OscAction::ItermGraphics(graphics)) = classified else {
-                panic!("unexpected action: {classified:?}");
+            let Action::OscDispatch(data, terminator) = action else {
+                panic!("unexpected action: {action:?}");
+            };
+            let OscAction::ItermGraphics(graphics) = classify_osc_action(data, terminator) else {
+                panic!("expected iTerm graphics OSC");
             };
             assert_eq!(graphics.payload(), payload.as_bytes());
         }
@@ -496,12 +388,10 @@ mod tests {
     #[test]
     fn classify_vt52_cursor_bytes_as_vt52_action() {
         let mut state = Vt52CursorAddr::AwaitingRow;
-        let modes = TerminalModes::new();
-        let drcs = crate::drcs::DrcsStore::default();
         let action = Action::PrintAscii(b"!\"rest");
-        let classified = classify_action(&modes, &drcs, &mut state, &action);
+        let classified = classify_vt52_cursor_action(&mut state, &action, false);
         match classified {
-            TerminalAction::Vt52(Vt52Action::CursorPosition {
+            Some(Vt52Action::CursorPosition {
                 row,
                 col,
                 trailing_ascii,
@@ -594,19 +484,5 @@ mod tests {
                 assert_eq!(term.cell_char(2, 6), 'B');
             }
         }
-    }
-
-    #[test]
-    fn classify_standard_esc_as_parsed_esc_action() {
-        let mut parser = vtepp::Parser::new();
-        let mut actions = parser.parse(b"\x1bc");
-        let action = actions.next_action().expect("parsed action");
-        let modes = TerminalModes::new();
-        let drcs = crate::drcs::DrcsStore::default();
-        let classified = classify_action(&modes, &drcs, &mut Vt52CursorAddr::Idle, &action);
-        assert!(matches!(
-            classified,
-            TerminalAction::Esc(ParsedEscAction::HardReset)
-        ));
     }
 }

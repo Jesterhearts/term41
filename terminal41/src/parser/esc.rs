@@ -2,20 +2,23 @@ use config41::ColorPalette;
 use smol_str::SmolStr;
 use vte_mode41::C1Mode;
 
-use crate::DecColorState;
 use crate::LineAttr;
 use crate::Screen;
+use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::Viewport;
+use crate::apply::ActionPlan;
+use crate::apply::pane_search_rows;
+use crate::apply::run_pane_action;
 use crate::charset;
 use crate::charset::CharacterSet;
 use crate::charset::GraphicSetSlot;
-use crate::drcs::DrcsStore;
-use crate::parser::ParsedEscAction;
-use crate::parser::Vt52EscAction;
+use crate::control::ControlState;
+use crate::dispatch::PendingApplication;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::status;
+use crate::processing::TerminalAccess;
 use crate::screen;
 use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -25,131 +28,15 @@ use crate::screen::scroll::ScrollRegion;
 use crate::screen::visible_cursor_column;
 use crate::snapshot_dirty::SearchDirtyScope;
 
-fn parse_vt52_esc(byte: u8) -> Option<ParsedEscAction> {
-    let action = match byte {
-        b'A' => Vt52EscAction::CursorUp,
-        b'B' => Vt52EscAction::CursorDown,
-        b'C' => Vt52EscAction::CursorRight,
-        b'D' => Vt52EscAction::CursorLeft,
-        b'F' => Vt52EscAction::EnterDecSpecialGraphics,
-        b'G' => Vt52EscAction::ExitDecSpecialGraphics,
-        b'H' => Vt52EscAction::CursorHome,
-        b'I' => Vt52EscAction::ReverseIndex,
-        b'J' => Vt52EscAction::EraseToEndOfScreen,
-        b'K' => Vt52EscAction::EraseToEndOfLine,
-        b'Y' => Vt52EscAction::DirectCursorAddressStart,
-        b'Z' => Vt52EscAction::Identify,
-        b'<' => Vt52EscAction::ExitVt52Mode,
-        _ => return None,
-    };
-    Some(ParsedEscAction::Vt52(action))
-}
-
-fn parse_space_esc(
-    modes: &TerminalModes,
-    byte: u8,
-) -> ParsedEscAction {
-    match byte {
-        b'F' if can_negotiate_c1(modes) => ParsedEscAction::UseSevenBitC1Controls,
-        b'G' if can_negotiate_c1(modes) => ParsedEscAction::UseEightBitC1Controls,
-        _ => ParsedEscAction::Unsupported,
-    }
-}
-
-fn parse_hash_esc(byte: u8) -> ParsedEscAction {
-    match byte {
-        b'8' => ParsedEscAction::ScreenAlignmentTest,
-        b'3' => ParsedEscAction::SetDoubleHeightTopLine,
-        b'4' => ParsedEscAction::SetDoubleHeightBottomLine,
-        b'5' => ParsedEscAction::SetSingleWidthLine,
-        b'6' => ParsedEscAction::SetDoubleWidthLine,
-        _ => ParsedEscAction::Unsupported,
-    }
-}
-
-fn parse_plain_esc(byte: u8) -> ParsedEscAction {
-    match byte {
-        b'c' => ParsedEscAction::HardReset,
-        b'7' => ParsedEscAction::SaveCursor,
-        b'8' => ParsedEscAction::RestoreCursor,
-        b'D' => ParsedEscAction::Index,
-        b'E' => ParsedEscAction::NextLine,
-        b'H' => ParsedEscAction::SetTabStop,
-        b'M' => ParsedEscAction::ReverseIndex,
-        b'=' => ParsedEscAction::EnableApplicationKeypad,
-        b'>' => ParsedEscAction::DisableApplicationKeypad,
-        b'N' => ParsedEscAction::SingleShiftG2,
-        b'O' => ParsedEscAction::SingleShiftG3,
-        b'n' => ParsedEscAction::LockingShiftG2ToGl,
-        b'o' => ParsedEscAction::LockingShiftG3ToGl,
-        b'~' => ParsedEscAction::LockingShiftG1ToGr,
-        b'}' => ParsedEscAction::LockingShiftG2ToGr,
-        b'|' => ParsedEscAction::LockingShiftG3ToGr,
-        b'6' => ParsedEscAction::BackIndex,
-        b'9' => ParsedEscAction::ForwardIndex,
-        _ => ParsedEscAction::Unsupported,
-    }
-}
-
-fn parse_charset_esc(
-    drcs: &DrcsStore,
-    intermediates: &[u8],
-    byte: u8,
-) -> ParsedEscAction {
-    charset::parse_designation(drcs, intermediates, byte)
-        .map_or(ParsedEscAction::Unsupported, |(slot, charset)| {
-            ParsedEscAction::DesignateCharset { slot, charset }
-        })
-}
-
-pub(crate) fn esc_search_scope(
-    action: &ParsedEscAction,
-    search_rows: SearchDirtyScope,
-) -> SearchDirtyScope {
-    match action {
-        ParsedEscAction::Index | ParsedEscAction::NextLine => search_rows,
-        ParsedEscAction::SaveCursor
-        | ParsedEscAction::RestoreCursor
-        | ParsedEscAction::SetTabStop
-        | ParsedEscAction::EnableApplicationKeypad
-        | ParsedEscAction::DisableApplicationKeypad
-        | ParsedEscAction::DesignateCharset { .. }
-        | ParsedEscAction::UseSevenBitC1Controls
-        | ParsedEscAction::UseEightBitC1Controls
-        | ParsedEscAction::SingleShiftG2
-        | ParsedEscAction::SingleShiftG3
-        | ParsedEscAction::LockingShiftG2ToGl
-        | ParsedEscAction::LockingShiftG3ToGl
-        | ParsedEscAction::LockingShiftG1ToGr
-        | ParsedEscAction::LockingShiftG2ToGr
-        | ParsedEscAction::LockingShiftG3ToGr => SearchDirtyScope::None,
-        _ => SearchDirtyScope::Snapshot,
-    }
-}
-
-pub(crate) fn esc_parse(
-    modes: &TerminalModes,
-    drcs: &DrcsStore,
-    intermediates: &[u8],
-    byte: u8,
-) -> ParsedEscAction {
-    if intermediates.is_empty()
-        && modes.vt52_mode
-        && let Some(action) = parse_vt52_esc(byte)
-    {
-        return action;
-    }
-
-    match intermediates {
-        b" " => parse_space_esc(modes, byte),
-        b"#" => parse_hash_esc(byte),
-        b"" => parse_plain_esc(byte),
-        _ => parse_charset_esc(drcs, intermediates, byte),
-    }
+fn is_vt52_esc(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'A' | b'B' | b'C' | b'D' | b'F' | b'G' | b'H' | b'I' | b'J' | b'K' | b'Y' | b'Z' | b'<'
+    )
 }
 
 fn apply_vt52_esc(
-    action: Vt52EscAction,
+    byte: u8,
     screen: &mut Screen,
     viewport: &Viewport,
     modes: &mut TerminalModes,
@@ -158,25 +45,25 @@ fn apply_vt52_esc(
 ) {
     let view = screen::screen_viewport(screen, viewport);
     let viewport = &view;
-    match action {
-        Vt52EscAction::CursorRight | Vt52EscAction::CursorLeft => {
+    match byte {
+        b'C' | b'D' => {
             cancel_cursor_wrap(screen, viewport);
         }
         _ => clamp_cursor_to_row_width(screen, viewport),
     }
-    match action {
-        Vt52EscAction::CursorUp => {
+    match byte {
+        b'A' => {
             screen.cursor.row = screen.cursor.row.saturating_sub(1);
             clamp_cursor_to_row_width(screen, viewport);
         }
-        Vt52EscAction::CursorDown if screen.cursor.row + 1 < viewport.rows => {
+        b'B' if screen.cursor.row + 1 < viewport.rows => {
             screen.cursor.row += 1;
             clamp_cursor_to_row_width(screen, viewport);
         }
-        Vt52EscAction::CursorDown => {}
-        Vt52EscAction::CursorRight | Vt52EscAction::CursorLeft => {
+        b'B' => {}
+        b'C' | b'D' => {
             let col = screen.cursor.col;
-            screen.cursor.col = if matches!(action, Vt52EscAction::CursorLeft) {
+            screen.cursor.col = if byte == b'D' {
                 col.saturating_sub(1)
             } else {
                 (col + 1).min(row_display_cols(screen, viewport, screen.cursor.row) - 1)
@@ -186,21 +73,21 @@ fn apply_vt52_esc(
                 screen.last_char = None;
             }
         }
-        Vt52EscAction::EnterDecSpecialGraphics => {
+        b'F' => {
             screen
                 .charset
                 .designate(GraphicSetSlot::G0, CharacterSet::DecSpecialGraphics);
         }
-        Vt52EscAction::ExitDecSpecialGraphics => {
+        b'G' => {
             screen
                 .charset
                 .designate(GraphicSetSlot::G0, CharacterSet::Ascii);
         }
-        Vt52EscAction::CursorHome => {
+        b'H' => {
             screen.cursor.row = 0;
             screen.cursor.col = 0;
         }
-        Vt52EscAction::ReverseIndex => {
+        b'I' => {
             if screen.cursor.row == screen.scroll_top {
                 let region = ScrollRegion::Rows {
                     top: screen.scroll_top,
@@ -212,7 +99,7 @@ fn apply_vt52_esc(
                 clamp_cursor_to_row_width(screen, viewport);
             }
         }
-        Vt52EscAction::EraseToEndOfScreen => {
+        b'J' => {
             grid::erase_in_display(
                 &mut screen.grid,
                 &screen.cursor,
@@ -221,7 +108,7 @@ fn apply_vt52_esc(
                 0,
             );
         }
-        Vt52EscAction::EraseToEndOfLine => {
+        b'K' => {
             grid::erase_in_line(
                 &mut screen.grid,
                 &screen.cursor,
@@ -230,15 +117,16 @@ fn apply_vt52_esc(
                 0,
             );
         }
-        Vt52EscAction::DirectCursorAddressStart => {
+        b'Y' => {
             *vt52_cursor_addr = crate::Vt52CursorAddr::AwaitingRow;
         }
-        Vt52EscAction::Identify => {
+        b'Z' => {
             pending_output.extend_from_slice(b"\x1b/Z");
         }
-        Vt52EscAction::ExitVt52Mode => {
+        b'<' => {
             modes.vt52_mode = false;
         }
+        _ => unreachable!("checked by is_vt52_esc"),
     }
 }
 
@@ -387,122 +275,142 @@ fn apply_esc_forward_index(
     }
 }
 
-pub(crate) fn esc_apply(
-    action: ParsedEscAction,
-    screen: &mut Screen,
-    viewport: &Viewport,
-    on_alt_screen: bool,
-    modes: &mut TerminalModes,
-    palette: &ColorPalette,
-    dec_color: &DecColorState,
-    pending_output: &mut Vec<u8>,
-    vt52_cursor_addr: &mut crate::Vt52CursorAddr,
-) {
-    if status::route_esc(screen, &action) {
-        return;
-    }
-    match action {
-        ParsedEscAction::Unsupported => {}
-        ParsedEscAction::Vt52(action) => {
-            apply_vt52_esc(
-                action,
-                screen,
-                viewport,
-                modes,
-                pending_output,
-                vt52_cursor_addr,
-            );
-        }
-        ParsedEscAction::UseSevenBitC1Controls => {
-            modes.select_c1(C1Mode::SevenBit);
-        }
-        ParsedEscAction::UseEightBitC1Controls => {
-            modes.select_c1(C1Mode::EightBit);
-        }
-        ParsedEscAction::DesignateCharset { slot, charset } => {
-            screen.charset.designate(slot, charset);
-        }
-        ParsedEscAction::ScreenAlignmentTest => {
-            apply_screen_alignment_test(screen, viewport, palette);
-        }
-        ParsedEscAction::SetDoubleHeightTopLine => {
-            apply_esc_line_attr(screen, viewport, LineAttr::DoubleHeightTop);
-        }
-        ParsedEscAction::SetDoubleHeightBottomLine => {
-            apply_esc_line_attr(screen, viewport, LineAttr::DoubleHeightBottom);
-        }
-        ParsedEscAction::SetSingleWidthLine => {
-            apply_esc_line_attr(screen, viewport, LineAttr::Normal);
-        }
-        ParsedEscAction::SetDoubleWidthLine => {
-            apply_esc_line_attr(screen, viewport, LineAttr::DoubleWidth);
-        }
-        ParsedEscAction::HardReset => unreachable!("reset handled by control state"),
-        ParsedEscAction::SaveCursor => {
-            screen::save_cursor_slot(screen);
-        }
-        ParsedEscAction::RestoreCursor => {
-            let screen_view = screen::screen_viewport(screen, viewport);
-            screen::restore_cursor_slot(screen, &screen_view, palette);
-            sync_screen_erase_defaults(screen, dec_color);
-        }
-        ParsedEscAction::Index | ParsedEscAction::NextLine => {
-            let screen_view = screen::screen_viewport(screen, viewport);
-            let carriage_return = matches!(action, ParsedEscAction::NextLine);
-            super::text::advance_line(screen, &screen_view, carriage_return, !on_alt_screen);
-            if carriage_return {
-                clamp_cursor_to_row_width(screen, &screen_view);
+pub(crate) fn apply_esc(
+    access: &mut TerminalAccess<'_, '_>,
+    intermediates: &[u8],
+    byte: u8,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) -> PendingApplication {
+    let (vt52_mode, c1_ok, search_rows, charset_designation) = {
+        let pane = access.pane();
+        let vt52_mode = pane.modes.vt52_mode;
+        let c1_ok = can_negotiate_c1(&pane.modes);
+        let search_rows = pane_search_rows(&pane.active, &pane.viewport);
+        let charset_designation = if !matches!(intermediates, b"" | b" " | b"#") {
+            charset::parse_designation(&pane.protocol.drcs, intermediates, byte)
+        } else {
+            None
+        };
+        (vt52_mode, c1_ok, search_rows, charset_designation)
+    };
+
+    let vt52_dispatch = intermediates.is_empty() && vt52_mode && is_vt52_esc(byte);
+    let search = if vt52_dispatch {
+        SearchDirtyScope::Snapshot
+    } else {
+        match (intermediates, byte) {
+            (b" ", b'F' | b'G') if c1_ok => SearchDirtyScope::None,
+            (b"#", b'8' | b'3' | b'4' | b'5' | b'6') => SearchDirtyScope::Snapshot,
+            (b"", b'D' | b'E') => search_rows,
+            (b"", b'c' | b'M' | b'6' | b'9') => SearchDirtyScope::Snapshot,
+            (
+                b"",
+                b'7' | b'8' | b'H' | b'=' | b'>' | b'N' | b'O' | b'n' | b'o' | b'~' | b'}' | b'|',
+            ) => SearchDirtyScope::None,
+            _ if charset_designation.is_some() => SearchDirtyScope::None,
+            _ => {
+                access.pane().active.grapheme_continuation = false;
+                return PendingApplication::None;
             }
         }
-        ParsedEscAction::SetTabStop => {
-            let col = visible_cursor_column(screen, viewport) as usize;
-            if col < screen.tab_stops.len() {
-                screen.tab_stops[col] = true;
+    };
+
+    run_pane_action(
+        access,
+        ActionPlan::esc(search),
+        effects,
+        trusted_prompt_before,
+        |pane, views, _dirty_scope, effects| {
+            if status::apply_esc(&mut pane.active, vt52_dispatch, intermediates, byte) {
+                return PendingApplication::None;
             }
-        }
-        ParsedEscAction::ReverseIndex => {
-            cancel_cursor_wrap(screen, viewport);
-            let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_reverse_index(screen, &screen_view);
-        }
-        ParsedEscAction::EnableApplicationKeypad => {
-            screen.app_keypad = true;
-        }
-        ParsedEscAction::DisableApplicationKeypad => {
-            screen.app_keypad = false;
-        }
-        ParsedEscAction::SingleShiftG2 => {
-            screen.charset.single_shift = Some(GraphicSetSlot::G2);
-        }
-        ParsedEscAction::SingleShiftG3 => {
-            screen.charset.single_shift = Some(GraphicSetSlot::G3);
-        }
-        ParsedEscAction::LockingShiftG2ToGl => {
-            screen.charset.set_gl(GraphicSetSlot::G2);
-        }
-        ParsedEscAction::LockingShiftG3ToGl => {
-            screen.charset.set_gl(GraphicSetSlot::G3);
-        }
-        ParsedEscAction::LockingShiftG1ToGr => {
-            screen.charset.set_gr(GraphicSetSlot::G1);
-        }
-        ParsedEscAction::LockingShiftG2ToGr => {
-            screen.charset.set_gr(GraphicSetSlot::G2);
-        }
-        ParsedEscAction::LockingShiftG3ToGr => {
-            screen.charset.set_gr(GraphicSetSlot::G3);
-        }
-        ParsedEscAction::BackIndex => {
-            cancel_cursor_wrap(screen, viewport);
-            let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_back_index(screen, &screen_view);
-        }
-        ParsedEscAction::ForwardIndex => {
-            cancel_cursor_wrap(screen, viewport);
-            let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_forward_index(screen, &screen_view);
-        }
-    }
+            if vt52_dispatch {
+                apply_vt52_esc(
+                    byte,
+                    &mut pane.active,
+                    &pane.viewport,
+                    &mut pane.modes,
+                    &mut effects.host_bytes,
+                    &mut pane.vt52_cursor_addr,
+                );
+                return PendingApplication::None;
+            }
+            if let Some((slot, charset)) = charset_designation {
+                pane.active.charset.designate(slot, charset);
+                return PendingApplication::None;
+            }
+            let screen = &mut pane.active;
+            let viewport = &pane.viewport;
+            match (intermediates, byte) {
+                (b" ", b'F') => pane.modes.select_c1(C1Mode::SevenBit),
+                (b" ", b'G') => pane.modes.select_c1(C1Mode::EightBit),
+                (b"#", b'8') => {
+                    apply_screen_alignment_test(screen, viewport, &pane.colors.palette);
+                }
+                (b"#", b'3') => apply_esc_line_attr(screen, viewport, LineAttr::DoubleHeightTop),
+                (b"#", b'4') => apply_esc_line_attr(screen, viewport, LineAttr::DoubleHeightBottom),
+                (b"#", b'5') => apply_esc_line_attr(screen, viewport, LineAttr::Normal),
+                (b"#", b'6') => apply_esc_line_attr(screen, viewport, LineAttr::DoubleWidth),
+                (b"", b'c') => {
+                    ControlState::new(pane, views).hard_reset();
+                    return PendingApplication::ResetTextEncoding;
+                }
+                (b"", b'7') => screen::save_cursor_slot(screen),
+                (b"", b'8') => {
+                    let screen_view = screen::screen_viewport(screen, viewport);
+                    screen::restore_cursor_slot(screen, &screen_view, &pane.colors.palette);
+                    sync_screen_erase_defaults(screen, &pane.colors.dec_color);
+                }
+                (b"", b'D' | b'E') => {
+                    let on_alt_screen = screen.is_alternate;
+                    let screen_view = screen::screen_viewport(screen, viewport);
+                    let carriage_return = byte == b'E';
+                    super::text::advance_line(
+                        screen,
+                        &screen_view,
+                        carriage_return,
+                        !on_alt_screen,
+                    );
+                    if carriage_return {
+                        clamp_cursor_to_row_width(screen, &screen_view);
+                    }
+                }
+                (b"", b'H') => {
+                    let col = visible_cursor_column(screen, viewport) as usize;
+                    if col < screen.tab_stops.len() {
+                        screen.tab_stops[col] = true;
+                    }
+                }
+                (b"", b'M') => {
+                    cancel_cursor_wrap(screen, viewport);
+                    let screen_view = screen::screen_viewport(screen, viewport);
+                    apply_esc_reverse_index(screen, &screen_view);
+                }
+                (b"", b'=') => screen.app_keypad = true,
+                (b"", b'>') => screen.app_keypad = false,
+                (b"", b'N') => screen.charset.single_shift = Some(GraphicSetSlot::G2),
+                (b"", b'O') => screen.charset.single_shift = Some(GraphicSetSlot::G3),
+                (b"", b'n') => screen.charset.set_gl(GraphicSetSlot::G2),
+                (b"", b'o') => screen.charset.set_gl(GraphicSetSlot::G3),
+                (b"", b'~') => screen.charset.set_gr(GraphicSetSlot::G1),
+                (b"", b'}') => screen.charset.set_gr(GraphicSetSlot::G2),
+                (b"", b'|') => screen.charset.set_gr(GraphicSetSlot::G3),
+                (b"", b'6') => {
+                    cancel_cursor_wrap(screen, viewport);
+                    let screen_view = screen::screen_viewport(screen, viewport);
+                    apply_esc_back_index(screen, &screen_view);
+                }
+                (b"", b'9') => {
+                    cancel_cursor_wrap(screen, viewport);
+                    let screen_view = screen::screen_viewport(screen, viewport);
+                    apply_esc_forward_index(screen, &screen_view);
+                }
+                _ => unreachable!("checked above"),
+            }
+            PendingApplication::None
+        },
+    )
 }
 
 #[cfg(test)]
@@ -512,54 +420,6 @@ mod tests {
     use crate::selection::SelectionMode;
     use crate::selection::selection_text;
     use crate::test_support::TestTerm;
-
-    #[test]
-    fn esc_parse_maps_hard_reset_semantically() {
-        let modes = TerminalModes::new();
-        assert!(matches!(
-            parse_esc_action(b"\x1bc", &modes),
-            ParsedEscAction::HardReset
-        ));
-    }
-
-    #[test]
-    fn esc_parse_maps_hash_intermediate_semantically() {
-        let modes = TerminalModes::new();
-        assert!(matches!(
-            parse_esc_action(b"\x1b#8", &modes),
-            ParsedEscAction::ScreenAlignmentTest
-        ));
-    }
-
-    #[test]
-    fn esc_parse_maps_charset_designation_semantically() {
-        let modes = TerminalModes::new();
-        assert!(matches!(
-            parse_esc_action(b"\x1b(0", &modes),
-            ParsedEscAction::DesignateCharset {
-                slot: GraphicSetSlot::G0,
-                charset: CharacterSet::DecSpecialGraphics
-            }
-        ));
-    }
-
-    #[test]
-    fn esc_parse_resolves_soft_charset_designations_semantically() {
-        let modes = TerminalModes::new();
-        let mut drcs = DrcsStore::default();
-        drcs.define(
-            &[0, 0, 0, 0, 0, 0, 0, 0],
-            b"@?",
-            crate::TerminalLimits::default(),
-        );
-        assert!(matches!(
-            parse_esc_action_with(b"\x1b(@", &modes, &drcs),
-            ParsedEscAction::DesignateCharset {
-                slot: GraphicSetSlot::G0,
-                charset: CharacterSet::Drcs(0, crate::drcs::CharsetSize::Cs94)
-            }
-        ));
-    }
 
     #[test]
     fn scs_prefers_downloaded_charsets_with_the_requested_size() {
@@ -574,16 +434,6 @@ mod tests {
         let soft94 = font41::encode_drcs_cell(2).unwrap();
         let soft96 = font41::encode_drcs_cell(font41::DRCS_GLYPHS_PER_SET + 3).unwrap();
         assert_eq!(actual, [soft94.clone(), "\u{00a3}".into(), soft96, soft94]);
-    }
-
-    #[test]
-    fn esc_parse_maps_vt52_sequences_using_mode_state() {
-        let mut modes = TerminalModes::new();
-        modes.vt52_mode = true;
-        assert!(matches!(
-            parse_esc_action(b"\x1bH", &modes),
-            ParsedEscAction::Vt52(Vt52EscAction::CursorHome)
-        ));
     }
 
     // -- esc_dispatch ------------------------------------------------------

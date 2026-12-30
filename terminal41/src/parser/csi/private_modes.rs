@@ -26,6 +26,7 @@ use crate::screen::ScreenPrivateMode;
 use crate::screen::current_row_display_cols;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 
+#[derive(Clone, Copy)]
 pub(super) enum PrivateModeOperation {
     Set(bool),
     Save,

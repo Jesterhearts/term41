@@ -350,9 +350,7 @@ pub(super) fn apply_deccolm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::ParsedCsiAction;
     use crate::parser::test_support::setup_term;
-    use crate::parser::test_support::with_csi_action;
     use crate::screen::rendered_scrollback_len;
     use crate::test_support::TestTerm;
 
@@ -476,14 +474,6 @@ mod tests {
 
         assert_eq!(term.effects.resize_request, Some((80, 3)));
         assert_eq!(top_line(&mut term), format!("02{}", "x".repeat(78)));
-    }
-
-    #[test]
-    fn csi_parse_maps_status_display_semantically() {
-        assert!(with_csi_action(b"\x1b[2$~", |action| matches!(
-            action,
-            ParsedCsiAction::Resize(ResizeAction::StatusDisplay(2))
-        )));
     }
 
     #[test]

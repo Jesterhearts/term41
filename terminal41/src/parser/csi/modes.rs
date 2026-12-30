@@ -1,68 +1,34 @@
-use super::private_modes::PrivateModeOperation;
-use super::private_modes::apply_private_modes;
 use super::private_modes::query_private_mode_by_id;
-use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::conformance;
 use crate::control::ControlState;
-use crate::io::keyboard::handle_kitty_keyboard_groups;
 use crate::mode;
-use crate::parser::ModeAction;
+use crate::parser::BorrowedParams;
 
-pub(super) fn apply(
-    state: ControlState<'_>,
-    action: ModeAction<'_>,
-    effects: &mut TerminalEffects,
+pub(super) fn set_ansi_modes(
+    modes: &mut TerminalModes,
+    enable: bool,
+    mode_ids: BorrowedParams<'_>,
 ) {
-    let modes = &mut *state.modes;
-    let pending_output = &mut effects.host_bytes;
-    match action {
-        ModeAction::SetAnsiModes {
-            enable,
-            modes: mode_ids,
-        } => {
-            for m in mode_ids
-                .iter()
-                .filter_map(|group| mode::AnsiMode::try_from(group[0]).ok())
-            {
-                match m {
-                    mode::AnsiMode::Irm => modes.insert_mode = enable,
-                    mode::AnsiMode::Kam => modes.keyboard_locked = enable,
-                    mode::AnsiMode::Srm => modes.local_echo = !enable,
-                    mode::AnsiMode::Lnm => modes.newline_mode = enable,
-                }
-            }
-        }
-        ModeAction::SetPrivateModes { enable, modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Set(enable), effects);
-        }
-        ModeAction::SavePrivateModes { modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Save, effects);
-        }
-        ModeAction::RestorePrivateModes { modes } => {
-            apply_private_modes(state, modes, PrivateModeOperation::Restore, effects);
-        }
-        ModeAction::ShiftEscape(enable) => {
-            modes.shift_escape = modes.allow_shift_escape && enable;
-        }
-        ModeAction::ModifyOtherKeys(Some(level)) => modes.legacy_keys.modify_other_keys = level,
-        ModeAction::ModifyOtherKeys(None) => {
-            let level = modes.legacy_keys.modify_other_keys as u8;
-            conformance::write_csi(pending_output, modes.c1_mode, format_args!(">4;{level}m"));
-        }
-        ModeAction::KittyKeyboard {
-            intermediate,
-            params,
-        } => {
-            handle_kitty_keyboard_groups(
-                intermediate,
-                params,
-                state.keyboard,
-                modes.c1_mode,
-                pending_output,
-            );
+    for m in mode_ids
+        .iter()
+        .filter_map(|group| mode::AnsiMode::try_from(group[0]).ok())
+    {
+        match m {
+            mode::AnsiMode::Irm => modes.insert_mode = enable,
+            mode::AnsiMode::Kam => modes.keyboard_locked = enable,
+            mode::AnsiMode::Srm => modes.local_echo = !enable,
+            mode::AnsiMode::Lnm => modes.newline_mode = enable,
         }
     }
+}
+
+pub(super) fn report_modify_other_keys(
+    modes: &TerminalModes,
+    output: &mut Vec<u8>,
+) {
+    let level = modes.legacy_keys.modify_other_keys as u8;
+    conformance::write_csi(output, modes.c1_mode, format_args!(">4;{level}m"));
 }
 
 fn query_ansi_mode(
