@@ -3,6 +3,7 @@
 use clip41::ClipboardKind;
 use config41::keybindings::Action;
 use terminal41::view::ScrollTarget;
+#[cfg(test)]
 use terminal41::view::SearchAction;
 
 use super::PaneSession;
@@ -140,11 +141,11 @@ fn run_action(
                     .retain(|_, owner| *owner != super::LocalKeyOwner::Find(tab_id));
                 discard_search_paste(endpoint);
                 let search_action = if action == Action::OpenRegexSearch {
-                    SearchAction::OpenRegex
+                    terminal41::OwnedSearchAction::OpenRegex
                 } else {
-                    SearchAction::Open
+                    terminal41::OwnedSearchAction::Open
                 };
-                endpoint.terminal.lock().update_search(search_action);
+                endpoint.update_search(search_action);
             }
         }
         Action::ScrollPageUp => scroll_page(host, tab_id, true),
@@ -314,28 +315,22 @@ fn paste_into_active_field(
 }
 
 fn scroll_page(
-    host: &WindowHost,
+    host: &mut WindowHost,
     tab_id: ViewId,
     up: bool,
 ) {
-    if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
-        let mut terminal = endpoint.terminal.lock();
-        let rows = terminal.viewport().rows;
-        if up {
-            terminal.scroll_viewport_up(rows);
-        } else {
-            terminal.scroll_viewport_down(rows);
-        }
+    if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) {
+        endpoint.scroll_page(up);
     }
 }
 
 fn scroll_to(
-    host: &WindowHost,
+    host: &mut WindowHost,
     tab_id: ViewId,
     target: ScrollTarget,
 ) {
-    if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
-        endpoint.terminal.lock().scroll_to(target);
+    if let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) {
+        endpoint.scroll_to(target);
     }
 }
 

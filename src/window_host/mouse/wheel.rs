@@ -8,14 +8,10 @@ use input_encoding41::PhysicalKey;
 use input_encoding41::kitty_encode_press;
 use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_encode_named;
-use terminal41::HostInput;
-use terminal41::HostInputEffects;
 use terminal41::HostMouse;
 use terminal41::MouseButton as TermMouseButton;
 use terminal41::MouseEventKind;
-use terminal41::apply_host_input;
 use terminal41::host;
-use terminal41::view;
 
 use super::PointerHit;
 use super::chrome::PointerChromeSnapshot;
@@ -228,7 +224,7 @@ fn scroll_terminal(
         return;
     };
     let bytes = {
-        let mut terminal = target.terminal.lock();
+        let terminal = target.terminal.lock();
         let mirror = terminal.input_mirror();
         // DEC locator buttons do not include the scroll wheel.
         let tracking = host::mouse_tracking_enabled(mirror.mouse_tracking)
@@ -282,8 +278,9 @@ fn scroll_terminal(
             return;
         }
         if let Some(pos) = pos {
+            drop(terminal);
             if tracking {
-                let mut effects = HostInputEffects::default();
+                let mut host_bytes = Vec::new();
                 for (lines, negative, positive) in [
                     (
                         y_lines,
@@ -298,9 +295,13 @@ fn scroll_terminal(
                 ] {
                     let button = if lines < 0 { negative } else { positive };
                     for _ in 0..lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) {
-                        effects.extend(apply_host_input(
-                            &mut terminal,
-                            HostInput::Mouse(HostMouse {
+                        host::mouse_report_with_origin(
+                            &mut host_bytes,
+                            mirror.keyboard_modes.c1,
+                            mirror.mouse_tracking,
+                            mirror.mouse_encoding,
+                            mirror.sgr_pixel_origin,
+                            HostMouse {
                                 kind: MouseEventKind::Press,
                                 button,
                                 col: pos.col,
@@ -308,20 +309,17 @@ fn scroll_terminal(
                                 pixel_x: pos.pixel_x,
                                 pixel_y: pos.pixel_y,
                                 mods,
-                            }),
-                        ));
+                            },
+                        );
                     }
                 }
-                effects.host_bytes
+                host_bytes
             } else {
-                alternate_scroll_bytes(&terminal, y_lines)
+                alternate_scroll_bytes(&mirror.keyboard_modes, y_lines)
             }
         } else {
-            if y_lines < 0 {
-                terminal.scroll_viewport_up(y_lines.unsigned_abs());
-            } else if y_lines > 0 {
-                terminal.scroll_viewport_down(y_lines as u32);
-            }
+            drop(terminal);
+            target.scroll_lines(y_lines);
             Vec::new()
         }
     };
@@ -341,7 +339,7 @@ fn scroll_terminal(
 }
 
 fn alternate_scroll_bytes(
-    terminal: &terminal41::Terminal,
+    modes: &terminal41::KeyboardModes,
     lines: i32,
 ) -> Vec<u8> {
     if lines == 0 {
@@ -353,7 +351,6 @@ fn alternate_scroll_bytes(
         (NamedKey::ArrowDown, PhysicalKey::ArrowDown)
     };
     let key = Key::Named(named);
-    let modes = terminal.keyboard_modes();
     let modifiers = Modifiers::empty();
     let lock_keys = terminal41::KittyKeys::empty();
     let count = lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) as usize;
@@ -368,10 +365,10 @@ fn alternate_scroll_bytes(
             lock_keys,
             event_type: KittyKeyEventType::Press,
         },
-        &modes,
+        modes,
     ) {
-        if let Some(bytes_to_release) = release
-            .and_then(|identity| kitty_encode_release(identity, modifiers, lock_keys, &modes))
+        if let Some(bytes_to_release) =
+            release.and_then(|identity| kitty_encode_release(identity, modifiers, lock_keys, modes))
         {
             bytes.extend_from_slice(&bytes_to_release);
         }
@@ -380,7 +377,7 @@ fn alternate_scroll_bytes(
     legacy_encode_named(
         named,
         modifiers,
-        view::app_cursor_keys(terminal.active()),
+        modes.app_cursor_keys,
         modes.c1,
         modes.vt52,
     )
@@ -398,15 +395,21 @@ mod wheel_scroll_tests {
         use terminal41::test_support::TestTerm;
 
         let mut term = TestTerm::new_80x24();
-        assert_eq!(alternate_scroll_bytes(&term, -2), b"\x1b[A\x1b[A");
+        assert_eq!(
+            alternate_scroll_bytes(&term.keyboard_modes(), -2),
+            b"\x1b[A\x1b[A"
+        );
         term.process(b"\x1b[?1h");
-        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x1bOB");
+        assert_eq!(alternate_scroll_bytes(&term.keyboard_modes(), 1), b"\x1bOB");
         term.process(b"\x1b G");
-        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x8fA");
+        assert_eq!(alternate_scroll_bytes(&term.keyboard_modes(), -1), b"\x8fA");
         term.process(b"\x1b[>2u");
-        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x9b1;1:1B\x9b1;1:3B");
+        assert_eq!(
+            alternate_scroll_bytes(&term.keyboard_modes(), 1),
+            b"\x9b1;1:1B\x9b1;1:3B"
+        );
         term.process(b"\x1b[?2l");
-        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x1bA");
+        assert_eq!(alternate_scroll_bytes(&term.keyboard_modes(), -1), b"\x1bA");
     }
 
     fn scroll_lines(

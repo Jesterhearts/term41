@@ -14,7 +14,6 @@ use super::command_editor::clear_view_completions;
 use super::command_editor::command_editor_input_allowed_for_mirror;
 use super::command_editor::command_editor_input_context_from_mirror;
 use super::command_editor::command_editor_view_context_from_mirror;
-use super::input::reset_viewport_and_invalidate;
 use super::shell_edit::InsertionMode;
 use super::shell_edit::ShellEdit;
 use super::shell_edit::ShellEditError;
@@ -69,6 +68,22 @@ struct PendingSubmission {
     persistent: Option<(history41::StoreCommandRequest, history41::DirectoryKey)>,
 }
 
+// Design rationale (lock-free ordinary shell editing, worker-serialized
+// pastes): Ordinary command-editor edits, submissions, interrupts, and cancels
+// (`expected.is_none()`) run on the UI thread's hot keystroke path. Rather
+// than blocking every keystroke behind the shared parser runtime pool, they
+// validate against the wait-free `InputMirror` (published after every 4 KiB
+// parse slice and every host command), write directly to `PtyWriter`, and
+// queue an async `ResetViewport` command when scrolled back. This accepts the
+// narrow single-slice window where an in-flight 4 KiB parse slice changes
+// prompt or mode state before publishing, which is smaller than the
+// unavoidable OS pipe race with the shell process.
+//
+// Deferred clipboard pastes into the command editor and their dependent
+// replayed edits/submits/cancels (`expected.is_some()`) are security-sensitive
+// and rare, so they commit atomically on the terminal worker via
+// `HostCommand::CommitPaste` (`PasteCommitPayload::EditorWrite`).
+
 pub(super) fn submit_shell_input(
     target: &mut PaneSession,
     prompt: Option<u64>,
@@ -76,21 +91,60 @@ pub(super) fn submit_shell_input(
     config: &config41::CommandEditorConfig,
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
-    let mut terminal = target.terminal.lock();
-    let mirror = terminal.input_mirror();
-    if paste_target_changed_for_mirror(expected, &mirror, target) {
-        return Err(PASTE_TARGET_CHANGED);
-    }
-    let prompt_mirror = &mirror.prompt;
-    let Some(prompt) = prompt.filter(|prompt| {
-        Some(*prompt) == target.shell_editor.editing.prompt
-            && Some(*prompt) == prompt_mirror.prompt_id
-    }) else {
-        return Err("The shell prompt changed before the command could be submitted");
+    let (prompt, prompt_mirror) = if let Some(expected) = expected {
+        let Some(prompt) =
+            prompt.filter(|prompt| Some(*prompt) == target.shell_editor.editing.prompt)
+        else {
+            return Err("The shell prompt changed before the command could be submitted");
+        };
+        let committed = target
+            .commit_paste(
+                expected,
+                None,
+                terminal41::PasteCommitPayload::EditorWrite {
+                    bytes: b"\r".to_vec(),
+                    mode_check: Some(terminal41::EditorModeCheck {
+                        prompt: Some(prompt),
+                        bracketed_paste: None,
+                        require_bash_multiline_replay: false,
+                        app_cursor_keys: None,
+                    }),
+                    write: terminal41::EditorPasteWrite::ShellEdit {
+                        predecessor: target.shell_editor.editing.paste.clone(),
+                    },
+                    clear_selection: false,
+                    reset_viewport: true,
+                },
+            )
+            .map_err(|error| match error {
+                terminal41::CommitPasteError::TargetChanged => PASTE_TARGET_CHANGED,
+                terminal41::CommitPasteError::StateChanged => {
+                    "The shell prompt changed before the command could be submitted"
+                }
+                terminal41::CommitPasteError::Empty | terminal41::CommitPasteError::WriteFailed => {
+                    "Could not submit: terminal input is full or closed"
+                }
+            })?;
+        (
+            prompt,
+            committed.prompt.expect("editor write returns prompt"),
+        )
+    } else {
+        let mirror = target.input_mirror();
+        let prompt_mirror = mirror.prompt.clone();
+        let Some(prompt) = prompt.filter(|prompt| {
+            Some(*prompt) == target.shell_editor.editing.prompt
+                && Some(*prompt) == prompt_mirror.prompt_id
+        }) else {
+            return Err("The shell prompt changed before the command could be submitted");
+        };
+        if !write_shell_edit(&mut target.writer, &target.shell_editor.editing, b"\r") {
+            return Err("Could not submit: terminal input is full or closed");
+        }
+        target.reset_viewport_if_scrolled(&mirror);
+        target.wake_terminal();
+        (prompt, prompt_mirror)
     };
-    if !write_shell_edit(&mut target.writer, &target.shell_editor.editing, b"\r") {
-        return Err("Could not submit: terminal input is full or closed");
-    }
     // Fish can expand an abbreviation during Enter itself. Its native history
     // records the expanded command, while the editor only knows the draft.
     target.shell_editor.editing.submission = if !prompt_mirror.fish_abbreviation_may_match(&command)
@@ -118,9 +172,6 @@ pub(super) fn submit_shell_input(
     } else {
         None
     };
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
-    target.wake_terminal();
     suspend_shell_editing_at(&mut target.shell_editor.editing, Some(prompt));
     Ok(())
 }
@@ -201,17 +252,6 @@ fn paste_target_changed_for_mirror(
     endpoint: &PaneSession,
 ) -> bool {
     expected.is_some_and(|expected| !endpoint.paste_target_matches_mirror(expected, mirror))
-}
-
-fn paste_target_changed(
-    expected: Option<PasteTerminalState>,
-    terminal: &Terminal,
-    endpoint: &PaneSession,
-) -> bool {
-    let Some(expected) = expected else {
-        return false;
-    };
-    !endpoint.paste_target_matches_mirror(expected, &terminal.input_mirror())
 }
 
 pub(crate) fn adopt_shell_input(target: &mut PaneSession) {
@@ -449,17 +489,41 @@ pub(super) fn interrupt_shell_editor(
     prompt: Option<u64>,
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
-    let mut terminal = target.terminal.lock();
-    if paste_target_changed(expected, &terminal, target) {
-        return Err(PASTE_TARGET_CHANGED);
+    if let Some(expected) = expected {
+        let committed = target
+            .commit_paste(
+                expected,
+                None,
+                terminal41::PasteCommitPayload::EditorWrite {
+                    bytes: b"\x03".to_vec(),
+                    mode_check: None,
+                    write: terminal41::EditorPasteWrite::Interrupt,
+                    clear_selection: false,
+                    reset_viewport: true,
+                },
+            )
+            .map_err(|error| match error {
+                terminal41::CommitPasteError::TargetChanged
+                | terminal41::CommitPasteError::StateChanged => PASTE_TARGET_CHANGED,
+                terminal41::CommitPasteError::Empty | terminal41::CommitPasteError::WriteFailed => {
+                    "Could not cancel: terminal input is full or closed"
+                }
+            })?;
+        if let Some(prompt_mirror) = committed.prompt {
+            invalidate_shell_submission_for_prompt(
+                &mut target.shell_editor.editing,
+                &prompt_mirror,
+            );
+        }
+    } else {
+        let mirror = target.input_mirror();
+        target
+            .writer
+            .write_interrupt(b"\x03", 0)
+            .map_err(|_| "Could not cancel: terminal input is full or closed")?;
+        invalidate_shell_submission_for_prompt(&mut target.shell_editor.editing, &mirror.prompt);
+        target.reset_viewport_if_scrolled(&mirror);
     }
-    target
-        .writer
-        .write_interrupt(b"\x03", 0)
-        .map_err(|_| "Could not cancel: terminal input is full or closed")?;
-    invalidate_shell_submission(&mut target.shell_editor.editing, &terminal);
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
     interrupt_shell_editor_at(target, prompt);
     Ok(())
 }
@@ -571,18 +635,17 @@ fn sync_active_shell_input(
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, ShellSyncAbort> {
-    // Large drafts can take longer to diff. Let the parser run while planning
-    // those edits, then revalidate the shell state before committing.
-    let shared_terminal = target.terminal.clone();
-    let terminal = shared_terminal.lock();
-    let mode = capture_shell_sync_mode(target, &terminal, expected)?;
+    // Plan against the published InputMirror without taking a terminal lock or
+    // blocking behind the parser runtime, then re-read InputMirror before
+    // writing to catch any completed parse slice during large draft diffing.
+    let mirror = target.input_mirror();
+    let mode = capture_shell_sync_mode(target, &mirror, expected)?;
     let (previous, cursor) = target
         .shell_editor
         .editing
         .sent
         .as_ref()
         .expect("active editor has a draft");
-    let terminal = (previous.len() <= 4096 && view.text.len() <= 4096).then_some(terminal);
     let plan = plan_shell_edit(
         mode,
         target.shell_editor.shell,
@@ -590,38 +653,36 @@ fn sync_active_shell_input(
         view,
         policy,
     )?;
-    let mut terminal = terminal.unwrap_or_else(|| shared_terminal.lock());
+    let mirror = target.input_mirror();
     match plan {
         PlannedShellEdit::Write(plan) => {
-            commit_shell_edit(target, terminal, view, policy, expected, mode, plan)
+            commit_shell_edit(target, &mirror, view, policy, expected, mode, plan)
         }
         PlannedShellEdit::KeepCursor(cursor) => {
             keep_shell_cursor(&mut target.shell_editor.editor, view, cursor);
-            reset_viewport_and_invalidate(&mut terminal);
-            drop(terminal);
+            target.reset_viewport_if_scrolled(&mirror);
             confirm_shell_edit(target);
             Ok(true)
         }
         PlannedShellEdit::ClearDraft => {
-            commit_shell_cancel(target, &mut terminal, expected).map_err(ShellSyncAbort::Write)
+            commit_shell_cancel(target, &mirror, expected).map_err(ShellSyncAbort::Write)
         }
     }
 }
 
 fn capture_shell_sync_mode(
     target: &PaneSession,
-    terminal: &Terminal,
+    mirror: &terminal41::InputMirror,
     expected: Option<PasteTerminalState>,
 ) -> Result<ShellSyncMode, ShellSyncAbort> {
-    let mirror = terminal.input_mirror();
-    if paste_target_changed_for_mirror(expected, &mirror, target) {
+    if paste_target_changed_for_mirror(expected, mirror, target) {
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
     let prompt = mirror.prompt.prompt_id;
     if prompt != target.shell_editor.editing.prompt {
         return Err(ShellSyncAbort::PromptChanged);
     }
-    if !command_editor_input_allowed_for_mirror(&mirror) {
+    if !command_editor_input_allowed_for_mirror(mirror) {
         return Err(ShellSyncAbort::NotEditable);
     }
     Ok(ShellSyncMode {
@@ -738,7 +799,7 @@ fn plan_shell_edit(
 
 fn commit_shell_edit(
     target: &mut PaneSession,
-    mut terminal: super::state::SyncedTerminalGuard<'_>,
+    mirror: &terminal41::InputMirror,
     view: &mut CommandLineView,
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
@@ -752,13 +813,13 @@ fn commit_shell_edit(
         replace,
         track_newline,
     } = plan;
-    if paste_target_changed(expected, &terminal, target) {
+    if paste_target_changed_for_mirror(expected, mirror, target) {
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
-    if terminal.shell_prompt_id() != mode.prompt
-        || terminal.pane().modes.bracketed_paste != mode.bracketed_paste
-        || (replace && !terminal.bash_multiline_replay())
-        || terminal41::view::app_cursor_keys(terminal.active()) != mode.app_cursor
+    if mirror.prompt.prompt_id != mode.prompt
+        || mirror.bracketed_paste != mode.bracketed_paste
+        || (replace && !mirror.prompt.bash_multiline_replay)
+        || mirror.keyboard_modes.app_cursor_keys != mode.app_cursor
     {
         return Err(ShellSyncAbort::Write(
             "The shell input state changed before the edit could be sent",
@@ -768,16 +829,71 @@ fn commit_shell_edit(
     // A separator can expose a token in the new prefix or in the
     // existing suffix before the remaining characters are inserted.
     let fish_handoff = edit.inserts_fish_abbreviation_separator()
-        && (terminal.fish_abbreviation_may_match(text)
-            || terminal.fish_abbreviation_may_match(&view.text));
+        && (mirror.prompt.fish_abbreviation_may_match(text)
+            || mirror.prompt.fish_abbreviation_may_match(&view.text));
     if fish_handoff {
         // Cursor motions after expansion would use stale offsets.
         edit.stop_after_insertion();
     }
     let has_bytes = !edit.bytes.is_empty();
     let tracked_newline = track_newline && edit.bracketed_insertion;
-    let written =
-        if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste)) && has_bytes {
+    let paste = matches!(policy, ShellEditPolicy::Paste);
+    let reset_viewport = has_bytes || !matches!(policy, ShellEditPolicy::Refresh);
+    if let Some(expected) = expected {
+        let write = if (replace || tracked_newline || paste) && has_bytes {
+            let bracketed = edit.bracketed_insertion || !suffix.is_empty();
+            let spans = [edit.insertion, suffix]
+                .into_iter()
+                .filter(|span| !span.is_empty())
+                .collect();
+            terminal41::EditorPasteWrite::EncodedEdit {
+                spans,
+                bracketed,
+                key_runs: edit.key_runs,
+                predecessor: target.shell_editor.editing.paste.clone(),
+            }
+        } else {
+            terminal41::EditorPasteWrite::ShellEdit {
+                predecessor: target.shell_editor.editing.paste.clone(),
+            }
+        };
+        let committed = target
+            .commit_paste(
+                expected,
+                None,
+                terminal41::PasteCommitPayload::EditorWrite {
+                    bytes: edit.bytes,
+                    mode_check: Some(terminal41::EditorModeCheck {
+                        prompt: mode.prompt,
+                        bracketed_paste: Some(mode.bracketed_paste),
+                        require_bash_multiline_replay: replace,
+                        app_cursor_keys: Some(mode.app_cursor),
+                    }),
+                    write,
+                    clear_selection: paste,
+                    reset_viewport,
+                },
+            )
+            .map_err(|error| {
+                ShellSyncAbort::Write(match error {
+                    terminal41::CommitPasteError::TargetChanged => PASTE_TARGET_CHANGED,
+                    terminal41::CommitPasteError::StateChanged => {
+                        "The shell input state changed before the edit could be sent"
+                    }
+                    terminal41::CommitPasteError::Empty
+                    | terminal41::CommitPasteError::WriteFailed => {
+                        "terminal input queue is full or closed"
+                    }
+                })
+            })?;
+        if let Some(delivery) = committed.delivery {
+            target.shell_editor.editing.paste = Some(delivery);
+        }
+        if paste {
+            target.route.take_captured_selection();
+        }
+    } else {
+        let written = if (replace || tracked_newline || paste) && has_bytes {
             let bracketed = edit.bracketed_insertion || !suffix.is_empty();
             let spans = [edit.insertion, suffix]
                 .into_iter()
@@ -802,22 +918,21 @@ fn commit_shell_edit(
                 &edit.bytes,
             )
         };
-    if !written {
-        return Err(ShellSyncAbort::Write(
-            "terminal input queue is full or closed",
-        ));
-    }
-    let paste = matches!(policy, ShellEditPolicy::Paste);
-    if paste {
-        terminal.clear_selection();
-        target.route.take_captured_selection();
-    }
-    if has_bytes || !matches!(policy, ShellEditPolicy::Refresh) {
-        reset_viewport_and_invalidate(&mut terminal);
-    }
-    drop(terminal);
-    if has_bytes {
-        target.wake_terminal();
+        if !written {
+            return Err(ShellSyncAbort::Write(
+                "terminal input queue is full or closed",
+            ));
+        }
+        if paste {
+            target.terminal.lock().clear_selection();
+            target.route.take_captured_selection();
+        }
+        if reset_viewport {
+            target.reset_viewport_if_scrolled(mirror);
+        }
+        if has_bytes {
+            target.wake_terminal();
+        }
     }
     if fish_handoff {
         target.shell_editor.editing.ownership = ShellEditOwnership::Suspended {
@@ -893,21 +1008,49 @@ fn keep_shell_cursor(
 
 fn commit_shell_cancel(
     target: &mut PaneSession,
-    terminal: &mut Terminal,
+    mirror: &terminal41::InputMirror,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
-    if paste_target_changed(expected, terminal, target) {
-        return Err(PASTE_TARGET_CHANGED);
-    }
     let prompt = target.shell_editor.editing.prompt;
-    if prompt.is_none() || terminal.shell_prompt_id() != prompt {
-        return Err("The shell prompt changed before Escape could clear it");
+    if let Some(expected) = expected {
+        target
+            .commit_paste(
+                expected,
+                None,
+                terminal41::PasteCommitPayload::EditorWrite {
+                    bytes: b"\x03".to_vec(),
+                    mode_check: Some(terminal41::EditorModeCheck {
+                        prompt,
+                        bracketed_paste: None,
+                        require_bash_multiline_replay: false,
+                        app_cursor_keys: None,
+                    }),
+                    write: terminal41::EditorPasteWrite::ShellEdit {
+                        predecessor: target.shell_editor.editing.paste.clone(),
+                    },
+                    clear_selection: false,
+                    reset_viewport: true,
+                },
+            )
+            .map_err(|error| match error {
+                terminal41::CommitPasteError::TargetChanged => PASTE_TARGET_CHANGED,
+                terminal41::CommitPasteError::StateChanged => {
+                    "The shell prompt changed before Escape could clear it"
+                }
+                terminal41::CommitPasteError::Empty | terminal41::CommitPasteError::WriteFailed => {
+                    "Could not clear input: terminal input is full or closed"
+                }
+            })?;
+    } else {
+        if prompt.is_none() || mirror.prompt.prompt_id != prompt {
+            return Err("The shell prompt changed before Escape could clear it");
+        }
+        if !write_shell_edit(&mut target.writer, &target.shell_editor.editing, b"\x03") {
+            return Err("Could not clear input: terminal input is full or closed");
+        }
+        target.reset_viewport_if_scrolled(mirror);
+        target.wake_terminal();
     }
-    if !write_shell_edit(&mut target.writer, &target.shell_editor.editing, b"\x03") {
-        return Err("Could not clear input: terminal input is full or closed");
-    }
-    reset_viewport_and_invalidate(terminal);
-    target.wake_terminal();
     interrupt_shell_editor_at(target, prompt);
     Ok(false)
 }
@@ -918,14 +1061,11 @@ pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
     if !target.shell_editor.editing.has_fish_abbreviation_handoff() {
         return Ok(false);
     }
-    let terminal = target.terminal.clone();
-    let mut terminal = terminal.lock();
-    if terminal.shell_prompt_id() != target.shell_editor.editing.prompt {
+    let mirror = target.input_mirror();
+    if mirror.prompt.prompt_id != target.shell_editor.editing.prompt {
         return Ok(false);
     }
-    let result = commit_shell_cancel(target, &mut terminal, None);
-    drop(terminal);
-    result
+    commit_shell_cancel(target, &mirror, None)
         .map(|_| true)
         .inspect_err(|_| restore_shell_editor(target))
 }

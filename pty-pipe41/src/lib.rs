@@ -71,6 +71,7 @@ use windows::shell_command;
 use windows::spawn_session;
 pub use writer::InputDelivery;
 pub use writer::InputShutdown;
+pub use writer::PtyInputHandle;
 pub use writer::PtyReplyWriter;
 pub use writer::PtyWriter;
 pub use writer::WriteReservation;

@@ -31,16 +31,27 @@ impl PasteTerminalState {
         }
     }
 
-    pub(super) fn foreground(self) -> Option<u32> {
-        self.foreground
-    }
-
     pub(super) fn paste_events(self) -> bool {
         self.paste_events
     }
 
     pub(super) fn bracketed(self) -> bool {
         self.bracketed
+    }
+
+    pub(super) fn to_paste_target_check(
+        self,
+        expected_c1: Option<terminal41::C1Mode>,
+    ) -> terminal41::PasteTargetCheck {
+        terminal41::PasteTargetCheck {
+            alternate: self.alternate,
+            bracketed: self.bracketed,
+            paste_events: self.paste_events,
+            phase: self.phase,
+            prompt: self.prompt,
+            foreground: self.foreground,
+            expected_c1,
+        }
     }
 }
 

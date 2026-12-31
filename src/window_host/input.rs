@@ -16,7 +16,6 @@ use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
 use terminal41::PasteMode;
-use terminal41::Terminal;
 use terminal41::apply_host_input;
 use terminal41::view::SearchAction;
 use unicode_segmentation::UnicodeSegmentation;
@@ -78,41 +77,39 @@ use crate::window_host::history_actions::close_history_deletion;
 use crate::window_host::history_actions::history_deletion_is_open;
 use crate::window_host::interaction::show_toast;
 
-pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
-    terminal.set_viewport_offset(0);
-}
-
 pub(super) fn emit_popup_rerun_paste(
     target: &mut PaneSession,
     expected: PasteTerminalState,
     text: &str,
     mode: PasteMode,
 ) -> Result<(), &'static str> {
-    let mut terminal = target.terminal.lock();
-    if !target.paste_target_matches(expected, &terminal) {
-        return Err(PASTE_TARGET_CHANGED);
+    let committed = target
+        .commit_paste(
+            expected,
+            None,
+            terminal41::PasteCommitPayload::PopupRerun {
+                text: text.to_owned(),
+                mode,
+            },
+        )
+        .map_err(|error| match error {
+            terminal41::CommitPasteError::TargetChanged
+            | terminal41::CommitPasteError::StateChanged => PASTE_TARGET_CHANGED,
+            terminal41::CommitPasteError::Empty => "Clipboard paste contained no usable text",
+            terminal41::CommitPasteError::WriteFailed => {
+                "Could not paste: terminal input is full or closed"
+            }
+        })?;
+    if let Some(prompt) = committed.prompt {
+        super::shell_editing::invalidate_shell_submission_for_prompt(
+            &mut target.shell_editor.editing,
+            &prompt,
+        );
+        super::shell_editing::suspend_shell_editing_at(
+            &mut target.shell_editor.editing,
+            prompt.prompt_id,
+        );
     }
-    let bracketed = match mode {
-        PasteMode::Bracketed => true,
-        PasteMode::Terminal => expected.bracketed(),
-        PasteMode::Clipboard(_) => expected.bracketed() && !terminal.paste_events_enabled(),
-    };
-    let bytes = apply_host_input(&mut terminal, HostInput::PasteText { text, mode }).host_bytes;
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let len = bytes.len();
-    // Queue an independent paste without taking over a deferred clipboard read.
-    target
-        .writer
-        .write_edit_paste(bytes, 0..len, bracketed)
-        .map_err(|_| "Could not paste: terminal input is full or closed")?;
-    super::shell_editing::invalidate_shell_submission(&mut target.shell_editor.editing, &terminal);
-    let prompt = terminal.shell_prompt_id();
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
-    super::shell_editing::suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
-    target.wake_terminal();
     Ok(())
 }
 
@@ -321,10 +318,10 @@ fn is_toggle_regex_key(
     single_modifier && matches!(key, Key::Character(actual) if actual.eq_ignore_ascii_case("r"))
 }
 
-fn search_query_key(
-    key: &Key,
+pub(super) fn search_query_key<'a>(
+    key: &'a Key,
     modifiers: ModifiersState,
-) -> Option<SearchAction<'_>> {
+) -> Option<SearchAction<'a>> {
     if is_toggle_regex_key(key, modifiers) {
         return Some(SearchAction::ToggleRegex);
     }
@@ -342,20 +339,6 @@ fn search_query_key(
         Key::Named(NamedKey::Enter) => Some(SearchAction::Next),
         _ => None,
     }
-}
-
-pub(super) fn handle_search_key(
-    terminal: &mut terminal41::Terminal,
-    key: &Key,
-    modifiers: ModifiersState,
-) -> bool {
-    if !terminal.search().is_active() {
-        return false;
-    }
-    if let Some(action) = search_query_key(key, modifiers) {
-        terminal.update_search(action);
-    }
-    true
 }
 
 pub(crate) fn handle_key_event(
@@ -1170,7 +1153,7 @@ fn route_find_input(
         if queue_search_key_during_paste(endpoint, key, modifiers, closes_search) {
             return;
         }
-        endpoint.terminal.lock().update_search(action);
+        endpoint.update_search(action.into());
         if closes_search {
             host.keyboard
                 .local_keys
@@ -1353,9 +1336,10 @@ pub(super) fn handle_ime_commit_for_target(
         tab_id,
         &mirror,
         bytes,
-        |writer| writer.write(bytes),
+        terminal41::LocalEchoWrite::Plain,
+        None,
     ) {
-        Ok(((), snapshot_tab)) => snapshot_tab,
+        Ok((_, snapshot_tab)) => snapshot_tab,
         Err(error) => {
             host.show_pty_write_error(error, PtyWriteKind::Input);
             return;
@@ -1421,7 +1405,7 @@ mod tests {
 
     #[test]
     fn reset_viewport_and_invalidate_marks_visible_rows_dirty() {
-        let mut terminal = Terminal::new(
+        let mut terminal = terminal41::Terminal::new(
             4,
             3,
             10,
@@ -1440,7 +1424,11 @@ mod tests {
         let first_generations: Vec<u64> = first.rows.iter().map(|row| row.generation).collect();
 
         terminal.scroll_viewport_up(1);
-        reset_viewport_and_invalidate(&mut terminal);
+        terminal41::apply_host_command_sync(
+            &mut terminal,
+            None,
+            terminal41::HostCommand::ResetViewport,
+        );
         terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
         output.update();
         let snap = output.read().clone();
@@ -4337,11 +4325,7 @@ mod tests {
             let mut terminal = TestTerm::new_80x24();
             terminal.update_search(SearchAction::Open);
             terminal.update_search(SearchAction::Append(combined));
-            assert!(handle_search_key(
-                &mut terminal,
-                &backspace,
-                ModifiersState::CONTROL
-            ));
+            assert!(search_query_key(&backspace, ModifiersState::CONTROL).is_none());
             assert_eq!(terminal.search().query(), combined);
 
             crate::window_host::command_palette::set_command_palette_query(
@@ -4644,9 +4628,20 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         let key = Key::Character("\u{65e5}\u{672c}".into());
         let modifiers = ModifiersState::empty();
-        assert!(!handle_search_key(&mut term, &key, modifiers));
+        let action = search_query_key(&key, modifiers).expect("committed text maps to Append");
+        terminal41::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            terminal41::HostCommand::UpdateSearch(action.into()),
+        );
+        assert!(term.search().query().is_empty());
         term.update_search(SearchAction::Open);
-        assert!(handle_search_key(&mut term, &key, modifiers));
+        let action = search_query_key(&key, modifiers).expect("committed text maps to Append");
+        terminal41::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            terminal41::HostCommand::UpdateSearch(action.into()),
+        );
         assert_eq!(term.search().query(), "\u{65e5}\u{672c}");
     }
 

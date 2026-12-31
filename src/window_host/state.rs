@@ -216,6 +216,10 @@ pub(crate) struct PaneSession {
     /// Last view-hidden state requested for this pane, so tab switches only
     /// wake workers whose visibility actually transitioned.
     pub(crate) view_hidden: bool,
+    /// True when a queued async scroll or search-step command may have moved
+    /// the viewport off the live bottom before `InputMirror::viewport_offset`
+    /// reflects it.
+    pub(crate) pending_viewport_scroll: bool,
     /// Unique ownership token for this pane's current window/presenter
     /// attachment. Minted fresh on every attach or presenter handoff so a
     /// frame prepared before detachment cannot commit after reattachment to
@@ -272,6 +276,187 @@ impl PaneSession {
         }
     }
 
+    /// Wait until all previously submitted non-Kitty host commands have
+    /// executed and published their updated `InputMirror`. Returns `false` if
+    /// the worker stopped or failed before reaching the barrier.
+    pub(crate) fn sync_worker_barrier(&self) -> bool {
+        if !self.terminal_worker.is_started() {
+            return true;
+        }
+        let (tx, rx) = terminal41::host_reply_channel();
+        if !self
+            .terminal_worker
+            .submit_host_command(terminal41::HostCommand::SyncBarrier(tx))
+        {
+            return false;
+        }
+        rx.recv().is_ok()
+    }
+
+    pub(crate) fn update_search(
+        &mut self,
+        action: terminal41::OwnedSearchAction,
+    ) {
+        let touches_selection = matches!(
+            action,
+            terminal41::OwnedSearchAction::Open
+                | terminal41::OwnedSearchAction::OpenRegex
+                | terminal41::OwnedSearchAction::Close
+        );
+        self.run_host_command(terminal41::HostCommand::UpdateSearch(action));
+        if touches_selection {
+            // Opening Find clears a promoted search selection and closing Find
+            // promotes the focused match to a selection. Synchronize through
+            // a post-publish barrier so `InputMirror` (`search_active`,
+            // `has_selection`, `viewport_offset`) and live selection are up to
+            // date before immediate typing or Copy actions.
+            self.sync_worker_barrier();
+        } else {
+            self.pending_viewport_scroll = true;
+        }
+    }
+
+    pub(crate) fn update_search_batch(
+        &mut self,
+        actions: Vec<terminal41::OwnedSearchAction>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        let touches_selection = actions.iter().any(|action| {
+            matches!(
+                action,
+                terminal41::OwnedSearchAction::Open
+                    | terminal41::OwnedSearchAction::OpenRegex
+                    | terminal41::OwnedSearchAction::Close
+            )
+        });
+        self.run_host_command(terminal41::HostCommand::UpdateSearchBatch(actions));
+        if touches_selection {
+            self.sync_worker_barrier();
+        } else {
+            self.pending_viewport_scroll = true;
+        }
+    }
+
+    pub(crate) fn paste_search(
+        &mut self,
+        text: String,
+        followups: Vec<terminal41::OwnedSearchAction>,
+        max_query_bytes: usize,
+    ) -> Result<(), &'static str> {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::PasteSearch(Box::new(
+            terminal41::PasteSearchRequest {
+                text,
+                followups,
+                max_query_bytes,
+                reply,
+            },
+        )));
+        let result = rx
+            .recv()
+            .map_err(|_| "Could not paste into Find: terminal session is closed")?;
+        if result.is_ok() {
+            self.pending_viewport_scroll = false;
+        }
+        result
+    }
+
+    pub(crate) fn scroll_page(
+        &mut self,
+        up: bool,
+    ) {
+        self.pending_viewport_scroll = true;
+        self.run_host_command(terminal41::HostCommand::ScrollPage { up });
+    }
+
+    pub(crate) fn scroll_lines(
+        &mut self,
+        lines: i32,
+    ) {
+        if lines == 0 {
+            return;
+        }
+        self.pending_viewport_scroll = true;
+        self.run_host_command(terminal41::HostCommand::ScrollLines(lines));
+    }
+
+    pub(crate) fn scroll_to(
+        &mut self,
+        target: terminal41::view::ScrollTarget,
+    ) {
+        self.pending_viewport_scroll = true;
+        self.run_host_command(terminal41::HostCommand::ScrollTo(target));
+    }
+
+    pub(crate) fn reset_viewport_if_scrolled(
+        &mut self,
+        mirror: &terminal41::InputMirror,
+    ) -> bool {
+        if mirror.viewport_offset != 0 || self.pending_viewport_scroll {
+            self.pending_viewport_scroll = false;
+            self.run_host_command(terminal41::HostCommand::ResetViewport);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn echo_keyboard_input(
+        &mut self,
+        bytes: Vec<u8>,
+        write: terminal41::LocalEchoWrite,
+        on_written: Option<Box<dyn FnOnce() + Send>>,
+    ) -> std::io::Result<terminal41::LocalEchoResult> {
+        let (reply, rx) = terminal41::host_reply_channel();
+        let writer = self.writer.input_handle();
+        self.run_host_command(terminal41::HostCommand::EchoKeyboardInput(Box::new(
+            terminal41::LocalEchoRequest {
+                writer,
+                bytes,
+                write,
+                on_written,
+                reply,
+            },
+        )));
+        let result = rx
+            .recv()
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))??;
+        self.pending_viewport_scroll = false;
+        Ok(result)
+    }
+
+    pub(crate) fn commit_paste(
+        &mut self,
+        expected: PasteTerminalState,
+        expected_c1: Option<terminal41::C1Mode>,
+        payload: terminal41::PasteCommitPayload,
+    ) -> Result<terminal41::CommitPasteResult, terminal41::CommitPasteError> {
+        let resets_viewport = match &payload {
+            terminal41::PasteCommitPayload::EditorWrite { reset_viewport, .. } => *reset_viewport,
+            _ => true,
+        };
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::CommitPaste(Box::new(
+            terminal41::CommitPasteRequest {
+                writer: self.writer.input_handle(),
+                foreground: self.foreground.clone(),
+                exited: Arc::clone(&self.route.exited),
+                expected: expected.to_paste_target_check(expected_c1),
+                payload,
+                reply,
+            },
+        )));
+        let result = rx
+            .recv()
+            .map_err(|_| terminal41::CommitPasteError::WriteFailed)??;
+        if resets_viewport && result.prompt.is_some() {
+            self.pending_viewport_scroll = false;
+        }
+        Ok(result)
+    }
+
     pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
         let owner = crate::session::PresenterId::next();
         self.presentation_owner = owner;
@@ -315,14 +500,6 @@ impl PaneSession {
         terminal: &Terminal,
     ) -> PasteTerminalState {
         self.paste_target_from_mirror(&terminal.input_mirror())
-    }
-
-    pub(super) fn paste_target_matches(
-        &self,
-        target: PasteTerminalState,
-        terminal: &Terminal,
-    ) -> bool {
-        self.paste_target_matches_mirror(target, &terminal.input_mirror())
     }
 
     pub(super) fn terminal_paste_pending(&self) -> bool {
@@ -375,6 +552,7 @@ impl PaneSession {
             synced_grid: None,
             pending_grid_resize_epoch: None,
             view_hidden,
+            pending_viewport_scroll: false,
             presentation_owner,
             writer,
             pending_focus_report: None,
@@ -1684,5 +1862,25 @@ mod tests {
         let updated = reader.load();
         assert!(updated.search_active);
         assert!(!Arc::ptr_eq(&initial, &updated));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_scroll_followed_by_reset_viewport_stays_ordered_on_worker() {
+        let mut term = terminal41::test_support::TestTerm::new(80, 24, 100, 16, 8);
+        for _ in 0..50 {
+            term.process(b"line\r\n");
+        }
+        let mut pane =
+            super::super::test_support::test_running_pty(ViewId(1), term.inner, "exec cat");
+        let mirror = pane.input_mirror();
+        assert_eq!(mirror.viewport_offset, 0);
+        pane.scroll_page(true);
+        assert!(pane.reset_viewport_if_scrolled(&mirror));
+        assert!(!pane.reset_viewport_if_scrolled(&mirror));
+
+        assert!(pane.sync_worker_barrier());
+        assert_eq!(pane.input_mirror().viewport_offset, 0);
+        assert_eq!(pane.terminal.lock().viewport_offset(), 0);
     }
 }

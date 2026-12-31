@@ -38,6 +38,106 @@ pub struct PtyWriter {
     pub(super) worker: Option<thread::JoinHandle<()>>,
 }
 
+/// Non-owning handle to a [`PtyWriter`]'s bounded input queue for rare
+/// worker-serialized input transactions (such as ANSI local echo and paste
+/// commits). Dropping this handle does not close input; only dropping the
+/// owning [`PtyWriter`] shuts down the queue.
+#[derive(Clone)]
+pub struct PtyInputHandle {
+    queue: Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: Arc<Notify>,
+}
+
+impl PtyInputHandle {
+    pub fn write(
+        &self,
+        data: &[u8],
+    ) -> io::Result<()> {
+        self.write_tracked(data).map(|_| ())
+    }
+
+    pub fn write_tracked(
+        &self,
+        data: &[u8],
+    ) -> io::Result<InputDelivery> {
+        enqueue_input(
+            &self.queue,
+            &self.pump,
+            Cow::Borrowed(data),
+            InputKind::Interactive,
+            None,
+            None,
+        )
+    }
+
+    pub fn write_followup(
+        &self,
+        delivery: &InputDelivery,
+        data: &[u8],
+        bypass_deferred: bool,
+    ) -> io::Result<()> {
+        enqueue_input(
+            &self.queue,
+            &self.pump,
+            Cow::Borrowed(data),
+            InputKind::interactive(bypass_deferred),
+            Some(delivery),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    pub fn write_interrupt(
+        &self,
+        data: &[u8],
+        release_bytes: usize,
+    ) -> io::Result<Option<WriteReservation>> {
+        enqueue_interrupt(&self.queue, &self.pump, data, release_bytes)
+    }
+
+    pub fn finish_deferred_paste_owned(
+        &self,
+        data: Vec<u8>,
+        bracketed: bool,
+    ) -> io::Result<()> {
+        enqueue_deferred_paste(&self.queue, &self.pump, Cow::Owned(data), bracketed)
+    }
+
+    pub fn write_edit_paste(
+        &self,
+        data: Vec<u8>,
+        span: Range<usize>,
+        bracketed: bool,
+    ) -> io::Result<InputDelivery> {
+        self.write_encoded_edit_with_pastes(
+            data,
+            std::iter::once(span),
+            bracketed,
+            Vec::new(),
+            None,
+        )
+    }
+
+    pub fn write_encoded_edit_with_pastes(
+        &self,
+        data: Vec<u8>,
+        spans: impl IntoIterator<Item = Range<usize>>,
+        bracketed: bool,
+        key_runs: Vec<EditKeyRun>,
+        predecessor: Option<&InputDelivery>,
+    ) -> io::Result<InputDelivery> {
+        enqueue_encoded_edit_with_pastes(
+            &self.queue,
+            &self.pump,
+            data,
+            spans,
+            bracketed,
+            key_runs,
+            predecessor,
+        )
+    }
+}
+
 /// A producer for terminal replies. Dropping the owning [`PtyWriter`] still
 /// shuts down input even when the terminal task holds this handle.
 pub struct PtyReplyWriter {
@@ -679,6 +779,14 @@ impl PtyWriter {
         }
     }
 
+    /// Clone a non-owning input handle for rare worker-serialized transactions.
+    pub fn input_handle(&self) -> PtyInputHandle {
+        PtyInputHandle {
+            queue: self.queue.clone(),
+            pump: self.pump.clone(),
+        }
+    }
+
     #[cfg(unix)]
     pub(super) fn spawn_unix(writer: std::fs::File) -> io::Result<Self> {
         let runtime = super::runtime::io_runtime()?;
@@ -918,33 +1026,12 @@ impl PtyWriter {
 
     fn enqueue(
         &mut self,
-        mut data: Cow<'_, [u8]>,
+        data: Cow<'_, [u8]>,
         kind: InputKind,
         delivery: Option<&InputDelivery>,
-        mut reservation: Option<WriteReservation>,
+        reservation: Option<WriteReservation>,
     ) -> io::Result<InputDelivery> {
-        if delivery.is_some_and(|delivery| !delivery.belongs_to(&self.queue))
-            || reservation.as_ref().is_some_and(|reservation| {
-                !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes
-            })
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let outcome = {
-            let mut queue = self.queue.lock();
-            let reserved_bytes = reservation
-                .as_mut()
-                .map(|reservation| std::mem::take(&mut reservation.bytes));
-            queue.enqueue(&mut data, kind, &mut None, delivery, reserved_bytes)
-        };
-        match outcome? {
-            EnqueueOutcome::Deferred(delivery) => Ok(delivery),
-            EnqueueOutcome::Discarded => Ok(InputDelivery::default()),
-            EnqueueOutcome::Queued => {
-                self.pump.notify_one();
-                Ok(InputDelivery::default())
-            }
-        }
+        enqueue_input(&self.queue, &self.pump, data, kind, delivery, reservation)
     }
 
     /// Discard held user input without affecting queued protocol replies.
@@ -982,32 +1069,15 @@ impl PtyWriter {
         key_runs: Vec<EditKeyRun>,
         predecessor: Option<&InputDelivery>,
     ) -> io::Result<InputDelivery> {
-        if predecessor.is_some_and(|delivery| !delivery.belongs_to(&self.queue)) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let plan = PastePlan::new(&data, spans, bracketed, key_runs)?;
-        let required = if data.is_empty() {
-            0
-        } else {
-            WriterChunk::paste_bytes(data.capacity(), &plan)
-        };
-        let delivery = InputDelivery::held(&self.queue);
-        let paste = WriterPaste {
-            plan,
-            held: HeldInput {
-                bytes: Vec::new(),
-                delivery: delivery.clone(),
-            },
-        };
-        {
-            // On rejection, release the lock before freeing the edit and its
-            // potentially large arrays of paste spans and encoded key runs.
-            let mut queue = self.queue.lock();
-            queue.check_paste_edit(required, predecessor)?;
-            queue.push_paste(data, paste);
-        }
-        self.pump.notify_one();
-        Ok(delivery)
+        enqueue_encoded_edit_with_pastes(
+            &self.queue,
+            &self.pump,
+            data,
+            spans,
+            bracketed,
+            key_runs,
+            predecessor,
+        )
     }
 
     pub fn has_pending_paste(&self) -> bool {
@@ -1021,7 +1091,7 @@ impl PtyWriter {
         data: &[u8],
         bracketed: bool,
     ) -> io::Result<()> {
-        self.enqueue_deferred_paste(Cow::Borrowed(data), bracketed)
+        enqueue_deferred_paste(&self.queue, &self.pump, Cow::Borrowed(data), bracketed)
     }
 
     /// Like [`Self::finish_deferred_paste`], but move the prepared buffer
@@ -1031,53 +1101,7 @@ impl PtyWriter {
         data: Vec<u8>,
         bracketed: bool,
     ) -> io::Result<()> {
-        self.enqueue_deferred_paste(Cow::Owned(data), bracketed)
-    }
-
-    fn enqueue_deferred_paste(
-        &mut self,
-        mut data: Cow<'_, [u8]>,
-        bracketed: bool,
-    ) -> io::Result<()> {
-        let plan = PastePlan::new(&data, std::iter::once(0..data.len()), bracketed, Vec::new());
-        let held;
-        {
-            // The transaction ends on rejection too. Keep its buffers out of
-            // the lock's scope so they are released after unlocking.
-            let mut queue = self.queue.lock();
-            queue.check_open()?;
-            held = queue.deferred.take().unwrap_or_default();
-            let plan = plan?;
-            let required = WriterChunk::paste_bytes(retained_bytes(&data), &plan);
-            if !data.is_empty()
-                && required
-                    > queue
-                        .shared_available()
-                        .saturating_sub(held.bytes.capacity())
-            {
-                drop(queue);
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            if data.is_empty() {
-                let mut released = Cow::Owned(held.release());
-                let available = retained_bytes(&released);
-                queue.push(
-                    &mut released,
-                    InputKind::Immediate,
-                    &mut None,
-                    InputDelivery::default(),
-                    available,
-                );
-                drop(queue);
-            } else {
-                queue.push_paste(
-                    std::mem::take(&mut data).into_owned(),
-                    WriterPaste { plan, held },
-                );
-            }
-        }
-        self.pump.notify_one();
-        Ok(())
+        enqueue_deferred_paste(&self.queue, &self.pump, Cow::Owned(data), bracketed)
     }
 
     /// Cancel pending pastes and discard unsent replies. A reply batch that
@@ -1088,13 +1112,138 @@ impl PtyWriter {
         data: &[u8],
         release_bytes: usize,
     ) -> io::Result<Option<WriteReservation>> {
-        self.queue.lock().enqueue_interrupt(data, release_bytes)?;
-        self.pump.notify_one();
-        Ok((release_bytes != 0).then(|| WriteReservation {
-            queue: self.queue.clone(),
-            bytes: release_bytes,
-        }))
+        enqueue_interrupt(&self.queue, &self.pump, data, release_bytes)
     }
+}
+
+fn enqueue_input(
+    queue: &Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: &Notify,
+    mut data: Cow<'_, [u8]>,
+    kind: InputKind,
+    delivery: Option<&InputDelivery>,
+    mut reservation: Option<WriteReservation>,
+) -> io::Result<InputDelivery> {
+    if delivery.is_some_and(|delivery| !delivery.belongs_to(queue))
+        || reservation.as_ref().is_some_and(|reservation| {
+            !Arc::ptr_eq(queue, &reservation.queue) || data.len() > reservation.bytes
+        })
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let outcome = {
+        let mut guard = queue.lock();
+        let reserved_bytes = reservation
+            .as_mut()
+            .map(|reservation| std::mem::take(&mut reservation.bytes));
+        guard.enqueue(&mut data, kind, &mut None, delivery, reserved_bytes)
+    };
+    match outcome? {
+        EnqueueOutcome::Deferred(delivery) => Ok(delivery),
+        EnqueueOutcome::Discarded => Ok(InputDelivery::default()),
+        EnqueueOutcome::Queued => {
+            pump.notify_one();
+            Ok(InputDelivery::default())
+        }
+    }
+}
+
+fn enqueue_encoded_edit_with_pastes(
+    queue: &Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: &Notify,
+    data: Vec<u8>,
+    spans: impl IntoIterator<Item = Range<usize>>,
+    bracketed: bool,
+    key_runs: Vec<EditKeyRun>,
+    predecessor: Option<&InputDelivery>,
+) -> io::Result<InputDelivery> {
+    if predecessor.is_some_and(|delivery| !delivery.belongs_to(queue)) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let plan = PastePlan::new(&data, spans, bracketed, key_runs)?;
+    let required = if data.is_empty() {
+        0
+    } else {
+        WriterChunk::paste_bytes(data.capacity(), &plan)
+    };
+    let delivery = InputDelivery::held(queue);
+    let paste = WriterPaste {
+        plan,
+        held: HeldInput {
+            bytes: Vec::new(),
+            delivery: delivery.clone(),
+        },
+    };
+    {
+        // On rejection, release the lock before freeing the edit and its
+        // potentially large arrays of paste spans and encoded key runs.
+        let mut guard = queue.lock();
+        guard.check_paste_edit(required, predecessor)?;
+        guard.push_paste(data, paste);
+    }
+    pump.notify_one();
+    Ok(delivery)
+}
+
+fn enqueue_deferred_paste(
+    queue: &Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: &Notify,
+    mut data: Cow<'_, [u8]>,
+    bracketed: bool,
+) -> io::Result<()> {
+    let plan = PastePlan::new(&data, std::iter::once(0..data.len()), bracketed, Vec::new());
+    let held;
+    {
+        // The transaction ends on rejection too. Keep its buffers out of
+        // the lock's scope so they are released after unlocking.
+        let mut guard = queue.lock();
+        guard.check_open()?;
+        held = guard.deferred.take().unwrap_or_default();
+        let plan = plan?;
+        let required = WriterChunk::paste_bytes(retained_bytes(&data), &plan);
+        if !data.is_empty()
+            && required
+                > guard
+                    .shared_available()
+                    .saturating_sub(held.bytes.capacity())
+        {
+            drop(guard);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if data.is_empty() {
+            let mut released = Cow::Owned(held.release());
+            let available = retained_bytes(&released);
+            guard.push(
+                &mut released,
+                InputKind::Immediate,
+                &mut None,
+                InputDelivery::default(),
+                available,
+            );
+            drop(guard);
+        } else {
+            guard.push_paste(
+                std::mem::take(&mut data).into_owned(),
+                WriterPaste { plan, held },
+            );
+        }
+    }
+    pump.notify_one();
+    Ok(())
+}
+
+fn enqueue_interrupt(
+    queue: &Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: &Notify,
+    data: &[u8],
+    release_bytes: usize,
+) -> io::Result<Option<WriteReservation>> {
+    queue.lock().enqueue_interrupt(data, release_bytes)?;
+    pump.notify_one();
+    Ok((release_bytes != 0).then(|| WriteReservation {
+        queue: queue.clone(),
+        bytes: release_bytes,
+    }))
 }
 
 fn shutdown_input(

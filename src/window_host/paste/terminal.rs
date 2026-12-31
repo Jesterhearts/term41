@@ -13,7 +13,6 @@ use crate::window_host::PaneSession;
 use crate::window_host::PermissionDecision;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
-use crate::window_host::input::reset_viewport_and_invalidate;
 use crate::window_host::terminal_state::PASTE_TARGET_CHANGED;
 use crate::window_host::terminal_state::PasteId;
 use crate::window_host::terminal_state::PasteTerminalState;
@@ -61,16 +60,16 @@ pub(super) fn finish_kitty_paste(
 ) -> Result<(), &'static str> {
     let mut nonce = [0; 24];
     let random = getrandom::fill(&mut nonce).ok().map(|()| nonce);
-    let recipient = target
-        .foreground()
-        .map(|group| (endpoint.foreground.clone(), group));
-    let mut terminal = endpoint.terminal.lock();
-    if !endpoint.paste_target_matches(target, &terminal) || terminal.pane().modes.c1_mode != c1 {
-        return Err(PASTE_TARGET_CHANGED);
-    }
-    let bytes = terminal.kitty_paste_event(kind, formats, recipient, random);
-    drop(terminal);
-    finish_terminal_paste(endpoint, target, bytes, Some(c1))
+    commit_paste(
+        endpoint,
+        target,
+        Some(c1),
+        terminal41::PasteCommitPayload::KittyEvent {
+            kind,
+            formats,
+            nonce: random,
+        },
+    )
 }
 
 pub(super) enum TerminalPastePhase {
@@ -209,37 +208,41 @@ pub(super) fn finish_terminal_paste(
     bytes: Vec<u8>,
     framing: Option<C1Mode>,
 ) -> Result<(), &'static str> {
-    let mut terminal = endpoint.terminal.lock();
-    if !endpoint.paste_target_matches(target, &terminal)
-        || (target.bracketed() || target.paste_events()).then_some(terminal.pane().modes.c1_mode)
-            != framing
-    {
-        return Err(PASTE_TARGET_CHANGED);
+    commit_paste(
+        endpoint,
+        target,
+        framing,
+        terminal41::PasteCommitPayload::DeferredBytes(bytes),
+    )
+}
+
+fn commit_paste(
+    endpoint: &mut PaneSession,
+    target: PasteTerminalState,
+    framing: Option<C1Mode>,
+    payload: terminal41::PasteCommitPayload,
+) -> Result<(), &'static str> {
+    let committed =
+        endpoint
+            .commit_paste(target, framing, payload)
+            .map_err(|error| match error {
+                terminal41::CommitPasteError::TargetChanged
+                | terminal41::CommitPasteError::StateChanged => PASTE_TARGET_CHANGED,
+                terminal41::CommitPasteError::Empty => "Clipboard paste contained no usable text",
+                terminal41::CommitPasteError::WriteFailed => {
+                    "Could not paste: terminal input is full or closed; queued input canceled"
+                }
+            })?;
+    if let Some(prompt) = committed.prompt {
+        crate::window_host::shell_editing::invalidate_shell_submission_for_prompt(
+            &mut endpoint.shell_editor.editing,
+            &prompt,
+        );
     }
-    if bytes.is_empty()
-        || (target.bracketed()
-            && matches!(
-                bytes.as_slice(),
-                b"\x1b[200~\x1b[201~" | b"\x9b200~\x9b201~"
-            ))
-    {
-        return Err("Clipboard paste contained no usable text");
-    }
-    endpoint
-        .writer
-        .finish_deferred_paste_owned(bytes, target.bracketed() && !target.paste_events())
-        .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
-    crate::window_host::shell_editing::invalidate_shell_submission(
-        &mut endpoint.shell_editor.editing,
-        &terminal,
-    );
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
     crate::window_host::shell_editing::suspend_shell_editing_at(
         &mut endpoint.shell_editor.editing,
         target.prompt(),
     );
-    endpoint.wake_terminal();
     Ok(())
 }
 

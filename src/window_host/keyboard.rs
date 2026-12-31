@@ -12,7 +12,6 @@ use input_encoding41::legacy_control_byte;
 use input_encoding41::legacy_encode_key;
 use pty_pipe41::InputDelivery;
 use pty_pipe41::WriteReservation;
-use terminal41::Terminal;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
@@ -259,45 +258,68 @@ fn deliver_press(
     Ok(snapshot_tab)
 }
 
-fn return_to_live_view(
-    tab: ViewId,
-    terminal: &mut Terminal,
-) -> Option<ViewId> {
-    // PTY output wakes the worker independently. Only scrolling back to the
-    // live view needs a new snapshot before the application responds.
-    (terminal.scroll_viewport_down(u32::MAX) != 0).then_some(tab)
-}
-
 /// Write keyboard or IME bytes directly to the PTY without taking the terminal
-/// lock in the common path, while keeping the terminal lock across the write
-/// and local echo when ANSI local echo (`SRM`) is active so a fast child reply
-/// cannot overtake the echoed input.
-pub(super) fn write_forwarded_terminal_input<T>(
+/// lock in the common path. When ANSI local echo (`SRM`) is active, run the
+/// write and local echo atomically via `HostCommand::EchoKeyboardInput` on the
+/// worker task so a fast child reply cannot overtake or disable the echoed
+/// input.
+pub(super) fn write_forwarded_terminal_input(
     target: &mut PaneSession,
     tab_id: ViewId,
     mirror: &terminal41::InputMirror,
     bytes: &[u8],
-    write: impl FnOnce(&mut pty_pipe41::PtyWriter) -> std::io::Result<T>,
-) -> std::io::Result<(T, Option<ViewId>)> {
-    let mut local_echo_guard = mirror.local_echo.then(|| target.terminal.lock());
-    let output = write(&mut target.writer)?;
-    let prompt = local_echo_guard
-        .as_deref()
-        .map(|terminal| terminal.input_mirror().prompt);
+    write: terminal41::LocalEchoWrite,
+    ctrl_c_started: Option<Instant>,
+) -> std::io::Result<(terminal41::LocalEchoOutcome, Option<ViewId>)> {
+    if mirror.local_echo {
+        // Do not hold the perf_ctrl_c lock across a synchronous worker wait
+        // because the worker's tee_read callback also acquires it. Record any
+        // Ctrl+C hit on the worker immediately after the PTY write succeeds.
+        let on_written: Option<Box<dyn FnOnce() + Send>> = ctrl_c_started.map(|start| {
+            Box::new(move || crate::perf_ctrl_c::record_ctrl_c_hit(tab_id, start)) as _
+        });
+        let result = target.echo_keyboard_input(bytes.to_vec(), write, on_written)?;
+        super::shell_editing::accept_forwarded_shell_input_for_prompt(
+            &mut target.shell_editor.editing,
+            &result.prompt,
+            bytes,
+        );
+        return Ok((result.outcome, result.needs_snapshot.then_some(tab_id)));
+    }
+    let outcome =
+        crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || match write {
+            terminal41::LocalEchoWrite::Plain => {
+                target.writer.write(bytes)?;
+                Ok::<_, std::io::Error>(terminal41::LocalEchoOutcome::Plain)
+            }
+            terminal41::LocalEchoWrite::Tracked { reservation } => {
+                let delivery = target.writer.write_tracked(bytes)?;
+                Ok(terminal41::LocalEchoOutcome::Tracked {
+                    delivery,
+                    reservation,
+                })
+            }
+            terminal41::LocalEchoWrite::Interrupt { release_bytes } => {
+                let release = target.writer.write_interrupt(bytes, release_bytes)?;
+                Ok(terminal41::LocalEchoOutcome::Interrupt { release })
+            }
+            terminal41::LocalEchoWrite::Followup {
+                delivery,
+                has_release,
+            } => {
+                target
+                    .writer
+                    .write_followup(&delivery, bytes, has_release)?;
+                Ok::<_, std::io::Error>(terminal41::LocalEchoOutcome::Plain)
+            }
+        })?;
     super::shell_editing::accept_forwarded_shell_input_for_prompt(
         &mut target.shell_editor.editing,
-        prompt.as_ref().unwrap_or(&mirror.prompt),
+        &mirror.prompt,
         bytes,
     );
-    let snapshot_tab = if let Some(guard) = local_echo_guard.as_mut() {
-        let echoed = guard.echo_keyboard_input(bytes);
-        return_to_live_view(tab_id, guard).or(echoed.then_some(tab_id))
-    } else if mirror.viewport_offset != 0 {
-        return_to_live_view(tab_id, &mut target.terminal.lock())
-    } else {
-        None
-    };
-    Ok((output, snapshot_tab))
+    let snapshot_tab = target.reset_viewport_if_scrolled(mirror).then_some(tab_id);
+    Ok((outcome, snapshot_tab))
 }
 
 fn write_key_press(
@@ -319,17 +341,26 @@ fn write_key_press(
         None
     };
     let mirror = target.input_mirror();
-    let result = write_forwarded_terminal_input(target, tab_id, &mirror, bytes, |writer| {
-        crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
-            if interrupt {
-                let release = writer.write_interrupt(bytes, release_bytes)?;
-                Ok((InputDelivery::default(), release))
-            } else {
-                Ok((writer.write_tracked(bytes)?, reservation))
-            }
-        })
-    })
-    .map(|((delivery, reservation), snapshot_tab)| (delivery, reservation, snapshot_tab));
+    let write = if interrupt {
+        terminal41::LocalEchoWrite::Interrupt { release_bytes }
+    } else {
+        terminal41::LocalEchoWrite::Tracked { reservation }
+    };
+    let result =
+        write_forwarded_terminal_input(target, tab_id, &mirror, bytes, write, ctrl_c_started).map(
+            |(outcome, snapshot_tab)| match outcome {
+                terminal41::LocalEchoOutcome::Tracked {
+                    delivery,
+                    reservation,
+                } => (delivery, reservation, snapshot_tab),
+                terminal41::LocalEchoOutcome::Interrupt { release } => {
+                    (InputDelivery::default(), release, snapshot_tab)
+                }
+                terminal41::LocalEchoOutcome::Plain => {
+                    (InputDelivery::default(), None, snapshot_tab)
+                }
+            },
+        );
     if interrupt {
         if result.is_ok() {
             super::shell_editing::discard_interrupted_editor_paste(target);
@@ -500,16 +531,23 @@ pub(super) fn forward_recorded_repeat(
     };
     let delivery = forwarded.delivery.clone();
     let has_release = forwarded.release.is_some();
-    let snapshot_tab =
-        match write_forwarded_terminal_input(target, tab_id, &mirror, &bytes, |writer| {
-            writer.write_followup(&delivery, &bytes, has_release)
-        }) {
-            Ok(((), snapshot_tab)) => snapshot_tab,
-            Err(error) => {
-                host.show_pty_write_error(error, PtyWriteKind::Input);
-                return;
-            }
-        };
+    let snapshot_tab = match write_forwarded_terminal_input(
+        target,
+        tab_id,
+        &mirror,
+        &bytes,
+        terminal41::LocalEchoWrite::Followup {
+            delivery,
+            has_release,
+        },
+        None,
+    ) {
+        Ok((_, snapshot_tab)) => snapshot_tab,
+        Err(error) => {
+            host.show_pty_write_error(error, PtyWriteKind::Input);
+            return;
+        }
+    };
     host.redraw_after_forwarded_key(snapshot_tab);
 }
 
@@ -710,18 +748,26 @@ mod tests {
         );
         assert_eq!(encode(&term, i, ModifiersState::ALT), b"\x1bi");
     }
+    #[cfg(unix)]
     #[test]
     fn forwarded_key_requests_a_snapshot_only_when_leaving_scrollback() {
-        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         for _ in 0..50 {
             term.process(b"line\r\n");
         }
-        assert_eq!(return_to_live_view(tab, &mut term.inner), None);
-        assert_eq!(term.inner.scroll_viewport_up(12), 12);
-        assert_eq!(return_to_live_view(tab, &mut term.inner), Some(tab));
-        assert_eq!(term.inner.viewport_offset(), 0);
-        assert_eq!(return_to_live_view(tab, &mut term.inner), None);
+        let mut fx = super::super::test_support::HostFixture::echo(term.inner);
+        let tab = fx.tab;
+        let endpoint = fx.host.input.endpoints.get_mut(&tab).unwrap();
+        let mirror = endpoint.input_mirror();
+        assert!(!endpoint.reset_viewport_if_scrolled(&mirror));
+
+        endpoint.scroll_lines(-12);
+        let mirror = endpoint.input_mirror();
+        assert_eq!(mirror.viewport_offset, 12);
+        assert!(endpoint.reset_viewport_if_scrolled(&mirror));
+        let mirror = endpoint.input_mirror();
+        assert_eq!(mirror.viewport_offset, 0);
+        assert!(!endpoint.reset_viewport_if_scrolled(&mirror));
     }
 
     #[cfg(unix)]

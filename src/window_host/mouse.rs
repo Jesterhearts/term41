@@ -2892,13 +2892,6 @@ mod displayed_selection_tests {
         handle_cursor_moved(&mut host, 40.0, f64::from(bar_h + 40), false);
         super::handle_mouse_wheel(&mut host, 0.0, 2.0, false);
         assert_eq!(host.input.active_tab, Some(right));
-        assert!(
-            host.input.endpoints[&left]
-                .terminal
-                .lock()
-                .viewport_offset()
-                > 0
-        );
         let deadline = Instant::now() + timeout;
         while host.input.endpoints[&left]
             .snapshot_output
@@ -2914,6 +2907,13 @@ mod displayed_selection_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(
+            host.input.endpoints[&left]
+                .terminal
+                .lock()
+                .viewport_offset()
+                > 0
+        );
     }
 
     #[cfg(unix)]

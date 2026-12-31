@@ -10,6 +10,12 @@ mod disabled {
         write()
     }
 
+    pub(crate) fn record_ctrl_c_hit(
+        _tab_id: ViewId,
+        _start: std::time::Instant,
+    ) {
+    }
+
     pub(crate) fn observe_pty_output(
         _tab_id: ViewId,
         _bytes: &[u8],
@@ -169,6 +175,27 @@ mod enabled {
         let expires = start + ECHO_TIMEOUT;
         perf.next_expiry = Some(perf.next_expiry.map_or(expires, |at| at.min(expires)));
         Ok(result)
+    }
+
+    /// Record an accepted Ctrl+C write directly from the tab's terminal worker
+    /// before that worker reads any subsequent PTY echo.
+    pub(crate) fn record_ctrl_c_hit(
+        tab_id: ViewId,
+        start: Instant,
+    ) {
+        let mut perf = CTRL_C_HITS.lock();
+        let entry = perf.tabs.entry(tab_id);
+        if matches!(entry, Entry::Vacant(_)) {
+            ACTIVE_TABS.fetch_add(1, Ordering::Relaxed);
+        }
+        let tab = entry.or_default();
+        tab.expire_hits(Instant::now());
+        if tab.pending_hits.len() == MAX_PENDING_HITS {
+            tab.pending_hits.pop_front();
+        }
+        tab.pending_hits.push_back(start);
+        let expires = start + ECHO_TIMEOUT;
+        perf.next_expiry = Some(perf.next_expiry.map_or(expires, |at| at.min(expires)));
     }
 
     pub(crate) fn observe_pty_output(

@@ -508,9 +508,9 @@ fn drain_host_commands(
             PopHostCommand::Command(command) => command,
         };
         executed += 1;
-        let offload = {
+        let outcome = {
             let mut terminal = io.terminal.lock();
-            let offload = execute_host_command(
+            let outcome = execute_host_command(
                 &mut terminal,
                 io.pty_resize.as_ref(),
                 io.name,
@@ -522,9 +522,12 @@ fn drain_host_commands(
             effects.extend_in_pty_order(report_effects, &mut terminal.pane.pending_clipboard_read);
             io.input_mirror_publisher.publish(&terminal);
             parking_lot::MutexGuard::unlock_fair(terminal);
-            offload
+            outcome
         };
-        if let Some(HostKittyFileOffload { job, slot }) = offload {
+        if let Some(reply) = outcome.reply {
+            reply.deliver();
+        }
+        if let Some(HostKittyFileOffload { job, slot }) = outcome.offload {
             state.in_flight_offload = Some(InFlightOffload::spawn(
                 Box::new(crate::offload::OffloadJob::KittyFrameRender(job)),
                 Arc::clone(control.stop),

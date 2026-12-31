@@ -302,7 +302,7 @@ fn cancel_pending_paste(
         }
         PendingPasteInput::Editor { actions, .. } => !actions.is_empty(),
         PendingPasteInput::Search(keys) => {
-            replay_search_keys(&mut endpoint.terminal.lock(), keys);
+            replay_search_keys(endpoint, keys);
             false
         }
     }
