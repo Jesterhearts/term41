@@ -146,6 +146,7 @@ limits, and security defaults.
 | Mouse pointer shapes (`OSC 22`)          | Yes     | Yes     | Yes     | Partial | No      | No        | Yes  | No      |
 | Clipboard access (`OSC 52`)              | Opt-in  | Partial | Partial | Opt-in  | Partial | Partial   | Yes  | Partial |
 | Rich MIME clipboard & paste (`OSC 5522`) | Partial | Yes     | Yes     | No      | No      | No        | No   | No      |
+| Kitty drag and drop (`OSC 72`, DnD)      | No      | Partial | Yes     | Yes     | No      | No        | No   | No      |
 
 ### Notes
 
@@ -159,31 +160,37 @@ limits, and security defaults.
 - **Kitty clipboard (`OSC 5522`):** term41 supports MIME target queries, multi-format reads and
   writes, and `CSI ? 5522 h` paste events under its `OSC 52` security policy, subject to native
   platform clipboard limits.
+- **Drag and drop (`OSC 72`, DnD):** Kitty and iTerm2 implement the Kitty drag-and-drop protocol for
+  incoming drops and outgoing drags in terminal apps, including in-band transfers over SSH. Ghostty
+  1.4 parses `OSC 72` in its VT layer without implementing native drag-and-drop handling.
 
 ## Shell Integration, Status, and Modern Extensions
 
-| Feature                                        | term41  | Ghostty | Kitty  | iTerm2  | WezTerm | Alacritty | Foot    | WinTerm |
-| ---------------------------------------------- | ------- | ------- | ------ | ------- | ------- | --------- | ------- | ------- |
-| Semantic prompts (`OSC 133`)                   | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Yes     |
-| VS Code shell integration (`OSC 633`)          | Partial | No      | No     | No      | No      | No        | No      | Yes     |
-| Automatic shell hook injection                 | Opt-in  | Yes     | Yes    | Opt-in  | No      | No        | No      | No      |
-| Prompt exit-status gutter / marks              | Yes     | No      | No     | Yes     | No      | No        | No      | Yes     |
-| Command finish notifications                   | Yes     | Opt-in  | Opt-in | Yes     | No      | No        | No      | No      |
-| Current working directory (`OSC 7`)            | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Yes     |
-| Synchronized output (`DECSET 2026`)            | Yes     | Yes     | Yes    | Yes     | Yes     | Yes       | Yes     | Yes     |
-| Grapheme cluster mode (`DECSET 2027`)          | Yes     | Yes     | No     | No      | Yes     | No        | Yes     | Yes     |
-| Color scheme reports (`DECSET 2031`)           | Yes     | Yes     | Yes    | Yes     | No      | No        | Yes     | No      |
-| In-band resize (`DECSET 2048`)                 | Yes     | Yes     | Yes    | Yes     | No      | No        | Yes     | No      |
-| Terminal visibility reports (`DECSET 2033`)    | Yes     | Yes     | No     | No      | No      | No        | Yes     | No      |
-| Progress indicators (`OSC 9;4`)                | Yes     | Yes     | Yes    | Yes     | Yes     | No        | No      | Yes     |
-| Program status (`OSC 7501`)                    | Yes     | No      | No     | No      | No      | No        | No      | No      |
-| Host desktop notifications (`OSC 9/99/777`)    | Opt-in  | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Opt-in  |
-| Dynamic colors (`OSC 4/10/11/12`)              | Yes     | Yes     | Yes    | Yes     | Yes     | Yes       | Yes     | Yes     |
-| Kitty color protocol (`OSC 21`)                | Yes     | Yes     | Yes    | No      | No      | No        | No      | No      |
-| Color stack (`OSC 30001/30101` / `CSI # P/Q`)  | Yes     | No      | Yes    | Partial | No      | No        | Partial | No      |
-| File transfers (`OSC 1337` / `OSC 5113`)       | Partial | No      | Yes    | Yes     | No      | No        | No      | No      |
-| Bookmarks (`SetMark`) & user vars (`OSC 1337`) | Yes     | No      | No     | Yes     | Partial | No        | No      | No      |
-| `XTGETTCAP` capability queries                 | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | No      |
+| Feature                                           | term41  | Ghostty | Kitty  | iTerm2  | WezTerm | Alacritty | Foot    | WinTerm |
+| ------------------------------------------------- | ------- | ------- | ------ | ------- | ------- | --------- | ------- | ------- |
+| Semantic prompts (`OSC 133`)                      | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Yes     |
+| VS Code shell integration (`OSC 633`)             | Partial | No      | No     | No      | No      | No        | No      | Yes     |
+| Automatic shell hook injection                    | Opt-in  | Yes     | Yes    | Opt-in  | No      | No        | No      | No      |
+| Prompt exit-status gutter / marks                 | Yes     | No      | No     | Yes     | No      | No        | No      | Yes     |
+| Command finish notifications                      | Yes     | Opt-in  | Opt-in | Yes     | No      | No        | No      | No      |
+| Current working directory (`OSC 7`)               | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Yes     |
+| Hierarchical context signalling (`OSC 3008`, HCS) | No      | Partial | No     | No      | No      | No        | No      | No      |
+| Synchronized output (`DECSET 2026`)               | Yes     | Yes     | Yes    | Yes     | Yes     | Yes       | Yes     | Yes     |
+| Grapheme cluster mode (`DECSET 2027`)             | Yes     | Yes     | No     | No      | Yes     | No        | Yes     | Yes     |
+| Color scheme reports (`DECSET 2031`)              | Yes     | Yes     | Yes    | Yes     | No      | No        | Yes     | No      |
+| In-band resize (`DECSET 2048`)                    | Yes     | Yes     | Yes    | Yes     | No      | No        | Yes     | No      |
+| Terminal visibility reports (`DECSET 2033`)       | Yes     | Yes     | No     | No      | No      | No        | Yes     | No      |
+| Progress indicators (`OSC 9;4`)                   | Yes     | Yes     | Yes    | Yes     | Yes     | No        | No      | Yes     |
+| Program status (`OSC 7501`)                       | Yes     | No      | No     | No      | No      | No        | No      | No      |
+| Program resume (`OSC 7577`)                       | No      | No      | No     | No      | No      | No        | No      | No      |
+| Host desktop notifications (`OSC 9/99/777`)       | Opt-in  | Yes     | Yes    | Yes     | Yes     | No        | Yes     | Opt-in  |
+| Dynamic colors (`OSC 4/10/11/12`)                 | Yes     | Yes     | Yes    | Yes     | Yes     | Yes       | Yes     | Yes     |
+| Kitty color protocol (`OSC 21`)                   | Yes     | Yes     | Yes    | No      | No      | No        | No      | No      |
+| Color stack (`OSC 30001/30101` / `CSI # P/Q`)     | Yes     | No      | Yes    | Partial | No      | No        | Partial | No      |
+| File transfers (`OSC 1337` / `OSC 5113`)          | Partial | No      | Yes    | Yes     | No      | No        | No      | No      |
+| Bookmarks (`SetMark`) & user vars (`OSC 1337`)    | Yes     | No      | No     | Yes     | Partial | No        | No      | No      |
+| `XTGETTCAP` capability queries                    | Yes     | Yes     | Yes    | Yes     | Yes     | No        | Yes     | No      |
+| Cell alternative text (`OSC 3120`, CAT)           | No      | No      | No     | No      | No      | No        | No      | No      |
 
 ### Notes
 
@@ -211,6 +218,16 @@ limits, and security defaults.
   intentionally omits host-initiated uploads and silent saves. Kitty supports full `OSC 5113`
   transfers; iTerm2 supports `OSC 1337` uploads and downloads.
 - **Bookmarks and user vars:** WezTerm supports `OSC 1337;SetUserVar` but not `SetMark`.
+- **Hierarchical context signalling (`OSC 3008`, HCS):** UAPI.15 context markers emitted by systemd
+  tools for nested shells, privilege elevation, containers, and remote sessions. Ghostty parses
+  `OSC 3008` in its VT layer without app-level UI integration. Kitty explicitly ignores `OSC 3008`.
+- **Program resume (`OSC 7577`):** Lets interactive programs register token-authenticated
+  (`OSC7577_TOKEN`) resume commands so a terminal can relaunch them after a restart. None of the
+  compared terminals implement it yet; Ghostty explicitly strips inherited `OSC7577_TOKEN` variables
+  from child environments so programs do not assume support.
+- **Cell alternative text (`OSC 3120`, CAT):** Draft accessibility protocol for attaching UTF-8
+  alternative text to terminal cells (for graphics, inline images, and text diagrams) so screen
+  readers can describe them. None of the compared terminals implement it yet.
 
 ## DEC / VT Compatibility
 

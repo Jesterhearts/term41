@@ -79,22 +79,23 @@ separate [browser demo](web41/) runs local examples and supports mouse selection
 
 ### Kitty Protocols
 
-| Area                                           | Status    | Notes                                                                                                                        |
-| ---------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Kitty file transfer (OSC 5113)                 | Partial   | Regular files and directory archives use the iTerm2 approval and save dialog. No uploads or automatic extraction.            |
-| Kitty keyboard protocol                        | Supported | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
-| Kitty graphics direct payloads                 | Supported | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
-| Kitty graphics file payloads (`t=f`)           | Supported | File media with byte range support, subject to the file access policy.                                                       |
-| Kitty graphics placement model                 | Supported | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
-| Kitty graphics Unicode placeholders            | Supported | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
-| Kitty graphics animation actions               | Supported | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
-| Kitty text sizing protocol                     | Supported | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
-| Kitty graphics shared memory (`t=s`)           | Opt-in    | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
-| Kitty graphics temporary-file payloads (`t=t`) | Opt-in    | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
-| Kitty clipboard (OSC 5522)                     | Partial   | MIME queries, multiple formats, chunked transfers and paste events. Uses the OSC 52 permissions.                             |
-| Kitty mouse pointer shapes                     | Supported | OSC 22 supports assignment, push, pop and queries. Each screen holds up to 16 shapes.                                        |
-| Kitty color control (OSC 21)                   | Supported | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
-| Kitty color stack (OSC 30001/30101)            | Supported | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
+| Area                                           | Status      | Notes                                                                                                                        |
+| ---------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Kitty file transfer (OSC 5113)                 | Partial     | Regular files and directory archives use the iTerm2 approval and save dialog. No uploads or automatic extraction.            |
+| Kitty keyboard protocol                        | Supported   | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
+| Kitty graphics direct payloads                 | Supported   | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
+| Kitty graphics file payloads (`t=f`)           | Supported   | File media with byte range support, subject to the file access policy.                                                       |
+| Kitty graphics placement model                 | Supported   | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
+| Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
+| Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
+| Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
+| Kitty graphics shared memory (`t=s`)           | Opt-in      | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
+| Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
+| Kitty clipboard (OSC 5522)                     | Partial     | MIME queries, multiple formats, chunked transfers and paste events. Uses the OSC 52 permissions.                             |
+| Kitty mouse pointer shapes                     | Supported   | OSC 22 supports assignment, push, pop and queries. Each screen holds up to 16 shapes.                                        |
+| Kitty color control (OSC 21)                   | Supported   | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
+| Kitty color stack (OSC 30001/30101)            | Supported   | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
+| Kitty drag and drop (OSC 72, DnD)              | Unsupported | Bidirectional `OSC 72` drag-and-drop protocol for files, text, and binary data in terminal apps.                             |
 
 OSC 21 accepts up to 64 KiB and processes the first 1024 fields in order. For example,
 `printf '\e]21;transparent_background_color1=#ff0000@0.5\e\\'` makes red cell backgrounds half
@@ -167,36 +168,38 @@ the same session.
 
 ### Other Modern Extensions
 
-| Area                                           | Status      | Notes                                                                                             |
-| ---------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------- |
-| OSC 0 / OSC 1 / OSC 2 titles                   | Supported   | OSC 1 stores the icon name, OSC 2 sets the window title, and OSC 0 sets both.                     |
-| OSC 4 / OSC 10 / OSC 11 / OSC 12 colors        | Supported   | Indexed, default, and cursor color queries, updates, and xterm-compatible resets.                 |
-| OSC 7 current directory                        | Supported   | Stored as untrusted metadata.                                                                     |
-| OSC 8 hyperlinks                               | Supported   | Hyperlinks attach to terminal cells.                                                              |
-| OSC 52 clipboard                               | Supported   | Read/write requests are policy-gated and default to asking.                                       |
-| Bracketed paste                                | Supported   | xterm-compatible paste wrapping.                                                                  |
-| Focus reporting                                | Supported   | Standard focus in/out reporting.                                                                  |
-| Visibility reports                             | Supported   | `CSI ? 998 n` queries tab visibility; mode `?2033` subscribes to changes.                         |
-| xterm mouse protocols                          | Supported   | Legacy, UTF-8, SGR, URXVT, and SGR-Pixels (`?1016`) encodings.                                    |
-| Shift-modified mouse events (`XTSHIFTESCAPE`)  | Supported   | `CSI > 1 s` requests Shift clicks, drags, and wheel events when `allow_shift_escape` permits it.  |
-| xterm `modifyOtherKeys`                        | Supported   | Levels 0, 1, and 2 in legacy keyboard mode. Kitty encoding takes priority.                        |
-| Reverse wrap (`?45`, `?1045`)                  | Supported   | With autowrap on, `?45` crosses soft breaks. `?1045` also crosses hard breaks.                    |
-| Window and cell size reports                   | Supported   | `CSI 18 t` reports the grid. `CSI 19 t` reports monitor capacity in cells when available.         |
-| XTVERSION-style reports                        | Supported   | Coarse terminal version reporting.                                                                |
-| Synchronized output (`DECSET 2026`)            | Supported   | Buffered painting during synchronized update windows.                                             |
-| Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering with deterministic cell widths.                     |
-| In-band resize (`DECSET 2048`)                 | Supported   | Reports the main text area in cells and pixels on enable and resize.                              |
-| OSC 133 shell integration                      | Supported   | Prompt, command, output, and exit-status marks.                                                   |
-| OSC 633 shell integration                      | Supported   | VS Code-compatible safe subset mapped into the prompt model.                                      |
-| Policy-filtered capability reporting           | Supported   | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |
-| Light/dark mode reports                        | Supported   | `CSI ? 996 n` queries the preference; mode `?2031` subscribes to configured palette changes.      |
-| Progress and program status                    | Supported   | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                       |
-| Host-triggered desktop notifications           | Opt-in      | OSC 9, 99 and 777 require `security.features.notifications = true`.                               |
-| Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
-| Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
-| Rich non-text clipboard data                   | Partial     | Multiple MIME types, subject to native clipboard limits.                                          |
-| Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
-| Glyph Protocol                                 | Partial     | APC `25a1`: negotiate, query, register and clear `glyf`, `colrv0` and `colrv1` glyphs.            |
+| Area                                            | Status      | Notes                                                                                                           |
+| ----------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------- |
+| OSC 0 / OSC 1 / OSC 2 titles                    | Supported   | OSC 1 stores the icon name, OSC 2 sets the window title, and OSC 0 sets both.                                   |
+| OSC 4 / OSC 10 / OSC 11 / OSC 12 colors         | Supported   | Indexed, default, and cursor color queries, updates, and xterm-compatible resets.                               |
+| OSC 7 current directory                         | Supported   | Stored as untrusted metadata.                                                                                   |
+| OSC 8 hyperlinks                                | Supported   | Hyperlinks attach to terminal cells.                                                                            |
+| OSC 52 clipboard                                | Supported   | Read/write requests are policy-gated and default to asking.                                                     |
+| Bracketed paste                                 | Supported   | xterm-compatible paste wrapping.                                                                                |
+| Focus reporting                                 | Supported   | Standard focus in/out reporting.                                                                                |
+| Visibility reports                              | Supported   | `CSI ? 998 n` queries tab visibility; mode `?2033` subscribes to changes.                                       |
+| xterm mouse protocols                           | Supported   | Legacy, UTF-8, SGR, URXVT, and SGR-Pixels (`?1016`) encodings.                                                  |
+| Shift-modified mouse events (`XTSHIFTESCAPE`)   | Supported   | `CSI > 1 s` requests Shift clicks, drags, and wheel events when `allow_shift_escape` permits it.                |
+| xterm `modifyOtherKeys`                         | Supported   | Levels 0, 1, and 2 in legacy keyboard mode. Kitty encoding takes priority.                                      |
+| Reverse wrap (`?45`, `?1045`)                   | Supported   | With autowrap on, `?45` crosses soft breaks. `?1045` also crosses hard breaks.                                  |
+| Window and cell size reports                    | Supported   | `CSI 18 t` reports the grid. `CSI 19 t` reports monitor capacity in cells when available.                       |
+| XTVERSION-style reports                         | Supported   | Coarse terminal version reporting.                                                                              |
+| Synchronized output (`DECSET 2026`)             | Supported   | Buffered painting during synchronized update windows.                                                           |
+| Grapheme mode (`DECSET 2027`)                   | Supported   | Apps can opt into Unicode grapheme clustering with deterministic cell widths.                                   |
+| In-band resize (`DECSET 2048`)                  | Supported   | Reports the main text area in cells and pixels on enable and resize.                                            |
+| OSC 133 shell integration                       | Supported   | Prompt, command, output, and exit-status marks.                                                                 |
+| OSC 633 shell integration                       | Supported   | VS Code-compatible safe subset mapped into the prompt model.                                                    |
+| Policy-filtered capability reporting            | Supported   | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities.               |
+| Light/dark mode reports                         | Supported   | `CSI ? 996 n` queries the preference; mode `?2031` subscribes to configured palette changes.                    |
+| Progress and program status                     | Supported   | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                                     |
+| Host-triggered desktop notifications            | Opt-in      | OSC 9, 99 and 777 require `security.features.notifications = true`.                                             |
+| Host-driven tabs/windows/panes/session routing  | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                              |
+| Arbitrary region styling extensions             | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                              |
+| Rich non-text clipboard data                    | Partial     | Multiple MIME types, subject to native clipboard limits.                                                        |
+| Hierarchical context signalling (OSC 3008, HCS) | Unsupported | `UAPI.15` (`OSC 3008`) nested shell, privilege, container, and remote context markers emitted by systemd tools. |
+| Program resume (OSC 7577)                       | Unsupported | `OSC 7577` lets programs register token-authenticated (`OSC7577_TOKEN`) resume commands for terminal restarts.  |
+| Cell alternative text (OSC 3120, CAT)           | Unsupported | Draft `OSC 3120` accessibility protocol for attaching UTF-8 alt text to cells for graphics and diagrams.        |
+| Glyph Protocol                                  | Partial     | APC `25a1`: negotiate, query, register and clear `glyf`, `colrv0` and `colrv1` glyphs.                          |
 
 [Visibility reports](https://rockorager.dev/misc/visibility-reports/) use `CSI ? 999 ; 2 n` for a
 hidden tab and `CSI ? 999 ; 1 n` for a potentially visible tab. Background tabs are hidden. The
