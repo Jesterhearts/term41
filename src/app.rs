@@ -38,6 +38,7 @@ use crate::window_host::TabId;
 use crate::window_host::TabMessage;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
+#[cfg(any(test, feature = "hardware-accelerated"))]
 use crate::window_host::WindowMessage;
 
 mod launch;
@@ -112,6 +113,16 @@ impl CapturedWindowEvent {
             host.set_lock_keys(keys);
         }
         host.handle_window_event(self.event, overlapping_bar);
+    }
+
+    fn deliver_startup_state(
+        self,
+        host: &mut WindowHost,
+    ) {
+        if let Some(keys) = self.lock_keys {
+            host.set_lock_keys(keys);
+        }
+        host.apply_startup_state_event(self.event);
     }
 }
 
@@ -801,16 +812,10 @@ impl AppHost {
         for event in input.events {
             self.dispatch_window_event(event_loop, id, event, WindowEventSource::StartupReplay);
         }
-        if input.canceled_input
+        if let Some(active) = input.canceled_preedit_active
             && let Some(host) = self.window_table.get_mut(address)
         {
-            if let Some(active) = input.canceled_preedit_active {
-                host.cancel_startup_preedit(active);
-            }
-            let _ = host.handle_message(WindowMessage::ShowToast(
-                "Startup input was canceled because the buffer filled. Please type it again."
-                    .into(),
-            ));
+            host.cancel_startup_preedit(active);
         }
     }
 
@@ -1153,6 +1158,10 @@ impl AppHost {
         }
         let moved = matches!(event.event, WindowEvent::CursorMoved { .. });
         let host = self.window_table.by_id_mut(id).unwrap();
+        if source == WindowEventSource::StartupReplay {
+            event.deliver_startup_state(host);
+            return;
+        }
         event.deliver(host, overlapping_bar.is_some());
         #[cfg(target_os = "linux")]
         if moved {

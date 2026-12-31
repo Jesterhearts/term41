@@ -640,7 +640,6 @@ pub(crate) struct WindowHostInit {
     pub(crate) session: super::session::WindowSessionInit,
     pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
     pub(crate) active_tab: Option<ViewId>,
-    pub(crate) transferring_tab: Option<TabId>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
     pub(crate) launch_umask: Option<u16>,
     pub(crate) history_writer: SharedHistoryWriter,
@@ -664,10 +663,7 @@ impl WindowHost {
                 job_monitor: Default::default(),
                 reset_job_watches: false,
                 pending_tab_focus: None,
-                new_tab_input: init.transferring_tab.map(|tab| NewTabInput {
-                    transferring_tab: Some(tab),
-                    ..Default::default()
-                }),
+                new_tab_input: None,
                 endpoints: init.endpoints,
                 closing_tabs: Default::default(),
                 active_tab: init.active_tab,
@@ -729,7 +725,6 @@ impl InputRuntime {
 pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
-    pub(crate) transferring_tab: Option<TabId>,
     pub(crate) preedit: Option<PendingPreedit>,
 }
 

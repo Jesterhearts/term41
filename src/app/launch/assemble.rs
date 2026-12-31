@@ -186,7 +186,6 @@ pub(in crate::app) fn assemble_window(
         },
         endpoints,
         active_tab,
-        transferring_tab: active_tab.is_none().then_some(tab_id),
         launch_environment: environment,
         launch_umask: umask,
         history_writer,

@@ -334,12 +334,100 @@ impl WindowHost {
         self.handle_window_event_with_preedit(event, over_another_bar, None);
     }
 
+    /// Apply a retained startup window-manager state event without sending
+    /// keyboard, focus, DEC modifier, or pointer reports to the PTY even if
+    /// the first software frame already painted during window assembly.
+    pub(crate) fn apply_startup_state_event(
+        &mut self,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::Focused(focused) => {
+                if self.input.window_focused != focused {
+                    self.invalidate_ime_cursor_area();
+                }
+                sync_window_visibility(self);
+                if !focused {
+                    self.keyboard.modifiers = Default::default();
+                    self.keyboard.physical_modifiers = PhysicalModifierState::default();
+                }
+                self.input.window_focused = focused;
+                self.input.reset_job_watches |= focused;
+                if focused {
+                    self.sync_backdrop_size();
+                    if self.is_launch_presented() && self.mouse.position_known {
+                        super::mouse::refresh_pointer_hover(self);
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.keyboard.modifiers = mods.state();
+                if self.is_launch_presented() {
+                    super::input::sync_url_hover_modifiers(self);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse.pos = (position.x, position.y);
+                self.mouse.position_known = true;
+                if self.is_launch_presented() {
+                    super::mouse::refresh_pointer_hover(self);
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse.position_known = false;
+                if self.is_launch_presented() {
+                    self.reset_transient_interaction(InteractionResetScope::CursorLeft);
+                    self.mouse.hovered_pane = None;
+                    self.notify_interaction_changed();
+                }
+            }
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Ime(winit::event::Ime::Preedit(..) | winit::event::Ime::Commit(_)) => {}
+            other => self.handle_window_event_with_preedit(other, false, None),
+        }
+    }
+
     pub(super) fn handle_window_event_with_preedit(
         &mut self,
         event: WindowEvent,
         over_another_bar: bool,
         queued_preedit: Option<bool>,
     ) {
+        if !self.is_launch_presented() {
+            // Intentional policy: drop user input until the first frame is
+            // presented so keys, IME text, clicks, and scrolling cannot target
+            // an unpainted surface. Window-manager state events update local
+            // state without writing terminal reports to the PTY.
+            match event {
+                WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. } => return,
+                WindowEvent::Focused(_)
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorLeft { .. } => {
+                    self.apply_startup_state_event(event);
+                    return;
+                }
+                WindowEvent::Ime(winit::event::Ime::Preedit(text, _)) => {
+                    if !text.is_empty() {
+                        self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+                        self.keyboard.ime_preedit_active = true;
+                    } else {
+                        self.keyboard.ime_preedit_active = false;
+                    }
+                    return;
+                }
+                WindowEvent::Ime(winit::event::Ime::Commit(_)) => {
+                    self.keyboard.ime_owner = None;
+                    self.keyboard.ime_preedit_active = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event {
             let prev_effective = self.keyboard.effective_modifiers();
             sync_modifier_key_from_keyboard_event(
@@ -535,6 +623,10 @@ impl WindowHost {
             }
 
             WindowEvent::CursorLeft { .. } => {
+                if !self.is_launch_presented() {
+                    self.mouse.position_known = false;
+                    return;
+                }
                 self.reset_transient_interaction(InteractionResetScope::CursorLeft);
                 let hovered = self.mouse.hovered_pane.take();
                 if let Some(tab) = hovered {

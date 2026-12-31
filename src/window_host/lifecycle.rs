@@ -98,8 +98,15 @@ impl WindowHost {
         if self.session.should_exit {
             return;
         }
+        let was_presented = self.startup.launch_presented;
         self.startup.launch_presented = true;
         self.session.awaiting_transfer_presentation = false;
+        if !was_presented {
+            super::input::sync_url_hover_modifiers(self);
+            if self.mouse.position_known {
+                super::mouse::refresh_pointer_hover(self);
+            }
+        }
         self.drain_child_exit_notifications();
     }
 

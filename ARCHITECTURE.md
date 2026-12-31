@@ -281,11 +281,13 @@ backends.
 
 1. **Immediate software presentation:** When a window opens, `AppHost` creates a software
    `StartupPresenter` (`renderer-sw41`) using the embedded Fairfax HD font (so font discovery never
-   blocks first paint) and paints immediately on the UI thread. Keyboard and IME events arriving
-   before the PTY session finishes spawning are buffered in `StartupInput` up to a bounded event and
-   byte limit and replayed in order; if that buffer overflows, `StartupInput` cancels all buffered
-   typing and retains only window-state events so partial key or IME sequences cannot change
-   meaning.
+   blocks first paint) and paints immediately on the UI thread. Before the first frame is presented,
+   `StartupInput` and `WindowHost` intentionally drop user input (`KeyboardInput`, `MouseInput`,
+   `MouseWheel`, and `Ime::Preedit`/`Ime::Commit`) and cancel any IME composition started before
+   first paint so pre-presentation typing cannot target an unpainted surface. Only the latest
+   window-manager state per category (focus, modifiers, cursor position, occlusion, IME enabled
+   state, and session-setup resize/scale changes) is coalesced and applied without sending terminal
+   reports to the PTY.
 1. **Background initialization and process-wide `SharedGpu`:** Simultaneously, `font41` discovers
    configured system fonts on a background thread, and (when `hardware-accelerated` is enabled) the
    window's `renderer` thread starts `Renderer::prepare` on a `gpu-prepare` thread bounded by

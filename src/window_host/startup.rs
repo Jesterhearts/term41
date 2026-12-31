@@ -270,15 +270,15 @@ pub(crate) fn present_startup_frame(
         inactive_dim: inactive_pane_dim,
     };
     let delay = presenter.present_split_frame(window, split, chrome, &frame.interaction.overlays);
-    let was_presented = host.startup.launch_presented;
+    let mut launch_presented = host.startup.launch_presented;
     commit_window_frame(
         frame.into_pending(tab_bar),
         delay.is_ok(),
         &host.render.input_state,
-        &mut host.startup.launch_presented,
+        &mut launch_presented,
         &host.render.event_proxy,
     );
-    if !was_presented && host.startup.launch_presented {
+    if !host.startup.launch_presented && launch_presented {
         host.mark_launch_presented();
     }
     finish_software_presentation(&mut host.startup, window, delay)

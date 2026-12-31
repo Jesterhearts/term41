@@ -234,114 +234,110 @@ fn buffered_input_replays_each_lock_key_snapshot() {
 }
 
 #[test]
-fn startup_coalesces_only_consecutive_cursor_moves() {
+fn startup_keeps_latest_window_state_and_drops_user_input() {
     use winit::dpi::PhysicalPosition;
     use winit::event::DeviceId;
-    #[cfg(test)]
-    use winit::event::Ime;
+    use winit::event::ElementState;
+    use winit::event::MouseButton;
+    use winit::event::MouseScrollDelta;
+    use winit::event::TouchPhase;
     use winit::keyboard::ModifiersState;
 
     let device_id = DeviceId::dummy();
-    let move_to = |x| WindowEvent::CursorMoved {
-        device_id,
-        position: PhysicalPosition::new(x, 40.0),
-    };
-    let events = [
-        move_to(1.0),
-        move_to(2.0),
-        WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
-        move_to(3.0),
-        move_to(4.0),
-        WindowEvent::Ime(Ime::Commit("x".into())),
-        move_to(5.0),
-        move_to(6.0),
-        WindowEvent::CursorLeft { device_id },
-        move_to(7.0),
-        WindowEvent::Resized(PhysicalSize::new(800, 600)),
-        move_to(8.0),
-        move_to(9.0),
-        WindowEvent::CursorLeft { device_id },
-    ];
     let mut input = StartupInput::default();
-    for event in events {
-        let replay = can_replay_startup_input(&event);
-        input.record(CapturedWindowEvent::capture(event, |_| None), replay);
-    }
-    let (mut host, _) = crate::window_host::headless_host();
-    let replayed: Vec<_> = input
-        .events
-        .into_iter()
-        .map(|event| {
-            event.deliver(&mut host, false);
-            (
-                host.mouse_pos().0,
-                host.mouse.position_known,
-                host.keyboard_modifiers(),
-            )
-        })
-        .collect();
-    let ctrl = ModifiersState::CONTROL;
-    assert_eq!(
-        replayed,
-        [
-            (2.0, true, ModifiersState::empty()),
-            (2.0, true, ctrl),
-            (4.0, true, ctrl),
-            (4.0, true, ctrl),
-            (6.0, true, ctrl),
-            (6.0, false, ctrl),
-            (7.0, true, ctrl),
-            (9.0, true, ctrl),
-            (9.0, false, ctrl),
-        ]
-    );
-}
+    let record = |input: &mut StartupInput, event, track_layout| {
+        input.record(CapturedWindowEvent::capture(event, |_| None), track_layout);
+    };
 
-#[test]
-fn startup_event_overflow_cancels_typing_and_keeps_the_latest_window_state() {
-    let mut input = StartupInput::default();
-    let record = |input: &mut StartupInput, event| {
-        input.record(CapturedWindowEvent::capture(event, |_| None), true);
-    };
-    record(&mut input, WindowEvent::Focused(true));
+    record(&mut input, WindowEvent::Focused(true), false);
     record(
         &mut input,
         WindowEvent::Resized(PhysicalSize::new(640, 480)),
+        false,
     );
-    for _ in 0..MAX_STARTUP_EVENTS {
-        record(&mut input, WindowEvent::Ime(Ime::Commit("x".into())));
-    }
-    record(&mut input, WindowEvent::Focused(false));
-    let latest_size = PhysicalSize::new(960, 720);
-    record(&mut input, WindowEvent::Resized(latest_size));
-    record(&mut input, WindowEvent::Ime(Ime::Commit("tail".into())));
-
-    assert!(input.canceled_input);
-    assert!(input.received_focus);
-    assert!(matches!(&input.events[..], [focus, resize]
-        if matches!(focus.event, WindowEvent::Focused(false))
-            && matches!(resize.event, WindowEvent::Resized(size) if size == latest_size)));
-}
-
-#[test]
-fn startup_text_limit_accounts_for_the_retained_allocation() {
-    let mut text = String::with_capacity(MAX_STARTUP_TEXT_BYTES + 1);
-    text.push('x');
-    let mut input = StartupInput::default();
-    input.record(
-        CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Preedit(text, None)), |_| None),
+    record(
+        &mut input,
+        WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(10.0, 20.0),
+        },
+        false,
+    );
+    record(
+        &mut input,
+        WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
         true,
     );
-    assert!(input.canceled_input);
-    assert!(input.events.is_empty());
+    record(
+        &mut input,
+        WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        },
+        true,
+    );
+    record(
+        &mut input,
+        WindowEvent::MouseWheel {
+            device_id,
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        },
+        true,
+    );
+    record(
+        &mut input,
+        WindowEvent::Ime(Ime::Preedit("nihon".into(), None)),
+        true,
+    );
     assert_eq!(input.canceled_preedit_active, Some(true));
-    input.record(
-        CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Preedit(String::new(), None)), |_| {
-            None
-        }),
+    record(
+        &mut input,
+        WindowEvent::Ime(Ime::Preedit(String::new(), None)),
         true,
     );
     assert_eq!(input.canceled_preedit_active, Some(false));
+    record(&mut input, WindowEvent::Ime(Ime::Commit("x".into())), true);
+    assert_eq!(input.canceled_preedit_active, None);
+    record(
+        &mut input,
+        WindowEvent::Ime(Ime::Preedit("open".into(), None)),
+        true,
+    );
+    assert_eq!(input.canceled_preedit_active, Some(true));
+    record(&mut input, WindowEvent::Focused(false), true);
+    let latest_size = PhysicalSize::new(960, 720);
+    record(&mut input, WindowEvent::Resized(latest_size), true);
+    record(
+        &mut input,
+        WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(30.0, 40.0),
+        },
+        true,
+    );
+
+    assert!(input.received_focus);
+    // Focused(false) clears any previously cached ModifiersChanged so a later
+    // Focused(true) cannot resurrect stale modifiers.
+    assert_eq!(input.events.len(), 3);
+    assert!(matches!(input.events[0].event, WindowEvent::Focused(false)));
+    assert!(matches!(
+        input.events[1].event,
+        WindowEvent::Resized(size) if size == latest_size
+    ));
+    assert!(matches!(
+        input.events[2].event,
+        WindowEvent::CursorMoved { position, .. } if position == PhysicalPosition::new(30.0, 40.0)
+    ));
+    record(&mut input, WindowEvent::Focused(true), true);
+    assert!(
+        !input
+            .events
+            .iter()
+            .any(|event| matches!(event.event, WindowEvent::ModifiersChanged(_)))
+    );
 }
 
 #[test]
@@ -352,6 +348,7 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
     use winit::event::MouseButton;
 
     let (mut host, _) = crate::window_host::headless_host();
+    host.startup.launch_presented = false;
     {
         let mut state = host.render.input_state.lock();
         state.cell_width = 8;
@@ -375,106 +372,16 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
         },
         click(ElementState::Pressed),
         click(ElementState::Released),
-    ]
-    .into_iter()
-    .filter(can_replay_startup_input)
-    {
+    ] {
         CapturedWindowEvent::capture(event, |_| None).deliver(&mut host, false);
     }
     assert!(host.mouse.position_known);
     assert_eq!(host.mouse_pos(), (position.x, position.y));
     assert!(!host.session.should_exit);
 
+    host.mark_launch_presented();
     CapturedWindowEvent::capture(click(ElementState::Pressed), |_| None).deliver(&mut host, false);
     assert!(host.session.should_exit);
-}
-
-#[cfg(unix)]
-#[test]
-fn startup_replays_text_and_pointer_position_without_mouse_actions() {
-    use winit::dpi::PhysicalPosition;
-    use winit::event::DeviceId;
-    use winit::event::ElementState;
-    #[cfg(test)]
-    use winit::event::Ime;
-    use winit::event::MouseButton;
-    use winit::event::MouseScrollDelta;
-    use winit::event::TouchPhase;
-
-    let (mut host, _) = crate::window_host::headless_host();
-    let tab_id = TabId(10);
-    let tab = crate::window_host::ViewId(1);
-    let mut term = terminal41::test_support::TestTerm::new_80x24();
-    term.process(b"\x1b[?1049;1000;1006h");
-    let (endpoint, _pty, mut reader) = crate::window_host::test_pty(
-        tab,
-        term.inner,
-        "stty raw -echo && printf ready && exec cat",
-    );
-    let timeout = Duration::from_secs(5);
-    assert_eq!(
-        crate::window_host::read_pty_until(&mut reader, b"ready", timeout),
-        b"ready"
-    );
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.add_single_tab(tab_id, tab, None);
-        state.tab_order = vec![tab_id];
-        state.tab_count = 1;
-        state.last_presented_tab = Some(tab);
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
-    host.mouse = MouseRuntime::default();
-
-    let device_id = DeviceId::dummy();
-    let tab_bar = renderer41::layout::tab_bar_height(16);
-    host.metrics.window_size = (640, tab_bar + 384);
-    let y = f64::from(tab_bar + 8);
-    let move_to = |x| WindowEvent::CursorMoved {
-        device_id,
-        position: PhysicalPosition::new(x, y),
-    };
-    let right_click = |state| WindowEvent::MouseInput {
-        device_id,
-        state,
-        button: MouseButton::Right,
-    };
-    for event in [
-        WindowEvent::Focused(true),
-        move_to(12.0),
-        right_click(ElementState::Pressed),
-        right_click(ElementState::Released),
-        move_to(28.0),
-        WindowEvent::MouseWheel {
-            device_id,
-            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
-            phase: TouchPhase::Moved,
-        },
-        WindowEvent::Ime(Ime::Commit("text".into())),
-        WindowEvent::CursorLeft { device_id },
-    ]
-    .into_iter()
-    .filter(can_replay_startup_input)
-    {
-        CapturedWindowEvent::capture(event, |_| None).deliver(&mut host, false);
-    }
-    assert!(!host.mouse.position_known);
-    assert_eq!(host.mouse_pos(), (28.0, y));
-    assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
-    host.input
-        .endpoints
-        .get_mut(&tab)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(
-        crate::window_host::read_pty_until(&mut reader, b"|", timeout),
-        b"text|"
-    );
 }
 
 #[test]

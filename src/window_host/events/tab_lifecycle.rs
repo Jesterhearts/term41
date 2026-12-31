@@ -53,36 +53,15 @@ impl WindowHost {
 
     pub(crate) fn finish_attached_tab(
         &mut self,
-        tab_id: TabId,
         view_id: ViewId,
         activated_at: Option<u64>,
     ) {
         self.update_monitor_size(true);
         if activated_at.is_some() && activated_at == self.tab_transfer_focus_generation() {
             activate_input_tab(self, Some(view_id));
-            self.finish_input_transfer(tab_id, view_id);
         } else {
             sync_all_tab_visibilities(self);
         }
-    }
-
-    pub(crate) fn finish_input_transfer(
-        &mut self,
-        tab_id: TabId,
-        view_id: ViewId,
-    ) {
-        if self
-            .input
-            .new_tab_input
-            .as_ref()
-            .and_then(|input| input.transferring_tab)
-            != Some(tab_id)
-        {
-            return;
-        }
-        let input = self.input.new_tab_input.take();
-        activate_input_tab(self, Some(view_id));
-        self.replay_pending_tab_input(view_id, input);
     }
 
     pub(crate) fn handle_tab_launch_failure(

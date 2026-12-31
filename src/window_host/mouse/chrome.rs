@@ -274,6 +274,23 @@ pub(in crate::window_host) fn update_pointer(host: &mut WindowHost) {
     update_pointer_for_hit(host, hit, chrome.in_tab_bar, icon, resize_direction);
 }
 
+/// Synchronize hover state and cursor icon from the saved pointer position
+/// without sending a mouse motion report to the PTY.
+pub(in crate::window_host) fn refresh_pointer_hover(host: &mut WindowHost) {
+    let resize_direction = window_resize_direction(host);
+    let (chrome, hover_changed) = capture_pointer_move(host, resize_direction.is_some());
+    let (hit, icon) = if chrome.modal.is_none() {
+        let (hit, icon) = pointer_hit_at(host, chrome);
+        (Some(hit), icon)
+    } else {
+        (None, Default::default())
+    };
+    update_pointer_for_hit(host, hit, chrome.in_tab_bar, icon, resize_direction);
+    if hover_changed {
+        host.redraw_pointer();
+    }
+}
+
 pub(super) fn update_pointer_for_hit(
     host: &mut WindowHost,
     hit: Option<PointerHit>,

@@ -1315,47 +1315,99 @@ fn canceling_recording_close_resumes_pending_permissions() {
 
 #[cfg(unix)]
 #[test]
-fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
+fn unpresented_window_drops_user_input_and_preserves_window_state() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::DeviceId;
+    use winit::event::ElementState;
+    use winit::event::Ime;
+    use winit::event::MouseButton;
+    use winit::event::MouseScrollDelta;
+    use winit::event::TouchPhase;
+    use winit::event::WindowEvent;
+    use winit::keyboard::ModifiersState;
+
     let (mut host, _) = headless_host();
-    host.session.tab_launches.pause_spawns = true;
-    let tab_id = TabId(40);
+    host.startup.launch_presented = false;
     let id = ViewId(4);
-    host.input.new_tab_input = Some(NewTabInput {
-        transferring_tab: Some(tab_id),
-        ..Default::default()
-    });
+    let mut term = TestTerm::new_80x24();
+    // Enable mouse, focus, and DEC modifier reporting before first frame.
+    term.process(b"\x1b[?1049;1000;1003;1004;1006h\x1b[>1;32u");
+    let (endpoint, pty, mut reader) = ready_echo_pty(id, term.inner);
+    let tab = crate::renderer::test_support::tab_from_pty(id, &endpoint, pty, Default::default());
+    host.input.endpoints.insert(id, endpoint);
+    host.install_test_tabs(vec![tab]);
+
+    let device_id = DeviceId::dummy();
+    host.handle_window_event(WindowEvent::Focused(true), false);
     host.handle_window_event(
-        winit::event::WindowEvent::Ime(winit::event::Ime::Commit("first".into())),
+        WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
         false,
     );
-    super::events::open_input_tab(&mut host);
-    assert!(host.session.tab_launches.take_queued_launch().is_none());
-    host.finish_input_transfer(TabId(20), ViewId(2));
-    assert!(
-        host.input
-            .new_tab_input
-            .as_ref()
-            .unwrap()
-            .has_queued_events()
+    host.handle_window_event(
+        WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(24.0, 48.0),
+        },
+        false,
     );
-    let (mut endpoint, _pty, mut reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
+    host.handle_window_event(
+        WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        },
+        false,
+    );
+    host.handle_window_event(
+        WindowEvent::MouseWheel {
+            device_id,
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        },
+        false,
+    );
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("dropped".into())), false);
+    // A preedit started before first paint must not commit after first paint.
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+
+    assert!(host.is_focused());
+    assert_eq!(host.keyboard_modifiers(), ModifiersState::CONTROL);
+    assert!(host.mouse.position_known);
+    assert_eq!(host.mouse_pos(), (24.0, 48.0));
+    assert!(host.render.input_state.lock().image_hover_pointer.is_none());
+
+    host.mark_launch_presented();
+    // First presentation restores hover state from saved coordinates without
+    // sending mouse motion reports to the PTY.
+    assert_eq!(
+        host.render.input_state.lock().image_hover_pointer,
+        Some((24.0, 48.0))
+    );
+    // Replaying startup state after the first frame still updates local state
+    // and hover without sending focus, DEC modifier, or mouse reports.
+    host.apply_startup_state_event(WindowEvent::Focused(false));
+    host.apply_startup_state_event(WindowEvent::Focused(true));
+    host.apply_startup_state_event(WindowEvent::ModifiersChanged(
+        (ModifiersState::CONTROL | ModifiersState::SHIFT).into(),
+    ));
+    host.apply_startup_state_event(WindowEvent::CursorMoved {
+        device_id,
+        position: PhysicalPosition::new(32.0, 64.0),
+    });
+    assert_eq!(
+        host.render.input_state.lock().image_hover_pointer,
+        Some((32.0, 64.0))
+    );
+    host.apply_startup_state_event(WindowEvent::CursorLeft { device_id });
+    assert!(!host.mouse.position_known);
+    // Commit belonging to the pre-presentation preedit is still dropped.
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+    // A fresh post-presentation commit reaches the terminal.
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("live".into())), false);
+
     let timeout = std::time::Duration::from_secs(5);
-    let environment = vec![(
-        "TERM41_TRANSFER_TEST".into(),
-        "from the attached tab".into(),
-    )];
-    endpoint.launch.environment = Some(environment.clone().into());
-    host.input.endpoints.insert(id, endpoint);
-    host.finish_input_transfer(tab_id, id);
-    host.finish_input_transfer(tab_id, id);
-    let (launch, _, _) = host
-        .session
-        .tab_launches
-        .take_queued_launch()
-        .expect("expected a queued tab launch");
-    assert_eq!(launch.environment.as_deref(), Some(environment.as_slice()));
     let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
-    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"first|");
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"live|");
 }
 
 #[cfg(unix)]

@@ -34,7 +34,6 @@ use super::sizing::initial_window_request;
 use super::sizing::scale_physical_size;
 use super::start_window_preparation;
 use super::startup_input::StartupInput;
-use super::startup_input::can_replay_startup_input;
 use crate::app_events::AppEvent;
 use crate::app_events::PreparedWindow;
 use crate::app_events::SpawnedSession;
@@ -199,8 +198,7 @@ impl PendingWindow {
         event: CapturedWindowEvent,
         now: Instant,
     ) {
-        let replay = match event.event {
-            _ if can_replay_startup_input(&event.event) => true,
+        let track_layout = match event.event {
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 inner_size_writer: ref writer,
@@ -259,7 +257,7 @@ impl PendingWindow {
             }
             _ => false,
         };
-        self.surface.input.record(event, replay);
+        self.surface.input.record(event, track_layout);
     }
 }
 

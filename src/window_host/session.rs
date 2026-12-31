@@ -1583,7 +1583,7 @@ impl WindowHost {
             self.sync_input_state();
             self.sync_gpu_scene();
         }
-        self.finish_attached_tab(tab_id, focused_view, activate.then_some(generation));
+        self.finish_attached_tab(focused_view, activate.then_some(generation));
         self.sync_active_script_and_title();
         self.request_frame_after_session_change();
         true

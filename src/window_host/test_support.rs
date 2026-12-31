@@ -306,7 +306,6 @@ pub(crate) fn headless_host() -> (
         },
         endpoints: Default::default(),
         active_tab: None,
-        transferring_tab: None,
         launch_environment: None,
         launch_umask: None,
         history_writer: crate::history_runtime::SharedHistoryWriter::new(

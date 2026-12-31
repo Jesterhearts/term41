@@ -63,13 +63,7 @@ use pending::start_shell;
 use pending::start_shell_worker;
 use pty_pipe41::LaunchCommand;
 use runtime41::BoundedSlots;
-#[cfg(test)]
-use startup_input::MAX_STARTUP_EVENTS;
-#[cfg(test)]
-use startup_input::MAX_STARTUP_TEXT_BYTES;
 pub(super) use startup_input::StartupInput;
-#[cfg(test)]
-use startup_input::can_replay_startup_input;
 #[cfg(test)]
 use winit::dpi::PhysicalSize;
 #[cfg(test)]
@@ -114,8 +108,6 @@ use crate::session::LaunchEnvironment;
 use crate::session::LaunchFailure;
 #[cfg(test)]
 use crate::session::SessionSpawnGuard;
-#[cfg(test)]
-use crate::window_host::MouseRuntime;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
 #[cfg(all(test, feature = "hardware-accelerated"))]

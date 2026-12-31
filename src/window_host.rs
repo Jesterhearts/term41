@@ -111,8 +111,6 @@ use state::ModalInput;
 use state::ModifierPress;
 use state::MouseDelivery;
 use state::MouseReportPosition;
-#[cfg(test)]
-pub(crate) use state::MouseRuntime;
 use state::NewTabEvent;
 use state::NewTabInput;
 use state::PhysicalModifierState;

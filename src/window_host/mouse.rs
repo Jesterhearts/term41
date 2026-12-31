@@ -57,6 +57,7 @@ use self::chrome::handle_tab_bar_mouse_input;
 use self::chrome::handle_window_resize;
 use self::chrome::in_drop_bar;
 pub(super) use self::chrome::pointer_on_window_resize_border;
+pub(super) use self::chrome::refresh_pointer_hover;
 #[cfg(test)]
 use self::chrome::tab_drag_target_at_x;
 pub(crate) use self::chrome::tab_drop_before;
@@ -143,6 +144,9 @@ pub(crate) fn handle_cursor_moved(
 ) {
     host.mouse.pos = (x, y);
     host.mouse.position_known = true;
+    if !host.is_launch_presented() {
+        return;
+    }
     let resize_direction = window_resize_direction(host);
     let (chrome, hover_changed) = capture_pointer_move(host, resize_direction.is_some());
     if chrome.modal.is_some() || chrome.popup_hit.is_some() {
