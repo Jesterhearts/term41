@@ -24,9 +24,9 @@ impl CompletionOffer {
             return None;
         };
         let candidate = matches.candidates.first()?;
-        (!candidate.is_fuzzy()
-            && (candidate.literal_executable
-                || matches!(candidate.closing_quote, ClosingQuoteEdit::Replace(_))))
+        (candidate.is_fuzzy()
+            || candidate.literal_executable
+            || matches!(candidate.closing_quote, ClosingQuoteEdit::Replace(_)))
         .then_some((matches.replacement_start, candidate))
     }
 
@@ -406,7 +406,7 @@ pub(crate) fn cycle_completion_selection(
             CompletionOffer::Ranked(matches) => matches,
         };
         let candidates = visible_completion_candidates(matches.clone());
-        if candidates.is_empty() {
+        if candidates.len() <= 1 {
             return None;
         }
         editor.completion.displayed_completion = None;
@@ -455,15 +455,11 @@ pub(crate) fn advance_history_completion_selection(
         return None;
     };
     let candidates = visible_completion_candidates(matches.clone());
-    // Prefix candidate 0 is already highlighted and acceptable with Tab/Right,
+    // Candidate 0 is already highlighted and acceptable with Tab/Right,
     // so advance directly to the next candidate when one exists.
-    let index = if candidates.first()?.is_fuzzy() {
-        0
-    } else if candidates.len() > 1 {
-        1
-    } else {
+    if candidates.len() <= 1 {
         return None;
-    };
+    }
     editor.completion.displayed_completion = None;
     editor.completion.path_cycle = None;
     editor.completion.completion_selection = Some(CompletionSelection {
@@ -473,7 +469,7 @@ pub(crate) fn advance_history_completion_selection(
         query: matches.query,
         history: matches.history,
         candidates,
-        index,
+        index: 1,
     });
     Some(EditOutcome::Updated)
 }

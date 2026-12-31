@@ -977,17 +977,18 @@ mod tests {
     }
 
     #[test]
-    fn recalled_line_prioritizes_recent_history_and_falls_back_to_fuzzy_at_oldest() {
+    fn recalled_line_prioritizes_recent_history_and_accepts_highlighted_fuzzy_matches() {
         let recent_settings = EditorSettings {
             history_entries: [
                 HistoryEntry::external("cargo build"),
+                HistoryEntry::external("git status"),
                 HistoryEntry::external("cgb"),
             ]
             .into(),
             ..EditorSettings::default()
         };
         for (arrow, expected) in [
-            (EditorInput::HistoryPrevious, "cargo build"),
+            (EditorInput::HistoryPrevious, "git status"),
             (EditorInput::HistoryNext, ""),
         ] {
             let mut editor = CommandEditor::new();
@@ -995,6 +996,7 @@ mod tests {
             let recalled = editor.displayed_view(&recent_settings);
             assert_eq!(recalled.text, "cgb");
             assert_eq!(recalled.candidates, ["cargo build"]);
+            assert_eq!(recalled.candidate_index, 0);
             assert_eq!(recalled.completion, None);
             assert_eq!(
                 apply_input(&mut editor, arrow, &recent_settings),
@@ -1003,40 +1005,166 @@ mod tests {
             assert_eq!(editor.displayed_view(&recent_settings).text, expected);
         }
 
-        let oldest_settings = EditorSettings {
+        // During history navigation, Tab and Right accept the highlighted fuzzy
+        // suggestion even when older history entries still exist.
+        for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &recent_settings);
+            let recalled = editor.displayed_view(&recent_settings);
+            assert_eq!(recalled.candidates, ["cargo build"]);
+            assert_eq!(recalled.candidate_index, 0);
+            assert_eq!(recalled.completion, None);
+            assert_eq!(
+                apply_input(&mut editor, accept, &recent_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&recent_settings).text, "cargo build");
+        }
+
+        // At the oldest entry, a single fuzzy candidate is already highlighted
+        // and acceptable, so Up ignores and preserves the displayed offer.
+        let single_oldest_settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo build"),
+                HistoryEntry::external("cgb"),
+            ]
+            .into(),
             max_history: 1,
-            ..recent_settings
+            ..EditorSettings::default()
+        };
+        let refreshed_oldest_settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo bench"),
+                HistoryEntry::external("cgb"),
+            ]
+            .into(),
+            max_history: 1,
+            ..EditorSettings::default()
         };
         for accept in [EditorInput::Complete, EditorInput::MoveRight] {
             let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::HistoryPrevious, &oldest_settings);
-            let recalled = editor.displayed_view(&oldest_settings);
+            apply_input(
+                &mut editor,
+                EditorInput::HistoryPrevious,
+                &single_oldest_settings,
+            );
+            let recalled = editor.displayed_view(&single_oldest_settings);
             assert_eq!(recalled.text, "cgb");
             assert_eq!(recalled.candidates, ["cargo build"]);
+            assert_eq!(recalled.candidate_index, 0);
             assert_eq!(recalled.completion, None);
             assert_eq!(
-                apply_input(&mut editor, EditorInput::Complete, &oldest_settings),
+                apply_input(
+                    &mut editor,
+                    EditorInput::HistoryPrevious,
+                    &refreshed_oldest_settings,
+                ),
+                EditOutcome::Ignored
+            );
+            assert_eq!(
+                apply_input(&mut editor, accept, &refreshed_oldest_settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(
+                editor.displayed_view(&refreshed_oldest_settings).text,
+                "cargo build"
+            );
+        }
+
+        // With multiple fuzzy candidates at the oldest entry, Up advances
+        // directly from candidate 0 to candidate 1, and Down steps back before
+        // returning to newer history.
+        let multi_oldest_settings = EditorSettings {
+            history_entries: [
+                HistoryEntry::external("cargo build"),
+                HistoryEntry::external("cargo bench"),
+                HistoryEntry::external("cgb"),
+                HistoryEntry::external("ls"),
+            ]
+            .into(),
+            max_history: 2,
+            ..EditorSettings::default()
+        };
+        for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+            let mut editor = CommandEditor::new();
+            assert_eq!(
+                apply_input(
+                    &mut editor,
+                    EditorInput::HistoryPrevious,
+                    &multi_oldest_settings,
+                ),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.displayed_view(&multi_oldest_settings).text, "ls");
+            assert_eq!(
+                apply_input(
+                    &mut editor,
+                    EditorInput::HistoryPrevious,
+                    &multi_oldest_settings,
+                ),
+                EditOutcome::Updated
+            );
+            let recalled = editor.displayed_view(&multi_oldest_settings);
+            assert_eq!(recalled.text, "cgb");
+            assert_eq!(recalled.candidates, ["cargo bench", "cargo build"]);
+            assert_eq!(recalled.candidate_index, 0);
+            assert_eq!(recalled.completion, None);
+
+            assert_eq!(
+                apply_input(
+                    &mut editor,
+                    EditorInput::HistoryPrevious,
+                    &multi_oldest_settings,
+                ),
+                EditOutcome::Updated
+            );
+            let second = editor.displayed_view(&multi_oldest_settings);
+            assert_eq!(second.text, "cgb");
+            assert_eq!(second.candidate_index, 1);
+            assert_eq!(second.completion, None);
+
+            assert_eq!(
+                apply_input(
+                    &mut editor,
+                    EditorInput::HistoryPrevious,
+                    &multi_oldest_settings,
+                ),
                 EditOutcome::Ignored
             );
 
-            assert_eq!(
-                apply_input(&mut editor, EditorInput::HistoryPrevious, &oldest_settings),
-                EditOutcome::Updated
-            );
-            assert_eq!(editor.displayed_view(&oldest_settings).text, "cgb");
-
             let mut returning = editor.clone();
             assert_eq!(
-                apply_input(&mut returning, EditorInput::HistoryNext, &oldest_settings),
+                apply_input(
+                    &mut returning,
+                    EditorInput::HistoryNext,
+                    &multi_oldest_settings,
+                ),
                 EditOutcome::Updated
             );
-            assert_eq!(returning.displayed_view(&oldest_settings).text, "");
+            assert_eq!(
+                returning
+                    .displayed_view(&multi_oldest_settings)
+                    .candidate_index,
+                0
+            );
+            assert_eq!(
+                apply_input(
+                    &mut returning,
+                    EditorInput::HistoryNext,
+                    &multi_oldest_settings,
+                ),
+                EditOutcome::Updated
+            );
+            assert_eq!(returning.displayed_view(&multi_oldest_settings).text, "ls");
 
             assert_eq!(
-                apply_input(&mut editor, accept, &oldest_settings),
+                apply_input(&mut editor, accept, &multi_oldest_settings),
                 EditOutcome::Updated
             );
-            assert_eq!(editor.displayed_view(&oldest_settings).text, "cargo build");
+            assert_eq!(
+                editor.displayed_view(&multi_oldest_settings).text,
+                "cargo build"
+            );
         }
     }
 

@@ -945,14 +945,21 @@ fn executable_names_are_inserted_as_one_word_for_prefix_and_fuzzy_matches() {
             ..command_settings(&["report tool"])
         };
         for (query, fuzzy) in [("rep", false), ("rtool", true)] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(query.into()), &settings);
-            if fuzzy {
-                assert_eq!(editor.view(&settings).candidates, [expected]);
-                apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+            for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+                let mut editor = CommandEditor::new();
+                apply_input(&mut editor, EditorInput::Insert(query.into()), &settings);
+                if fuzzy {
+                    let view = editor.displayed_view(&settings);
+                    assert_eq!(view.completion, None);
+                    assert_eq!(view.candidates, [expected]);
+                    assert_eq!(view.candidate_index, 0);
+                }
+                assert_eq!(
+                    apply_input(&mut editor, accept, &settings),
+                    EditOutcome::Updated
+                );
+                assert_eq!(editor.view(&settings).text, expected);
             }
-            apply_input(&mut editor, EditorInput::Complete, &settings);
-            assert_eq!(editor.view(&settings).text, expected);
         }
     }
 }
@@ -1040,30 +1047,42 @@ fn command_view_hides_single_candidate_list() {
 }
 
 #[test]
-fn fuzzy_command_candidate_requires_explicit_selection() {
-    let settings = command_settings(&["cargo"]);
+fn fuzzy_command_candidate_completes_on_tab_and_right_without_ghost_text() {
+    let mut settings = command_settings(&["cargo"]);
+    settings.history_entries = [HistoryEntry::external("git status")].into();
+    for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("crg".to_owned()),
+            &settings,
+        );
+
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.completion, None);
+        assert_eq!(view.candidates, ["cargo"]);
+        assert_eq!(view.candidate_index, 0);
+
+        assert_eq!(
+            apply_input(&mut editor, accept, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo");
+    }
+
+    // A single fuzzy candidate does not trap Up arrow in a one-item cycle.
     let mut editor = CommandEditor::new();
     apply_input(
         &mut editor,
         EditorInput::Insert("crg".to_owned()),
         &settings,
     );
-
-    let view = editor.view(&settings);
-    assert_eq!(view.completion, None);
-    assert_eq!(view.candidates, ["cargo"]);
-
+    let _ = editor.displayed_view(&settings);
     assert_eq!(
-        apply_input(&mut editor, EditorInput::Complete, &settings),
-        EditOutcome::Ignored
+        apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+        EditOutcome::Updated
     );
-    assert_eq!(editor.view(&settings).text, "crg");
-
-    apply_input(&mut editor, EditorInput::HistoryNext, &settings);
-    assert_eq!(editor.view(&settings).completion, None);
-
-    apply_input(&mut editor, EditorInput::Complete, &settings);
-    assert_eq!(editor.view(&settings).text, "cargo");
+    assert_eq!(editor.view(&settings).text, "git status");
 }
 
 #[test]
@@ -1101,32 +1120,58 @@ fn fuzzy_completion_does_not_match_argument_words() {
 }
 
 #[test]
-fn fuzzy_history_completion_requires_explicit_selection() {
+fn fuzzy_history_completion_completes_on_tab_and_right_without_ghost_text() {
     let settings = EditorSettings {
-        history_entries: [HistoryEntry::external("cargo build --workspace")].into(),
+        history_entries: [
+            HistoryEntry::external("cargo build --workspace"),
+            HistoryEntry::external("cargo bench --workspace"),
+        ]
+        .into(),
         ..EditorSettings::default()
     };
-    let mut editor = CommandEditor::new();
-    apply_input(
-        &mut editor,
-        EditorInput::Insert("cgb".to_owned()),
-        &settings,
-    );
+    for accept in [EditorInput::Complete, EditorInput::MoveRight] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cgb".to_owned()),
+            &settings,
+        );
 
-    let view = editor.view(&settings);
-    assert_eq!(view.completion, None);
-    assert_eq!(view.candidates, ["cargo build --workspace"]);
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.completion, None);
+        assert_eq!(
+            view.candidates,
+            ["cargo bench --workspace", "cargo build --workspace"]
+        );
+        assert_eq!(view.candidate_index, 0);
 
-    assert_eq!(
-        apply_input(&mut editor, EditorInput::Complete, &settings),
-        EditOutcome::Ignored
-    );
-    assert_eq!(editor.view(&settings).text, "cgb");
+        assert_eq!(
+            apply_input(&mut editor, accept.clone(), &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo bench --workspace");
 
-    apply_input(&mut editor, EditorInput::HistoryNext, &settings);
-    apply_input(&mut editor, EditorInput::Complete, &settings);
-
-    assert_eq!(editor.view(&settings).text, "cargo build --workspace");
+        // Down selects candidate 1 and Tab/Right accepts it.
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cgb".to_owned()),
+            &settings,
+        );
+        let _ = editor.displayed_view(&settings);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+            EditOutcome::Updated
+        );
+        let selected = editor.displayed_view(&settings);
+        assert_eq!(selected.completion, None);
+        assert_eq!(selected.candidate_index, 1);
+        assert_eq!(
+            apply_input(&mut editor, accept, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "cargo build --workspace");
+    }
 }
 
 #[test]
