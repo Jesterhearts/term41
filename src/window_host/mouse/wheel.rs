@@ -524,19 +524,10 @@ mod destination_tests {
     use crate::window_host::history_actions::close_history_deletion;
     use crate::window_host::history_deletion_view;
     use crate::window_host::select_input_tab;
+    use crate::window_host::test_support::HostFixture;
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::reserve_remaining_input;
     use crate::window_host::test_support::test_pty;
-
-    fn wheel_host() -> WindowHost {
-        let (mut host, _) = headless_host();
-        host.set_test_cell_metrics(8, 16, 0);
-        host.session
-            .splits
-            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
-        host.mouse.pos = (12.0, 40.0);
-        host
-    }
 
     fn scrollback() -> TestTerm {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
@@ -544,11 +535,18 @@ mod destination_tests {
         term
     }
 
-    fn viewport_offset(
-        host: &WindowHost,
-        tab: ViewId,
-    ) -> u32 {
-        host.input.endpoints[&tab].terminal.lock().viewport_offset()
+    fn wheel_fixture(
+        term: TestTerm,
+        echo: bool,
+    ) -> HostFixture {
+        let mut fx = if echo {
+            HostFixture::echo(term.inner)
+        } else {
+            HostFixture::cat(term.inner)
+        };
+        let tab_bar = fx.configure_grid(10, 3, 0, false);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        fx
     }
 
     #[test]
@@ -559,32 +557,28 @@ mod destination_tests {
 
         use term41::Redraw;
 
-        let mut host = wheel_host();
-        let tab = ViewId(1);
-        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
-        let snapshot_wake = endpoint.terminal_worker.wake.clone();
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let mut fx = wheel_fixture(scrollback(), false);
+        let snapshot_wake = fx.endpoint().terminal_worker.wake.clone();
         let took_snapshot_wake = || {
             std::pin::pin!(snapshot_wake.notified())
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         };
 
-        handle_mouse_wheel(&mut host, 0.5, 0.5, false);
-        assert_eq!(host.session.host_wake.take_request(), Redraw::None);
+        fx.wheel(0.5, 0.5);
+        assert_eq!(fx.host.session.host_wake.take_request(), Redraw::None);
         assert!(!took_snapshot_wake());
-        assert_eq!(viewport_offset(&host, tab), 0);
+        assert_eq!(fx.viewport_offset(), 0);
 
-        handle_mouse_wheel(&mut host, 0.5, 0.0, false);
-        assert_eq!(host.session.host_wake.take_request(), Redraw::Immediate);
+        fx.wheel(0.5, 0.0);
+        assert_eq!(fx.host.session.host_wake.take_request(), Redraw::Immediate);
         assert!(took_snapshot_wake());
-        assert_eq!(viewport_offset(&host, tab), 0);
+        assert_eq!(fx.viewport_offset(), 0);
 
-        handle_mouse_wheel(&mut host, 0.0, 0.5, false);
-        assert_eq!(host.session.host_wake.take_request(), Redraw::Immediate);
+        fx.wheel(0.0, 0.5);
+        assert_eq!(fx.host.session.host_wake.take_request(), Redraw::Immediate);
         assert!(took_snapshot_wake());
-        assert_eq!(viewport_offset(&host, tab), 1);
+        assert_eq!(fx.viewport_offset(), 1);
     }
 
     #[test]
@@ -595,14 +589,10 @@ mod destination_tests {
         use winit::event::TouchPhase;
         use winit::event::WindowEvent;
 
-        let mut host = wheel_host();
-        let tab = ViewId(1);
-        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let mut fx = wheel_fixture(scrollback(), false);
         let device_id = DeviceId::dummy();
-        let wheel = |host: &mut WindowHost, lines| {
-            host.handle_window_event(
+        let wheel = |fx: &mut HostFixture, lines| {
+            fx.host.handle_window_event(
                 WindowEvent::MouseWheel {
                     device_id,
                     delta: MouseScrollDelta::LineDelta(0.0, lines),
@@ -612,129 +602,84 @@ mod destination_tests {
             );
         };
 
-        wheel(&mut host, 0.5);
-        host.handle_window_event(WindowEvent::CursorLeft { device_id }, false);
-        wheel(&mut host, 1.0);
-        assert_eq!(viewport_offset(&host, tab), 0);
+        wheel(&mut fx, 0.5);
+        fx.cursor_left();
+        wheel(&mut fx, 1.0);
+        assert_eq!(fx.viewport_offset(), 0);
 
-        host.handle_window_event(
+        fx.host.handle_window_event(
             WindowEvent::CursorMoved {
                 device_id,
                 position: PhysicalPosition::new(12.0, 40.0),
             },
             false,
         );
-        wheel(&mut host, 0.5);
-        assert_eq!(viewport_offset(&host, tab), 0);
-        wheel(&mut host, 0.5);
-        assert_eq!(viewport_offset(&host, tab), 1);
+        wheel(&mut fx, 0.5);
+        assert_eq!(fx.viewport_offset(), 0);
+        wheel(&mut fx, 0.5);
+        assert_eq!(fx.viewport_offset(), 1);
     }
 
     #[test]
     fn wheel_reports_full_pty_input_queue_for_tracking_and_alternate_scroll() {
         for modes in [b"\x1b[?1000;1006h".as_slice(), b"\x1b[?1049;1007h"] {
-            let mut host = wheel_host();
-            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (mut endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
-            let _reservations = reserve_remaining_input(&mut endpoint.writer);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            let tab_bar = renderer41::layout::tab_bar_height(16);
-            host.metrics.window_size = (80, tab_bar + 48);
-            host.mouse.pos.1 = f64::from(tab_bar + 8);
+            let mut fx = wheel_fixture(term, false);
+            let _reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
 
-            handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+            fx.wheel(0.0, 1.0);
 
             assert_eq!(
-                host.render.input_state.lock().toast.as_ref().unwrap().text,
-                "Terminal input was dropped: the queue is full"
+                fx.toast_text().as_deref(),
+                Some("Terminal input was dropped: the queue is full")
             );
         }
     }
 
     #[test]
     fn stale_tracking_frames_cannot_send_wheel_reports_or_scroll_locally() {
-        use std::time::Duration;
-        use std::time::Instant;
-
-        use crate::session::PresentedTerminalScene;
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let tracking_on = b"\x1b[?1000;1006h";
         let tracking_off = b"\x1b[?1000l";
         for live_tracking in [false, true] {
-            let mut host = wheel_host();
-            let tab = ViewId(1);
             let mut term = scrollback();
             if !live_tracking {
                 term.process(tracking_on);
             }
-            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-            let present = |endpoint: &crate::window_host::PaneSession| {
-                let (_, snapshots) =
-                    terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
-                endpoint.route.commit_presentation(PresentedTerminalScene {
-                    snapshot: snapshots.output_buffer().clone(),
-                    images: Default::default(),
-                    blink_sampled_at: Instant::now(),
-                });
-            };
-            present(&endpoint);
-            let modes = if live_tracking {
+            let mut fx = wheel_fixture(term, true);
+            fx.present_live_snapshot();
+            fx.process_terminal_bytes(if live_tracking {
                 tracking_on.as_slice()
             } else {
                 tracking_off.as_slice()
-            };
-            terminal41::TerminalProcessor::new()
-                .process_bytes(&mut endpoint.terminal.lock(), modes);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            let tab_bar = renderer41::layout::tab_bar_height(16);
-            host.metrics.window_size = (80, tab_bar + 48);
-            host.mouse.pos.1 = f64::from(tab_bar + 8);
+            });
 
-            handle_mouse_wheel(&mut host, 0.0, 1.5, false);
-            assert_eq!(viewport_offset(&host, tab), 0);
-            let timeout = Duration::from_secs(5);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+            fx.wheel(0.0, 1.5);
+            assert_eq!(fx.viewport_offset(), 0);
+            assert_eq!(fx.capture_pty(), b"|");
 
-            present(&host.input.endpoints[&tab]);
-            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
-            assert_eq!(viewport_offset(&host, tab), 0);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+            fx.present_live_snapshot();
+            fx.wheel(0.0, 0.5);
+            assert_eq!(fx.viewport_offset(), 0);
+            assert_eq!(fx.capture_pty(), b"|");
 
-            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
-            assert_eq!(viewport_offset(&host, tab), u32::from(!live_tracking));
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            fx.wheel(0.0, 0.5);
+            assert_eq!(fx.viewport_offset(), u32::from(!live_tracking));
             let expected = if live_tracking {
                 b"\x1b[<64;2;1M|".as_slice()
             } else {
                 b"|"
             };
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
     #[test]
     fn synchronized_displayed_sticky_prompt_blocks_mouse_clicks_and_wheel_reports() {
         use std::sync::Arc;
-        use std::time::Duration;
-        use std::time::Instant;
 
         use winit::event::MouseButton;
 
-        use crate::session::PresentedTerminalScene;
-        use crate::window_host::mouse::handle_mouse_input;
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
-        let mut host = wheel_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(20, 4, 20, 16, 8);
         term.process(b"\x1b]133;A\x07$ echo hi\x1b]133;C\x07\r\n");
         for line in 0..8 {
@@ -749,59 +694,41 @@ mod destination_tests {
         assert!(presented_snap.rows[0].sticky_prompt);
         assert!(presented_snap.host_mouse_row_at_viewport_row(0).is_some());
 
-        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-        endpoint.route.commit_presentation(PresentedTerminalScene {
-            snapshot: Arc::new(presented_snap),
-            images: Default::default(),
-            blink_sampled_at: Instant::now(),
-        });
+        let mut fx = HostFixture::echo(term.inner);
+        let tab = fx.tab;
+        fx.commit_presented_snapshot(tab, Arc::new(presented_snap), Default::default());
 
         // Start synchronized output, clear scrollback and screen, and home the
         // live cursor so the live terminal has neither a sticky prompt nor a
         // host row at viewport row 0 while the frozen frame still displays the
         // pinned prompt on row 0.
-        let mut processor = terminal41::TerminalProcessor::new();
-        {
-            let mut terminal = endpoint.terminal.lock();
-            processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
-            assert!(terminal.host_mouse_row_at_viewport_row(0).is_none());
-        }
+        fx.process_terminal_bytes(b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
+        assert!(
+            fx.terminal()
+                .lock()
+                .host_mouse_row_at_viewport_row(0)
+                .is_none()
+        );
 
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (160, tab_bar + 4 * 16);
+        let tab_bar = fx.configure_grid(20, 4, 0, true);
 
         // Clicking and wheeling on the displayed sticky prompt at row 0 must
         // stay local instead of sending reports to the application.
-        host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 8));
+        fx.click(MouseButton::Left);
+        fx.wheel(0.0, 1.0);
 
         // Clicking and wheeling on row 1 (below the displayed sticky prompt)
         // must still reach the application using the presented frame mapping.
-        host.mouse.pos = (12.0, f64::from(tab_bar + 16 + 8));
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
-        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        fx.host.mouse.pos = (12.0, f64::from(tab_bar + 16 + 8));
+        fx.click(MouseButton::Left);
+        fx.wheel(0.0, 1.0);
 
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<64;2;2M|"
-        );
+        assert_eq!(fx.capture_pty(), b"\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<64;2;2M|");
     }
 
     #[test]
     fn synchronized_wheel_respects_the_displayed_tracking_mode_and_screen() {
-        use std::time::Duration;
-        use std::time::Instant;
-
-        use crate::session::PresentedTerminalScene;
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         for (shown_modes, pending_modes, expected) in [
             (
                 b"".as_slice(),
@@ -812,33 +739,17 @@ mod destination_tests {
             (b"\x1b[?1000;1006h", b"", b"\x1b[<64;2;1M|"),
             (b"\x1b[?1049;1007h", b"", b"\x1b[A|"),
         ] {
-            let mut host = wheel_host();
-            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(shown_modes);
-            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-            endpoint.route.commit_presentation(PresentedTerminalScene {
-                snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
-                images: Default::default(),
-                blink_sampled_at: Instant::now(),
-            });
-            let mut processor = terminal41::TerminalProcessor::new();
-            {
-                let mut terminal = endpoint.terminal.lock();
-                processor.process_bytes(&mut terminal, b"\x1b[?2026h");
-                processor.process_bytes(&mut terminal, pending_modes);
-            }
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            let tab_bar = renderer41::layout::tab_bar_height(16);
-            host.metrics.window_size = (80, tab_bar + 48);
-            host.mouse.pos.1 = f64::from(tab_bar + 8);
+            let mut fx = wheel_fixture(term, true);
+            fx.present_output_snapshot();
+            fx.process_terminal_bytes(b"\x1b[?2026h");
+            fx.process_terminal_bytes(pending_modes);
 
-            handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+            fx.wheel(0.0, 1.0);
 
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(
-                capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+                fx.capture_pty(),
                 expected,
                 "displayed {shown_modes:?}, hidden {pending_modes:?}"
             );
@@ -847,11 +758,6 @@ mod destination_tests {
 
     #[test]
     fn huge_wheel_events_emit_bounded_mouse_reports_or_alternate_arrows() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let count = MAX_WHEEL_REPORTS_PER_AXIS as usize;
         let mut tracking_reports = b"\x1b[<64;2;1M".repeat(count);
         tracking_reports.extend(b"\x1b[<67;2;1M".repeat(count));
@@ -860,22 +766,14 @@ mod destination_tests {
             (b"\x1b[?1000;1006h".as_slice(), tracking_reports),
             (b"\x1b[?1049;1007h", alternate_arrows),
         ] {
-            let mut host = wheel_host();
-            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            let tab_bar = renderer41::layout::tab_bar_height(16);
-            host.metrics.window_size = (80, tab_bar + 48);
-            host.mouse.pos.1 = f64::from(tab_bar + 8);
+            let mut fx = wheel_fixture(term, true);
 
-            handle_mouse_wheel(&mut host, -1_000_000.0, 1_000_000.0, false);
-            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
+            fx.wheel(-1_000_000.0, 1_000_000.0);
+            fx.wheel(0.0, 0.5);
 
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            let actual = capture_pty_input(writer, &mut reader, Duration::from_secs(5));
+            let actual = fx.capture_pty();
             assert_eq!(actual.last(), Some(&b'|'));
             assert_eq!(actual.len(), expected.len() + 1);
             assert_eq!(&actual[..expected.len()], expected.as_slice());
@@ -884,55 +782,36 @@ mod destination_tests {
 
     #[test]
     fn partial_local_wheel_input_does_not_leak_to_the_application_after_shift_release() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         for (modes, expected) in [
             (b"\x1b[?1000;1006h".as_slice(), b"\x1b[<64;2;1M|".as_slice()),
             (b"\x1b[?1049;1007h", b"\x1b[A|"),
         ] {
-            let mut host = wheel_host();
-            let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            let tab_bar = renderer41::layout::tab_bar_height(16);
-            host.metrics.window_size = (80, tab_bar + 48);
-            host.mouse.pos.1 = f64::from(tab_bar + 8);
-            let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 8.0, true);
+            let mut fx = wheel_fixture(term, true);
 
-            host.keyboard.physical_modifiers.shift_left = true;
-            half_line_up(&mut host);
-            assert_eq!(viewport_offset(&host, tab), 0);
-            host.keyboard.physical_modifiers.shift_left = false;
-            half_line_up(&mut host);
-            let timeout = Duration::from_secs(5);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+            fx.host.keyboard.physical_modifiers.shift_left = true;
+            fx.wheel_pixels(0.0, 8.0);
+            assert_eq!(fx.viewport_offset(), 0);
+            fx.host.keyboard.physical_modifiers.shift_left = false;
+            fx.wheel_pixels(0.0, 8.0);
+            assert_eq!(fx.capture_pty(), b"|");
 
-            half_line_up(&mut host);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+            fx.wheel_pixels(0.0, 8.0);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
     #[test]
     fn fractional_wheel_input_starts_fresh_at_each_modal_destination() {
-        let mut host = wheel_host();
-        let tab = ViewId(1);
-        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 8.0, true);
+        let mut fx = HostFixture::cat(scrollback().inner);
+        fx.set_cell_metrics(1, None);
+        fx.host.mouse.pos = (12.0, 40.0);
 
-        half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, tab), 0);
-        open_command_palette(&mut host);
-        move_host_command_palette_selection(&mut host, 2);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(fx.viewport_offset(), 0);
+        open_command_palette(&mut fx.host);
+        move_host_command_palette_selection(&mut fx.host, 2);
         let palette_row = |host: &WindowHost| {
             host.render
                 .input_state
@@ -942,14 +821,14 @@ mod destination_tests {
                 .unwrap()
                 .selected
         };
-        half_line_up(&mut host);
-        assert_eq!(palette_row(&host), 2);
-        half_line_up(&mut host);
-        assert_eq!(palette_row(&host), 1);
-        half_line_up(&mut host);
-        close_command_palette(&mut host);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(palette_row(&fx.host), 2);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(palette_row(&fx.host), 1);
+        fx.wheel_pixels(0.0, 8.0);
+        close_command_palette(&mut fx.host);
 
-        let geometry = host.consent_geometry();
+        let geometry = fx.host.consent_geometry();
         let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
         let dir = tempfile::tempdir().unwrap();
         let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
@@ -968,8 +847,8 @@ mod destination_tests {
         }
         let mut history = history_deletion_view(history41::all_commands(&store).unwrap());
         crate::window_host::scroll_history_deletion_view(&mut history, 1, visible_rows);
-        host.modals.history_deletion.open(history);
-        crate::window_host::history_actions::publish_history_deletion(&mut host);
+        fx.host.modals.history_deletion.open(history);
+        crate::window_host::history_actions::publish_history_deletion(&mut fx.host);
         let history_scroll = |host: &WindowHost| {
             let state = host.render.input_state.lock();
             let Some(crate::window_host::state::HistoryDeletionSlot::Open(view)) =
@@ -979,18 +858,18 @@ mod destination_tests {
             };
             view.scroll
         };
-        assert_eq!(history_scroll(&host), 1);
-        half_line_up(&mut host);
-        assert_eq!(history_scroll(&host), 1);
-        half_line_up(&mut host);
-        assert_eq!(history_scroll(&host), 0);
-        half_line_up(&mut host);
-        close_history_deletion(&mut host);
+        assert_eq!(history_scroll(&fx.host), 1);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(history_scroll(&fx.host), 1);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(history_scroll(&fx.host), 0);
+        fx.wheel_pixels(0.0, 8.0);
+        close_history_deletion(&mut fx.host);
 
-        half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, tab), 0);
-        half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, tab), 1);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(fx.viewport_offset(), 0);
+        fx.wheel_pixels(0.0, 8.0);
+        assert_eq!(fx.viewport_offset(), 1);
     }
 
     #[test]
@@ -1012,26 +891,29 @@ mod destination_tests {
         let terminal_y = f64::from(tab_bar + ch);
         host.mouse.pos = (12.0, terminal_y);
         let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 0.5, false);
+        let offset = |host: &WindowHost, tab: ViewId| {
+            host.input.endpoints[&tab].terminal.lock().viewport_offset()
+        };
 
         half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, first), 0);
+        assert_eq!(offset(&host, first), 0);
         select_input_tab(&mut host, second_tab);
         half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, second), 0);
+        assert_eq!(offset(&host, second), 0);
 
         host.mouse.pos.1 = 2.0;
         half_line_up(&mut host);
         host.mouse.pos.1 = terminal_y;
         half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, second), 0);
+        assert_eq!(offset(&host, second), 0);
         half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, second), 1);
+        assert_eq!(offset(&host, second), 1);
 
         half_line_up(&mut host);
         select_input_tab(&mut host, first_tab);
         select_input_tab(&mut host, second_tab);
         half_line_up(&mut host);
-        assert_eq!(viewport_offset(&host, second), 1);
-        assert_eq!(viewport_offset(&host, first), 0);
+        assert_eq!(offset(&host, second), 1);
+        assert_eq!(offset(&host, first), 0);
     }
 }

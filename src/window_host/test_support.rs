@@ -94,6 +94,24 @@ impl HostFixture {
         self.terminal().lock().pane().clipboard.set(kind, text);
     }
 
+    pub(crate) fn clipboard(
+        &self,
+        kind: clip41::ClipboardKind,
+    ) -> Option<String> {
+        self.terminal()
+            .lock()
+            .pane()
+            .clipboard
+            .get(kind)
+            .map(|text| text.to_string())
+    }
+
+    pub(crate) fn with_command_editor(self) -> Self {
+        std::sync::Arc::make_mut(&mut self.host.render.input_state.lock().command_editor_config)
+            .enabled = true;
+        self
+    }
+
     pub(crate) fn with_keybindings(
         mut self,
         bindings: config41::keybindings::Keybindings,
@@ -255,6 +273,56 @@ impl HostFixture {
             },
         );
         self.host.render.input_state.lock().last_presented_tab = Some(tab);
+    }
+
+    pub(crate) fn present_output_snapshot(&self) -> std::sync::Arc<terminal41::TermSnapshot> {
+        let snapshot = self
+            .endpoint()
+            .snapshot_output
+            .lock()
+            .output_buffer()
+            .clone();
+        self.endpoint()
+            .route
+            .commit_presentation(crate::session::PresentedTerminalScene {
+                snapshot: std::sync::Arc::clone(&snapshot),
+                images: Default::default(),
+                blink_sampled_at: std::time::Instant::now(),
+            });
+        snapshot
+    }
+
+    pub(crate) fn present_live_snapshot(&self) -> std::sync::Arc<terminal41::TermSnapshot> {
+        let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut self.terminal().lock());
+        let snapshot = snapshots.output_buffer().clone();
+        self.endpoint()
+            .route
+            .commit_presentation(crate::session::PresentedTerminalScene {
+                snapshot: std::sync::Arc::clone(&snapshot),
+                images: Default::default(),
+                blink_sampled_at: std::time::Instant::now(),
+            });
+        snapshot
+    }
+
+    pub(crate) fn viewport_offset(&self) -> u32 {
+        self.terminal().lock().viewport_offset()
+    }
+
+    pub(crate) fn pending_paste_destination(&self) -> Option<super::paste::LocalPasteDestination> {
+        self.endpoint()
+            .pending_local_paste
+            .as_ref()
+            .map(|paste| paste.destination())
+    }
+
+    pub(crate) fn cursor_left(&mut self) {
+        self.host.handle_window_event(
+            winit::event::WindowEvent::CursorLeft {
+                device_id: winit::event::DeviceId::dummy(),
+            },
+            false,
+        );
     }
 
     pub(crate) fn set_modifiers(
