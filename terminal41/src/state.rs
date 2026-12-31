@@ -431,6 +431,12 @@ impl Terminal {
         self.pane.deny_kitty_file_request(request)
     }
 
+    /// Capture a wait-free handle for validating [`crate::KittyFileRequest`]
+    /// policy generations without locking the terminal.
+    pub fn kitty_file_policy_handle(&self) -> crate::KittyFilePolicyHandle {
+        crate::KittyFilePolicyHandle::from_protocol(&self.pane.protocol)
+    }
+
     /// Capture a read-only [`crate::InputMirror`] for zero-RTT input routing.
     pub fn input_mirror(&self) -> crate::InputMirror {
         crate::InputMirror::capture_unchecked(&self.pane, &self.view)
@@ -457,6 +463,15 @@ impl Terminal {
     ) {
         self.pane
             .resize_with_views(std::slice::from_mut(&mut self.view), cols, rows);
+    }
+
+    /// Record that a host-queued resize epoch has been applied so the next
+    /// published snapshot and input mirror carry it to the frontend.
+    pub fn mark_host_resize_epoch(
+        &mut self,
+        epoch: u64,
+    ) {
+        self.view.mark_host_resize_epoch(epoch);
     }
 
     /// Queue a mode 2048 report after the host finishes resizing the terminal

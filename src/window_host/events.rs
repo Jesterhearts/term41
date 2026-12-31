@@ -134,14 +134,7 @@ impl WindowHost {
                 let Some(endpoint) = self.input.endpoints.get(&id) else {
                     return;
                 };
-                if !endpoint
-                    .terminal
-                    .lock()
-                    .pane()
-                    .protocol
-                    .feature_permissions
-                    .notifications
-                {
+                if !endpoint.input_mirror().notifications_enabled {
                     return;
                 }
                 if let Err(error) = endpoint
@@ -672,6 +665,15 @@ pub(super) fn notify_pointer_left(
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return;
     };
+    // Only DEC locator mode reacts to pointer-leave events. Keep it serialized
+    // with DEC locator mouse presses and motion until all locator reporting
+    // moves onto the worker queue together.
+    if !matches!(
+        target.input_mirror().mouse_tracking,
+        terminal41::MouseTracking::Locator { .. }
+    ) {
+        return;
+    }
     let effects = terminal41::apply_host_input(
         &mut target.terminal.lock(),
         terminal41::HostInput::PointerLeft,

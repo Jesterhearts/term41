@@ -41,6 +41,10 @@ pub(crate) struct SessionRoute {
     pub(crate) exit_status: Mutex<Option<String>>,
     pub(crate) reported_exit: AtomicBool,
     pub(crate) pending_permissions: Mutex<PendingPermissions>,
+    /// Monotonic resize epoch requested by the host. Compared against each
+    /// snapshot or input mirror's `host_resize_epoch` so callers cannot act on
+    /// stale pre-resize state while a resize command is in flight.
+    requested_resize_epoch: AtomicU64,
 }
 
 enum SnapshotWatch {
@@ -118,6 +122,7 @@ impl SessionRoute {
             exit_status: Mutex::default(),
             reported_exit: AtomicBool::default(),
             pending_permissions: Mutex::default(),
+            requested_resize_epoch: AtomicU64::new(0),
         }
     }
 
@@ -233,6 +238,19 @@ impl SessionRoute {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn begin_resize_epoch(&self) -> u64 {
+        self.requested_resize_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn has_pending_resize(
+        &self,
+        observed_resize_epoch: u64,
+    ) -> bool {
+        observed_resize_epoch < self.requested_resize_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn notify_published_snapshot(

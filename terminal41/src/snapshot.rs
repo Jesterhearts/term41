@@ -274,6 +274,8 @@ pub struct SnapshotVisuals {
     pane_resized: Arc<AtomicBool>,
     owner_pane_id: u64,
     owner_view_id: u64,
+    /// Latest host resize epoch applied when this snapshot was captured.
+    pub host_resize_epoch: u64,
     /// Set at publication when tracing frame age, before the buffer swap.
     pub published_at: Option<Instant>,
     pub sticky_prompt: Option<Arc<RowSnapshot>>,
@@ -848,6 +850,7 @@ pub(crate) fn snapshot_view_at(
             pane_resized: Arc::clone(&pane.geometry_invalidated),
             owner_pane_id: pane.pane_id,
             owner_view_id: view.view_id_raw(),
+            host_resize_epoch: view.host_resize_epoch,
             published_at: None,
             sticky_prompt: None,
             images: Arc::default(),

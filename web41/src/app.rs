@@ -163,6 +163,7 @@ impl App {
             command_finished: _,
             iterm_downloads: _,
             dropped_iterm_downloads: _,
+            emoji_compatibility_mode: _,
         } = effects;
         for reply in clipboard_replies {
             if let Ok(bytes) = reply.into_unguarded() {

@@ -28,6 +28,8 @@ mod graphics;
 mod hex;
 /// Host-bound reports and event encoders.
 pub mod host;
+#[cfg(feature = "native-session")]
+mod host_command;
 mod input_mirror;
 /// Host clipboard helpers plus keyboard/mouse protocol state reexports.
 pub mod io;
@@ -102,6 +104,7 @@ pub use crate::effects::MAX_PENDING_KITTY_FILE_REPLIES;
 pub use crate::effects::MAX_PERMISSION_REQUESTS;
 pub use crate::effects::TerminalEffects;
 pub use crate::graphics::ItermCellFit;
+pub use crate::graphics::KittyFilePolicyHandle;
 pub use crate::graphics::KittyFileRequest;
 pub use crate::graphics::PreparedKittyFile;
 pub use crate::io::clipboard::ClipboardRequest;
@@ -160,6 +163,12 @@ pub use crate::url::is_openable_url;
 
 mod text_size;
 pub use crate::client_view::ClientView;
+#[cfg(feature = "native-session")]
+pub use crate::host_command::HostCommand;
+#[cfg(feature = "native-session")]
+pub use crate::host_command::HostCommandSlot;
+#[cfg(feature = "native-session")]
+pub use crate::host_command::apply_host_command_sync;
 pub use crate::input_mirror::InputMirror;
 pub use crate::input_mirror::InputMirrorPublisher;
 pub use crate::input_mirror::InputMirrorReader;

@@ -171,13 +171,6 @@ impl SyncedTerminal {
     }
 }
 
-impl<'a> SyncedTerminalGuard<'a> {
-    pub(crate) fn as_mutex_guard_mut(&mut self) -> &mut parking_lot::MutexGuard<'a, Terminal> {
-        self.mutated = true;
-        &mut self.guard
-    }
-}
-
 impl std::ops::Deref for SyncedTerminalGuard<'_> {
     type Target = Terminal;
 
@@ -207,6 +200,7 @@ pub(crate) struct PaneSession {
     pub(crate) terminal: SyncedTerminal,
     pub(crate) clipboard: clip41::Clipboard,
     pub(crate) input_mirror: terminal41::InputMirrorReader,
+    pub(crate) kitty_file_policy: terminal41::KittyFilePolicyHandle,
     /// Signal the terminal task to stop before dropping the PTY.
     pub(crate) terminal_worker: Arc<terminal41::TerminalThread>,
     pub(crate) pty: Pty,
@@ -214,6 +208,14 @@ pub(crate) struct PaneSession {
     pub(crate) window_sync_epoch: Option<u64>,
     /// Last pane grid dimensions `(cols, rows)` fitted to this pane.
     pub(crate) synced_grid: Option<(u32, u32)>,
+    /// Resize epoch of the latest queued `ResizeGrid` command targeting
+    /// `synced_grid`. Distinct from non-grid resize epochs (such as
+    /// `ApplySettings` or `CellDimensions`) so pending settings reloads do not
+    /// override an application-requested grid on tab activation.
+    pub(crate) pending_grid_resize_epoch: Option<u64>,
+    /// Last view-hidden state requested for this pane, so tab switches only
+    /// wake workers whose visibility actually transitioned.
+    pub(crate) view_hidden: bool,
     /// Unique ownership token for this pane's current window/presenter
     /// attachment. Minted fresh on every attach or presenter handoff so a
     /// frame prepared before detachment cannot commit after reattachment to
@@ -248,6 +250,26 @@ impl Drop for PaneSession {
 impl PaneSession {
     pub(crate) fn wake_terminal(&self) {
         self.terminal_worker.wake.notify_one();
+    }
+
+    /// Submit a typed [`terminal41::HostCommand`] to the terminal worker task
+    /// via its `host_commands_pending` queue. When no worker has started yet
+    /// (such as synchronous unit tests), execute it inline and return the
+    /// resulting effects.
+    pub(crate) fn run_host_command(
+        &self,
+        command: terminal41::HostCommand,
+    ) -> Option<terminal41::TerminalEffects> {
+        if self.terminal_worker.is_started() {
+            self.terminal_worker.submit_host_command(command);
+            None
+        } else {
+            let pty = self.pty.resize_handle();
+            let effects =
+                terminal41::apply_host_command_sync(&mut self.terminal.lock(), Some(&pty), command);
+            self.wake_terminal();
+            Some(effects)
+        }
     }
 
     pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
@@ -322,10 +344,16 @@ impl PaneSession {
         launch: SessionLaunchData,
         route: Arc<SessionRoute>,
     ) -> Self {
-        let (clipboard, input_mirror_publisher, input_mirror) = {
+        let (clipboard, input_mirror_publisher, input_mirror, kitty_file_policy, view_hidden) = {
             let guard = terminal.lock();
             let (publisher, reader) = terminal41::input_mirror_channel(&guard);
-            (guard.pane().clipboard.clone(), publisher, reader)
+            (
+                guard.pane().clipboard.clone(),
+                publisher,
+                reader,
+                guard.kitty_file_policy_handle(),
+                guard.is_view_hidden(),
+            )
         };
         let terminal = SyncedTerminal::new(terminal, input_mirror_publisher);
         let presentation_owner = crate::session::PresenterId::next();
@@ -340,10 +368,13 @@ impl PaneSession {
             terminal,
             clipboard,
             input_mirror,
+            kitty_file_policy,
             terminal_worker,
             pty,
             window_sync_epoch,
             synced_grid: None,
+            pending_grid_resize_epoch: None,
+            view_hidden,
             presentation_owner,
             writer,
             pending_focus_report: None,

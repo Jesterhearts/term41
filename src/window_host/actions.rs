@@ -170,8 +170,15 @@ fn run_action(
         }
         Action::ToggleOutputRecording => toggle_output_recording(host, tab_id),
         Action::CycleEmojiCompatibility => {
-            if let Some(endpoint) = host.input.endpoints.get(&tab_id) {
-                let mode = endpoint.terminal.lock().cycle_emoji_compatibility_mode();
+            let mode = host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .and_then(|endpoint| {
+                    endpoint.run_host_command(terminal41::HostCommand::CycleEmojiCompatibility)
+                })
+                .and_then(|effects| effects.emoji_compatibility_mode);
+            if let Some(mode) = mode {
                 info!("emoji compatibility mode: {}", mode.label());
                 show_toast(host, format!("Emoji compatibility: {}", mode.label()));
             }

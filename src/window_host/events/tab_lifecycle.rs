@@ -740,10 +740,11 @@ pub(in crate::window_host) fn sync_all_tab_visibilities(host: &mut WindowHost) {
         host.mouse.hovered_pane = None;
         super::notify_pointer_left(host, hovered);
     }
-    for (&pane_id, endpoint) in &host.input.endpoints {
+    for (&pane_id, endpoint) in &mut host.input.endpoints {
         let hidden = !visible.contains(&pane_id);
-        if endpoint.terminal.lock().set_view_hidden(hidden) {
-            endpoint.wake_terminal();
+        if endpoint.view_hidden != hidden {
+            endpoint.view_hidden = hidden;
+            endpoint.run_host_command(terminal41::HostCommand::SetViewHidden(hidden));
         }
     }
 }

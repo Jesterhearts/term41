@@ -775,7 +775,9 @@ pub(crate) fn prepare_terminal_frame(
             )
         }
     } else {
-        if incoming.visuals.resized() {
+        if incoming.visuals.resized()
+            || route.has_pending_resize(incoming.visuals.host_resize_epoch)
+        {
             return prepare_pending_terminal_frame(incoming, route, worker_failed);
         }
         let sampled_at = Instant::now();
@@ -1886,4 +1888,39 @@ fn ctrl_hover_suppresses_links_when_synchronized_update_enables_mouse_tracking()
         None,
     );
     assert_eq!(frame.panes[0].terminal.hovered_link, None);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn prepare_terminal_frame_keeps_stale_pre_resize_snapshot_pending_after_newer_publish() {
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let stale_snapshot = Arc::new(terminal41::snapshot_terminal(&mut tab.terminal.lock()));
+
+    let epoch = tab.route.begin_resize_epoch();
+    let resized_snapshot = {
+        let mut terminal = tab.terminal.lock();
+        terminal.mark_host_resize_epoch(epoch);
+        Arc::new(terminal41::snapshot_terminal(&mut terminal))
+    };
+
+    let stale_frame = prepare_terminal_frame(
+        &stale_snapshot,
+        &tab.route,
+        false,
+        FrameRowPitch::Fixed(20.0),
+        None,
+    );
+    assert!(matches!(
+        stale_frame.source,
+        TerminalFrameSource::PendingSnapshot { .. }
+    ));
+
+    let fresh_frame = prepare_terminal_frame(
+        &resized_snapshot,
+        &tab.route,
+        false,
+        FrameRowPitch::Fixed(20.0),
+        None,
+    );
+    assert!(matches!(fresh_frame.source, TerminalFrameSource::Live));
 }

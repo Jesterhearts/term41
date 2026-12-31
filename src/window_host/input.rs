@@ -145,6 +145,7 @@ pub(super) fn apply_window_effects(
         pointer_changed,
         bell,
         command_finished,
+        emoji_compatibility_mode,
     } = effects;
     if input_context_changed
         && let Some((request, key)) = super::shell_editing::confirm_shell_submission(target)
@@ -174,6 +175,13 @@ pub(super) fn apply_window_effects(
     if let Some(exit) = command_finished {
         super::notifications::command_finished(host, tab_id, Some(exit.into()));
     }
+    if let Some(mode) = emoji_compatibility_mode {
+        info!("emoji compatibility mode: {}", mode.label());
+        crate::window_host::interaction::show_toast(
+            host,
+            format!("Emoji compatibility: {}", mode.label()),
+        );
+    }
     if !input_context_changed {
         return;
     }
@@ -199,14 +207,34 @@ pub(super) fn report_terminal_focus(
     focused: bool,
     now: Instant,
 ) -> io::Result<()> {
-    // Re-read the terminal modes on retry in case the application disabled
-    // focus reports.
-    let effects = apply_host_input(
-        &mut target.terminal.lock(),
-        HostInput::FocusChanged { focused },
-    );
+    // Re-read the published modes on retry in case the application disabled
+    // focus reports. Only DEC locator leave mutates pane state on focus loss.
+    let mirror = target.input_mirror();
+    let host_bytes = if !focused
+        && matches!(
+            mirror.mouse_tracking,
+            terminal41::MouseTracking::Locator { .. }
+        ) {
+        // Keep DEC locator leave synchronized with locator mouse reporting and
+        // on the ordered focus-report delivery path until locator input moves
+        // onto the worker queue together.
+        apply_host_input(
+            &mut target.terminal.lock(),
+            HostInput::FocusChanged { focused: false },
+        )
+        .host_bytes
+    } else {
+        let mut bytes = Vec::new();
+        terminal41::host::report_focus_change(
+            &mut bytes,
+            mirror.keyboard_modes.c1,
+            mirror.focus_reporting,
+            focused,
+        );
+        bytes
+    };
     target.pending_focus_report = None;
-    match target.writer.write_focus_report(effects.host_bytes) {
+    match target.writer.write_focus_report(host_bytes) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             // The latest transition replaces any earlier report that could not
             // be queued.
@@ -4722,6 +4750,7 @@ mod tests {
                 name: "recording-toggle-test".into(),
                 terminal,
                 pty_reader: output,
+                pty_resize: None,
                 snapshot_publisher: publisher,
                 input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),

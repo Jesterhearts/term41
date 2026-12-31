@@ -12,14 +12,17 @@ use futures_util::FutureExt;
 use parking_lot::Mutex;
 use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
+use pty_pipe41::PtyResize;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
+use crate::HostCommand;
 use crate::InputMirrorPublisher;
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
+use crate::host_command::enqueue_coalesced;
 use crate::runtime;
 
 // Keep terminal parsing off the PTY reactor. Each task owns one parser
@@ -48,8 +51,21 @@ pub struct TerminalThread {
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     output_prefix: Arc<Mutex<VecDeque<OutputPrefixRequest>>>,
+    host_commands_pending: Arc<AtomicBool>,
+    host_commands: Arc<Mutex<VecDeque<HostCommand>>>,
     /// Shared with the PTY and the window host before the task starts.
     pub wake: Arc<Notify>,
+}
+
+fn clear_host_commands(
+    pending: &AtomicBool,
+    queue: &Mutex<VecDeque<HostCommand>>,
+) {
+    let mut locked = queue.lock();
+    pending.store(false, Ordering::Release);
+    let dropped = std::mem::take(&mut *locked);
+    drop(locked);
+    drop(dropped);
 }
 
 pub(crate) struct OutputPrefixRequest {
@@ -93,6 +109,7 @@ pub struct TerminalTaskSpec {
     pub name: String,
     pub terminal: Arc<Mutex<Terminal>>,
     pub pty_reader: PtyReader,
+    pub pty_resize: Option<PtyResize>,
     pub snapshot_publisher: TermSnapshotPublisher,
     pub input_mirror_publisher: InputMirrorPublisher,
     pub snapshot_ready: SnapshotReady,
@@ -115,12 +132,43 @@ impl TerminalThread {
             stop: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             output_prefix: Arc::default(),
+            host_commands_pending: Arc::new(AtomicBool::new(false)),
+            host_commands: Arc::default(),
             wake: Arc::default(),
         }
     }
 
+    pub fn is_started(&self) -> bool {
+        self.starting.load(Ordering::Acquire)
+    }
+
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// Whether the worker task has started and is still accepting queued host
+    /// commands.
+    pub fn is_accepting_commands(&self) -> bool {
+        self.is_started() && !self.has_failed() && !self.stop.load(Ordering::Acquire)
+    }
+
+    /// Queue a host command to run with exclusive terminal access on the
+    /// worker task. Coalesceable commands supersede older queued updates in
+    /// the trailing coalesceable run. Returns `false` if the worker has
+    /// stopped or failed.
+    pub fn submit_host_command(
+        &self,
+        command: HostCommand,
+    ) -> bool {
+        let mut queue = self.host_commands.lock();
+        if self.has_failed() || self.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        enqueue_coalesced(&mut queue, command);
+        self.host_commands_pending.store(true, Ordering::Release);
+        drop(queue);
+        self.wake.notify_one();
+        true
     }
 
     /// The window handles startup errors separately from task failures.
@@ -170,6 +218,7 @@ impl TerminalThread {
             name,
             terminal,
             pty_reader,
+            pty_resize,
             snapshot_publisher,
             input_mirror_publisher,
             snapshot_ready,
@@ -186,6 +235,8 @@ impl TerminalThread {
         let failed = self.failed.clone();
         let wake = self.wake.clone();
         let output_prefix = self.output_prefix.clone();
+        let host_commands_pending = self.host_commands_pending.clone();
+        let host_commands = self.host_commands.clone();
 
         let runtime = match parser_runtime() {
             Ok(runtime) => runtime,
@@ -193,6 +244,7 @@ impl TerminalThread {
                 self.starting.store(false, Ordering::Release);
                 self.failed.store(true, Ordering::Release);
                 cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::ReadFailed);
+                clear_host_commands(&self.host_commands_pending, &self.host_commands);
                 return Err(err);
             }
         };
@@ -203,8 +255,10 @@ impl TerminalThread {
             let mut prefix = None;
             let task = runtime::run_terminal_task(
                 runtime::TaskIo {
+                    name: &name,
                     terminal,
                     pty_reader,
+                    pty_resize,
                     snapshot_publisher,
                     input_mirror_publisher,
                     snapshot_ready: &*snapshot_ready,
@@ -217,6 +271,8 @@ impl TerminalThread {
                     output_prefix: &output_prefix,
                     prefix: &mut prefix,
                     output_drained: &mut output_drained,
+                    host_commands_pending: &host_commands_pending,
+                    host_commands: &host_commands,
                 },
             );
             if AssertUnwindSafe(task).catch_unwind().await.is_err() {
@@ -230,9 +286,11 @@ impl TerminalThread {
                         catch_unwind(AssertUnwindSafe(|| notify(TerminalOutputEnd::WorkerFailed)));
                 }
                 cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::ReadFailed);
+                clear_host_commands(&host_commands_pending, &host_commands);
                 let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
             } else {
                 cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::DrainTimeout);
+                clear_host_commands(&host_commands_pending, &host_commands);
             }
         });
         Ok(())
@@ -244,6 +302,7 @@ impl Drop for TerminalThread {
         self.stop.store(true, Ordering::Release);
         if !self.starting.load(Ordering::Acquire) {
             cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::DrainTimeout);
+            clear_host_commands(&self.host_commands_pending, &self.host_commands);
         } else {
             self.wake.notify_one();
         }

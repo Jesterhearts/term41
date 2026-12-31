@@ -1,9 +1,9 @@
+use std::sync::Arc;
+
 use config41::Config;
 use font41::FontSystem;
-use terminal41::Terminal;
-use terminal41::settings::RuntimeSettings;
+use terminal41::HostCommand;
 
-use crate::session::pty_geometry;
 use crate::window_host::PaneSession;
 
 pub(crate) fn resize_tab_to_grid(
@@ -11,57 +11,45 @@ pub(crate) fn resize_tab_to_grid(
     cols: u32,
     rows: u32,
     fonts: &FontSystem,
-) {
-    let mut terminal = tab.terminal.lock();
-    let outcome = view41::sync_view_grid(&mut terminal, &tab.pty, (cols, rows), fonts);
-    handle_sync_outcome(tab, outcome);
+) -> Option<u64> {
+    let resize_epoch = tab
+        .terminal_worker
+        .is_accepting_commands()
+        .then(|| tab.route.begin_resize_epoch());
+    tab.run_host_command(HostCommand::ResizeGrid {
+        cols,
+        rows,
+        cell_width: fonts.cell_width(),
+        cell_height: fonts.cell_height(),
+        coverage: Arc::new(fonts.glyph_coverage()),
+        resize_epoch,
+    });
+    resize_epoch
 }
 
 pub(crate) fn update_terminal_cell_dimensions(
     tab: &PaneSession,
     fonts: &FontSystem,
 ) {
-    let mut terminal = tab.terminal.lock();
-    let outcome = view41::sync_view_cell_dimensions(&mut terminal, &tab.pty, fonts);
-    handle_sync_outcome(tab, outcome);
-}
-
-fn finish_tab_resize(
-    tab: &PaneSession,
-    terminal: &mut Terminal,
-) {
-    if let Err(error) = tab.pty.resize_to(pty_geometry(terminal)) {
-        warn!("could not resize PTY for tab {}: {error}", tab.id.0);
-        tab.wake_terminal();
-        return;
-    }
-    terminal.queue_resize_report();
-    tab.wake_terminal();
+    let resize_epoch = tab
+        .terminal_worker
+        .is_accepting_commands()
+        .then(|| tab.route.begin_resize_epoch());
+    tab.run_host_command(HostCommand::CellDimensions {
+        cell_width: fonts.cell_width(),
+        cell_height: fonts.cell_height(),
+        coverage: Arc::new(fonts.glyph_coverage()),
+        resize_epoch,
+    });
 }
 
 pub(crate) fn retry_tab_pty_size(
     tab: &PaneSession,
     fonts: &FontSystem,
 ) {
-    let mut terminal = tab.terminal.lock();
-    let outcome = view41::retry_view_pty_size(&mut terminal, &tab.pty, fonts);
-    handle_sync_outcome(tab, outcome);
-}
-
-fn handle_sync_outcome(
-    tab: &PaneSession,
-    outcome: view41::ViewSyncOutcome,
-) {
-    match outcome {
-        view41::ViewSyncOutcome::Unchanged => {}
-        view41::ViewSyncOutcome::Resized => {
-            tab.wake_terminal();
-        }
-        view41::ViewSyncOutcome::ResizeFailed(error) => {
-            warn!("could not resize PTY for tab {}: {error}", tab.id.0);
-            tab.wake_terminal();
-        }
-    }
+    tab.run_host_command(HostCommand::RetryPtySize {
+        coverage: Arc::new(fonts.glyph_coverage()),
+    });
 }
 
 pub(crate) fn apply_tab_settings(
@@ -80,7 +68,7 @@ pub(crate) fn apply_tab_permissions(
 ) {
     let mut permissions = config.feature_permissions.clone();
     permissions.host_resize &= !is_split;
-    tab.terminal.lock().set_feature_permissions(permissions);
+    tab.run_host_command(HostCommand::SetFeaturePermissions(Box::new(permissions)));
 }
 
 pub(crate) fn apply_tab_settings_for_pane(
@@ -90,33 +78,16 @@ pub(crate) fn apply_tab_settings_for_pane(
     is_split: bool,
 ) {
     let allow_host_resize = config.feature_permissions.host_resize && !is_split;
-    let mut terminal = tab.terminal.lock();
-    let before = (terminal.viewport().cols, terminal.viewport().rows);
-    apply_terminal_settings(&mut terminal, config, approved_trim_limit);
-    if terminal.pane().protocol.feature_permissions.host_resize != allow_host_resize {
-        terminal.with_pane_mut(|pane| {
-            pane.protocol.feature_permissions.host_resize = allow_host_resize;
-        });
-    }
-    if before != (terminal.viewport().cols, terminal.viewport().rows) {
-        finish_tab_resize(tab, &mut terminal);
-    } else {
-        tab.wake_terminal();
-    }
-}
-
-fn apply_terminal_settings(
-    terminal: &mut Terminal,
-    config: &Config,
-    approved_trim_limit: Option<u32>,
-) {
-    let mut settings = RuntimeSettings::from(config);
-    if let Some(approved) = approved_trim_limit {
-        settings.scrollback_lines = settings.scrollback_lines.max(approved);
-        terminal.apply_settings(settings);
-    } else {
-        terminal.apply_settings_preserving_scrollback(settings);
-    }
+    let resize_epoch = tab
+        .terminal_worker
+        .is_accepting_commands()
+        .then(|| tab.route.begin_resize_epoch());
+    tab.run_host_command(HostCommand::ApplySettings {
+        config: Box::new(config.clone()),
+        approved_trim_limit,
+        allow_host_resize,
+        resize_epoch,
+    });
 }
 
 #[cfg(test)]
@@ -124,6 +95,19 @@ fn apply_terminal_settings(
 fn apply_terminal_settings_trims_existing_scrollback_only_when_allowed() {
     use terminal41::test_support::TestTerm;
     use terminal41::view::rendered_rows_len;
+
+    let apply = |term: &mut TestTerm, config: &Config, approved_trim_limit: Option<u32>| {
+        terminal41::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            HostCommand::ApplySettings {
+                config: Box::new(config.clone()),
+                approved_trim_limit,
+                allow_host_resize: config.feature_permissions.host_resize,
+                resize_epoch: None,
+            },
+        );
+    };
 
     let mut term = TestTerm::new(16, 2, 100, 16, 8);
     for i in 0..50 {
@@ -136,14 +120,14 @@ fn apply_terminal_settings_trims_existing_scrollback_only_when_allowed() {
         scrollback_lines: 5,
         ..Config::default()
     };
-    apply_terminal_settings(&mut term.inner, &config, None);
+    apply(&mut term, &config, None);
     assert_eq!(rows(&term), initial_rows);
 
-    apply_terminal_settings(&mut term.inner, &config, Some(config.scrollback_lines));
+    apply(&mut term, &config, Some(config.scrollback_lines));
     assert_eq!(rows(&term), 7);
 
     config.scrollback_lines = 3;
-    apply_terminal_settings(&mut term.inner, &config, Some(config.scrollback_lines));
+    apply(&mut term, &config, Some(config.scrollback_lines));
     assert_eq!(rows(&term), 5);
 }
 
@@ -211,6 +195,7 @@ mod tests {
                 name: "resize-test".into(),
                 terminal: tab.terminal.raw_arc().clone(),
                 pty_reader: reader,
+                pty_resize: Some(tab.pty.resize_handle()),
                 snapshot_publisher: publisher,
                 input_mirror_publisher: tab.terminal.publisher(),
                 snapshot_ready: Box::new(|| {}),

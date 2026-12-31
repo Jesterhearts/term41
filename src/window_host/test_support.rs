@@ -942,6 +942,7 @@ pub(crate) fn test_running_pty(
             name: format!("test-terminal-{}", id.0),
             terminal: pane.terminal.raw_arc().clone(),
             pty_reader: reader,
+            pty_resize: Some(pane.pty.resize_handle()),
             snapshot_publisher: publisher,
             input_mirror_publisher: pane.terminal.publisher(),
             snapshot_ready: Box::new(|| {}),

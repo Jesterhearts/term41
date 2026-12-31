@@ -640,7 +640,8 @@ impl WindowHost {
                 if let Some(pane) = self.input.endpoints.get_mut(&pane_id) {
                     if is_split || pane.window_sync_epoch != epoch || pane.synced_grid != Some(grid)
                     {
-                        resize_tab_to_grid(pane, grid.0, grid.1, &self.session.font_system);
+                        pane.pending_grid_resize_epoch =
+                            resize_tab_to_grid(pane, grid.0, grid.1, &self.session.font_system);
                         pane.window_sync_epoch = epoch;
                         pane.synced_grid = Some(grid);
                     } else {
@@ -658,12 +659,7 @@ impl WindowHost {
         let configured = self.session.config.feature_permissions.host_resize;
         for pane in self.input.endpoints.values() {
             let allow = configured && !self.session.splits.is_pane_split(pane.id);
-            let mut terminal = pane.terminal.lock();
-            if terminal.pane().protocol.feature_permissions.host_resize != allow {
-                terminal.with_pane_mut(|pane| {
-                    pane.protocol.feature_permissions.host_resize = allow;
-                });
-            }
+            pane.run_host_command(terminal41::HostCommand::SetHostResizePermission(allow));
         }
     }
 
@@ -676,12 +672,7 @@ impl WindowHost {
         let allow = configured && panes.len() <= 1;
         for pane_id in panes {
             if let Some(pane) = self.input.endpoints.get(&pane_id) {
-                let mut terminal = pane.terminal.lock();
-                if terminal.pane().protocol.feature_permissions.host_resize != allow {
-                    terminal.with_pane_mut(|pane| {
-                        pane.protocol.feature_permissions.host_resize = allow;
-                    });
-                }
+                pane.run_host_command(terminal41::HostCommand::SetHostResizePermission(allow));
             }
         }
     }

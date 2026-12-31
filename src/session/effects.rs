@@ -2,12 +2,10 @@ use std::io;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::io::clipboard::ClipboardApproval;
 use view41::ViewId;
 
-use super::launch::pty_geometry;
 use super::route::SessionRoute;
 use crate::app_events::AppEvent;
 use crate::app_events::WindowEventSender;
@@ -74,6 +72,7 @@ pub(crate) struct WindowEffects {
     pub(crate) kitty_notifications: terminal41::NotificationBatch,
     pub(crate) pointer_changed: bool,
     pub(crate) command_finished: Option<i32>,
+    pub(crate) emoji_compatibility_mode: Option<config41::EmojiCompatibilityMode>,
     pub(crate) reply_error: Option<io::Error>,
 }
 
@@ -127,6 +126,9 @@ impl PendingEffects {
         }
         pending.resize_request = effects.resize_request.or(pending.resize_request);
         pending.command_finished = effects.command_finished.or(pending.command_finished);
+        pending.emoji_compatibility_mode = effects
+            .emoji_compatibility_mode
+            .or(pending.emoji_compatibility_mode);
         if let Err(error) = result {
             pending.reply_error = Some(error);
         }
@@ -145,7 +147,6 @@ pub(super) struct PtyEffects {
     pub(super) id: ViewId,
     pub(super) events: WindowEventSender,
     pub(super) route: Arc<SessionRoute>,
-    pub(super) terminal: Arc<Mutex<Terminal>>,
     pub(super) foreground: pty_pipe41::PtyForeground,
     pub(super) replies: pty_pipe41::PtyReplyWriter,
     pub(super) pending: PendingEffects,
@@ -153,18 +154,8 @@ pub(super) struct PtyEffects {
 
 pub(super) fn handle_terminal_effects(
     state: &PtyEffects,
-    resize: &pty_pipe41::PtyResize,
     mut effects: TerminalEffects,
 ) {
-    if std::mem::take(&mut effects.text_area_changed) {
-        // Read under the same lock as window-driven resizes so an older VT
-        // update cannot overwrite newer PTY dimensions.
-        let mut terminal = state.terminal.lock();
-        match resize.resize_to(pty_geometry(&terminal)) {
-            Ok(()) => terminal.queue_resize_report(),
-            Err(error) => warn!("could not resize PTY for tab {}: {error}", state.id.0),
-        }
-    }
     let process_group = (!effects.clipboard_requests.is_empty())
         .then(|| state.foreground.process_group())
         .flatten();

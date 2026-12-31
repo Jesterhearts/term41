@@ -2,13 +2,15 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
+use terminal41::HostCommand;
+use terminal41::KittyFilePolicyHandle;
 use terminal41::KittyFileRequest;
 use terminal41::MAX_PENDING_KITTY_FILE_REPLIES;
 use terminal41::PreparedKittyFile;
-use terminal41::Terminal;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -29,8 +31,10 @@ struct KittyFileJob {
     tab_id: ViewId,
     request: KittyFileRequest,
     route: Weak<SessionRoute>,
-    terminal: Weak<Mutex<Terminal>>,
+    policy: KittyFilePolicyHandle,
     proxy: WindowProxy,
+    #[cfg(test)]
+    gate: Option<Arc<Mutex<()>>>,
 }
 
 #[derive(Default)]
@@ -38,7 +42,35 @@ pub(super) struct PendingKittyFileReplies {
     // Keep a slot from the first permission decision through delivery so
     // a rejection cannot pass a request that is still waiting for consent.
     replies: VecDeque<KittyFileReply>,
+    // Track prepared files and denial replies currently queued or rendering on
+    // the terminal worker so both queues stay within
+    // MAX_PENDING_KITTY_FILE_REPLIES.
+    in_flight_worker_replies: Arc<AtomicUsize>,
     warned_full: bool,
+}
+
+struct WorkerReplySlots {
+    counter: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl WorkerReplySlots {
+    fn acquire(
+        counter: &Arc<AtomicUsize>,
+        count: usize,
+    ) -> Self {
+        counter.fetch_add(count, Ordering::AcqRel);
+        Self {
+            counter: Arc::clone(counter),
+            count,
+        }
+    }
+}
+
+impl Drop for WorkerReplySlots {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.count, Ordering::Release);
+    }
 }
 
 enum KittyFileReply {
@@ -52,7 +84,11 @@ impl PendingKittyFileReplies {
         &mut self,
         tab_id: ViewId,
     ) -> bool {
-        if self.replies.len() < MAX_PENDING_KITTY_FILE_REPLIES {
+        let pending = self
+            .replies
+            .len()
+            .saturating_add(self.in_flight_worker_replies.load(Ordering::Acquire));
+        if pending < MAX_PENDING_KITTY_FILE_REPLIES {
             self.warned_full = false;
             return true;
         }
@@ -117,13 +153,20 @@ pub(super) fn resolve_kitty_file_request(
     else {
         return;
     };
-    if decision == PermissionDecision::Allow && request.allowed_by(&target.terminal.lock()) {
+    if decision == PermissionDecision::Allow
+        && request.allowed_by_policy(
+            &target.kitty_file_policy,
+            &host.session.config.feature_permissions,
+        )
+    {
         let job = KittyFileJob {
             tab_id,
             request: request.clone(),
             route: Arc::downgrade(&target.route),
-            terminal: Arc::downgrade(target.terminal.raw_arc()),
+            policy: target.kitty_file_policy.clone(),
             proxy: host.render.event_proxy.clone(),
+            #[cfg(test)]
+            gate: None,
         };
         match kitty_file_queue().and_then(|queue| queue.submit(job)) {
             Ok(()) => {
@@ -240,6 +283,10 @@ fn start_kitty_file_job(
 }
 
 fn prepare_kitty_file(job: KittyFileJob) -> PreparedKittyFile {
+    #[cfg(test)]
+    if let Some(gate) = &job.gate {
+        let _guard = gate.lock();
+    }
     if job
         .route
         .upgrade()
@@ -248,10 +295,9 @@ fn prepare_kitty_file(job: KittyFileJob) -> PreparedKittyFile {
         return job.request.reject();
     }
     let config = config41::config();
-    let permitted = job.terminal.upgrade().is_some_and(|terminal| {
-        job.request.allowed_by(&terminal.lock())
-            && job.request.permitted_by(&config.feature_permissions)
-    });
+    let permitted = job
+        .request
+        .allowed_by_policy(&job.policy, &config.feature_permissions);
     if permitted {
         job.request.prepare_with_limits(config.limits)
     } else {
@@ -301,20 +347,25 @@ fn flush_kitty_file_denials(
     {
         return;
     }
-    let mut error = None;
+    let mut replies = Vec::new();
+    while let Some(KittyFileReply::Denied(reply)) =
+        pending.pop_front_if(|reply| matches!(reply, KittyFileReply::Denied(_)))
     {
-        let mut terminal = target.terminal.lock();
-        while let Some(KittyFileReply::Denied(reply)) =
-            pending.pop_front_if(|reply| matches!(reply, KittyFileReply::Denied(_)))
-        {
-            if let Err(rejected) = terminal.queue_host_reply(&reply) {
-                error = Some(rejected);
-            }
-        }
+        replies.push(reply);
     }
-    target.wake_terminal();
-    if let Some(error) = error {
-        host.show_pty_write_error(error, PtyWriteKind::Reply);
+    let slot = target.terminal_worker.is_started().then(|| {
+        Box::new(WorkerReplySlots::acquire(
+            &target.pending_kitty_file_replies.in_flight_worker_replies,
+            replies.len(),
+        )) as terminal41::HostCommandSlot
+    });
+    if let Some(effects) = target.run_host_command(HostCommand::KittyFileDenials { replies, slot })
+        && !effects.host_bytes.is_empty()
+    {
+        let queued = target.terminal.lock().queue_host_reply(&effects.host_bytes);
+        if let Err(error) = queued {
+            host.show_pty_write_error(error, PtyWriteKind::Reply);
+        }
     }
 }
 
@@ -329,17 +380,21 @@ fn apply_kitty_file_reply(
     if target.route.exited.load(Ordering::Acquire) {
         return;
     }
-    let queued = {
-        let mut terminal = target.terminal.lock();
-        let effects = terminal41::Terminal::apply_prepared_kitty_file_shared(
-            terminal.as_mutex_guard_mut(),
-            file,
-        );
-        terminal.queue_host_reply(&effects.host_bytes)
-    };
-    target.wake_terminal();
-    if let Err(error) = queued {
-        host.show_pty_write_error(error, PtyWriteKind::Reply);
+    let slot = target.terminal_worker.is_started().then(|| {
+        Box::new(WorkerReplySlots::acquire(
+            &target.pending_kitty_file_replies.in_flight_worker_replies,
+            1,
+        )) as terminal41::HostCommandSlot
+    });
+    if let Some(effects) = target.run_host_command(HostCommand::ApplyKittyFile {
+        file: Box::new(file),
+        slot,
+    }) && !effects.host_bytes.is_empty()
+    {
+        let queued = target.terminal.lock().queue_host_reply(&effects.host_bytes);
+        if let Err(error) = queued {
+            host.show_pty_write_error(error, PtyWriteKind::Reply);
+        }
     }
 }
 
@@ -551,15 +606,20 @@ mod tests {
 
     struct WorkerBlocker {
         id: ViewId,
-        terminal: Arc<Mutex<Terminal>>,
+        policy: KittyFilePolicyHandle,
+        gate: Arc<Mutex<()>>,
         route: Arc<SessionRoute>,
     }
 
     fn worker_blockers() -> [WorkerBlocker; WORKERS] {
-        std::array::from_fn(|index| WorkerBlocker {
-            id: ViewId(2 + index as u64),
-            terminal: Arc::new(Mutex::new(TestTerm::new_80x24().inner)),
-            route: Arc::new(SessionRoute::new(Default::default(), false)),
+        std::array::from_fn(|index| {
+            let terminal = TestTerm::new_80x24().inner;
+            WorkerBlocker {
+                id: ViewId(2 + index as u64),
+                policy: terminal.kitty_file_policy_handle(),
+                gate: Arc::new(Mutex::new(())),
+                route: Arc::new(SessionRoute::new(Default::default(), false)),
+            }
         })
     }
 
@@ -567,18 +627,19 @@ mod tests {
         blockers: &'a [WorkerBlocker; WORKERS],
         host: &WindowHost,
         request: KittyFileRequest,
-    ) -> Vec<parking_lot::MutexGuard<'a, Terminal>> {
+    ) -> Vec<parking_lot::MutexGuard<'a, ()>> {
         let queue = kitty_file_queue().unwrap();
         let mut stalls = Vec::new();
         for blocker in blockers {
-            stalls.push(blocker.terminal.lock());
+            stalls.push(blocker.gate.lock());
             queue
                 .submit(KittyFileJob {
                     tab_id: blocker.id,
                     request: request.clone(),
                     route: Arc::downgrade(&blocker.route),
-                    terminal: Arc::downgrade(&blocker.terminal),
+                    policy: blocker.policy.clone(),
                     proxy: host.event_proxy().clone(),
+                    gate: Some(Arc::clone(&blocker.gate)),
                 })
                 .unwrap();
         }
@@ -684,13 +745,15 @@ mod tests {
         endpoint: &PaneSession,
         tab_id: ViewId,
         request: KittyFileRequest,
+        gate: Option<Arc<Mutex<()>>>,
     ) -> KittyFileJob {
         KittyFileJob {
             tab_id,
             request,
             route: Arc::downgrade(&endpoint.route),
-            terminal: Arc::downgrade(endpoint.terminal.raw_arc()),
+            policy: endpoint.kitty_file_policy.clone(),
             proxy: host.event_proxy().clone(),
+            gate,
         }
     }
 
@@ -713,13 +776,15 @@ mod tests {
         let second = ViewId(2);
         let (first_endpoint, _first_reader) = test_pty(first, first_terminal.inner, "exec cat");
         let (second_endpoint, _second_reader) = test_pty(second, second_terminal.inner, "exec cat");
-        let stall = first_endpoint.terminal.lock();
+        let gate = Arc::new(Mutex::new(()));
+        let stall = gate.lock();
         queue
             .submit(file_job(
                 &first_window,
                 &first_endpoint,
                 first,
                 first_request.clone(),
+                Some(Arc::clone(&gate)),
             ))
             .unwrap();
         queue
@@ -728,6 +793,7 @@ mod tests {
                 &first_endpoint,
                 first,
                 first_request,
+                None,
             ))
             .unwrap();
         queue
@@ -736,6 +802,7 @@ mod tests {
                 &second_endpoint,
                 second,
                 second_request,
+                None,
             ))
             .unwrap();
 

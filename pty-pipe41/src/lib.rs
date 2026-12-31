@@ -146,12 +146,20 @@ pub struct Pty {
 }
 
 /// Resize a PTY without owning its child or reader.
+#[derive(Clone)]
 pub struct PtyResize {
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
 }
 
 impl PtyResize {
+    pub fn is_current_geometry(
+        &self,
+        geometry: PtyGeometry,
+    ) -> bool {
+        *self.sent_size.lock() == pty_size(geometry)
+    }
+
     pub fn resize_to(
         &self,
         geometry: PtyGeometry,

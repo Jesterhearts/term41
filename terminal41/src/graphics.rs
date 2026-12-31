@@ -63,13 +63,18 @@ mod upload;
 
 const MAX_CONTROL_BYTES: usize = 4096;
 
+pub use self::file::KittyFilePolicyHandle;
 pub use self::file::KittyFileRequest;
 pub(crate) use self::file::PendingKittyFiles;
 pub use self::file::PreparedKittyFile;
 use self::file::apply_decoded_kitty_file;
 pub(crate) use self::file::apply_kitty_file_with_access;
 pub(crate) use self::file::deny_kitty_file_request;
+#[cfg(feature = "native-session")]
+pub(crate) use self::file::finish_kitty_file_frame;
 pub(crate) use self::file::reject_kitty_file;
+#[cfg(feature = "native-session")]
+pub(crate) use self::file::start_kitty_file_with_access;
 pub(crate) use self::iterm::handle_iterm_graphics;
 pub use self::layout::ItermCellFit;
 pub(crate) use self::sixel::SixelPlan;
@@ -1623,7 +1628,8 @@ mod tests {
     #[test]
     fn kitty_file_media_without_decoder_is_unavailable_before_permission() {
         let mut term = TestTerm::new_80x24();
-        term.protocol.feature_permissions.kitty_graphics_files = config41::PermissionPolicy::Ask;
+        term.pane.protocol.feature_permissions.kitty_graphics_files =
+            config41::PermissionPolicy::Ask;
         term.process(b"\x1b_Ga=t,i=7,s=1,v=1,q=2;/wAA/w==\x1b\\");
 
         for action in ['T', 't', 'f'] {

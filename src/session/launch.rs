@@ -689,7 +689,6 @@ fn prepare_terminal_worker(
         id,
         events,
         route: pane.route.clone(),
-        terminal: pane.terminal.raw_arc().clone(),
         foreground: pane.foreground.clone(),
         replies: pane.writer.reply_writer(),
         pending: PendingEffects::default(),
@@ -702,6 +701,7 @@ fn prepare_terminal_worker(
         name: format!("terminal-{}", id.0),
         terminal: pane.terminal.raw_arc().clone(),
         pty_reader,
+        pty_resize: Some(resize),
         snapshot_publisher,
         input_mirror_publisher: pane.terminal.publisher(),
         snapshot_ready: Box::new(move || snapshot_route.notify_published_snapshot(&snapshots)),
@@ -714,7 +714,7 @@ fn prepare_terminal_worker(
                 &output_events,
             )
         }),
-        deliver_effects: Box::new(move |batch| handle_terminal_effects(&effects, &resize, batch)),
+        deliver_effects: Box::new(move |batch| handle_terminal_effects(&effects, batch)),
         output_drained: Box::new(move |end| {
             handle_terminal_shutdown(id, &drained_input, &drain_route, &drain_recorder, end);
         }),

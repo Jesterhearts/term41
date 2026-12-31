@@ -227,10 +227,9 @@ impl WindowHost {
             return;
         }
         self.metrics.monitor_pixels = pixels.or(self.metrics.monitor_pixels);
+        let monitor_pixels = self.metrics.monitor_pixels;
         for endpoint in self.input.endpoints.values() {
-            endpoint.terminal.lock().with_pane_mut(|pane| {
-                pane.protocol.monitor_pixels = self.metrics.monitor_pixels;
-            });
+            endpoint.run_host_command(terminal41::HostCommand::SetMonitorPixels(monitor_pixels));
         }
     }
 
@@ -341,7 +340,15 @@ pub(crate) fn request_window_size_for_tab(
         return;
     };
     let mirror = endpoint.input_mirror();
-    let (cols, rows) = (mirror.viewport_cols, mirror.total_rows);
+    let (cols, rows) = if endpoint
+        .pending_grid_resize_epoch
+        .is_some_and(|epoch| mirror.host_resize_epoch < epoch)
+        && let Some(synced) = endpoint.synced_grid
+    {
+        synced
+    } else {
+        (mirror.viewport_cols, mirror.total_rows)
+    };
     let layout = host.layout_metrics();
     if !layout.fits_grid(host.metrics.window_size, (cols, rows)) {
         host.request_inner_size(layout.grid_pixels((cols, rows)).into());

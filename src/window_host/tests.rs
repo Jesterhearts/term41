@@ -508,6 +508,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 name: "test-recording-close".into(),
                 terminal: terminal.raw_arc().clone(),
                 pty_reader: output,
+                pty_resize: None,
                 snapshot_publisher: publisher,
                 input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),

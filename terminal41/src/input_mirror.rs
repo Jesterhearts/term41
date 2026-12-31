@@ -453,9 +453,11 @@ pub struct InputMirror {
     pub paste_events: bool,
     pub paste_scope: clip41::mime::PasteScope,
     pub on_alt_screen: bool,
+    pub notifications_enabled: bool,
     pub search_active: bool,
     pub has_selection: bool,
     pub viewport_offset: u32,
+    pub host_resize_epoch: u64,
     pub viewport_cols: u32,
     pub viewport_rows: u32,
     pub total_rows: u32,
@@ -494,9 +496,11 @@ impl InputMirror {
             paste_events: pane.paste_events_enabled(),
             paste_scope: pane.paste_scope(),
             on_alt_screen: pane.on_alt_screen(),
+            notifications_enabled: pane.protocol.feature_permissions.notifications,
             search_active: false,
             has_selection: false,
             viewport_offset: 0,
+            host_resize_epoch: 0,
             viewport_cols: pane.viewport.cols,
             viewport_rows: pane.viewport.rows,
             total_rows: screen::total_rows(&pane.active, &pane.viewport),
@@ -513,6 +517,7 @@ impl InputMirror {
             search_active: view.search().is_active(),
             has_selection: view.has_selection(),
             viewport_offset: view.viewport_offset(pane),
+            host_resize_epoch: view.host_resize_epoch,
             ..Self::capture_pane(pane)
         }
     }

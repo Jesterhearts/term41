@@ -107,6 +107,7 @@ pub(crate) mod test_support {
                 name: "failed-render-test-worker".into(),
                 terminal: pane.terminal.raw_arc().clone(),
                 pty_reader: reader,
+                pty_resize: None,
                 snapshot_publisher: publisher,
                 input_mirror_publisher: pane.terminal.publisher(),
                 snapshot_ready: Box::new(move || {

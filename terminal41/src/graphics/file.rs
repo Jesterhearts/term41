@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
+use config41::FeaturePermissions;
 use config41::PermissionPolicy;
 use image41::DecodedImage;
 use image41::kitty::DeleteSelector;
@@ -56,8 +59,26 @@ pub(crate) fn apply_kitty_file_with_access(
     mut access: TerminalAccess<'_, '_>,
     file: PreparedKittyFile,
 ) -> TerminalEffects {
+    let (mut effects, frame_offload) = start_kitty_file_with_access(&mut access, file);
+    if let Some(frame_offload) = frame_offload {
+        let completed = access.without_lock(|| frame_offload.run());
+        let frame_effects = finish_kitty_file_frame(&mut access, completed);
+        effects
+            .host_bytes
+            .extend_from_slice(&frame_effects.host_bytes);
+        effects.pane_input_mirror_changed |= frame_effects.pane_input_mirror_changed;
+        effects.input_context_changed |= frame_effects.input_context_changed;
+        effects.view_input_mirror_changed |= frame_effects.view_input_mirror_changed;
+    }
+    effects
+}
+
+pub(crate) fn start_kitty_file_with_access(
+    access: &mut TerminalAccess<'_, '_>,
+    file: PreparedKittyFile,
+) -> (TerminalEffects, Option<animation::KittyFrameRenderOffload>) {
     if file.denied {
-        return reject_kitty_file(file.request);
+        return (reject_kitty_file(file.request), None);
     }
     let (pane_before, view_before) = {
         let (pane, views) = access.parts();
@@ -67,20 +88,33 @@ pub(crate) fn apply_kitty_file_with_access(
         )
     };
     let mut effects = TerminalEffects::default();
-    if let Some(frame_offload) = apply_decoded_kitty_file(
-        &mut access,
-        file.request,
-        file.image,
-        &mut effects.host_bytes,
-    ) {
-        let completed = access.without_lock(|| frame_offload.run());
-        let (pane, views) = access.parts();
-        let baseline = ProtocolBaseline::capture(pane, views, false);
-        animation::commit_rendered_frame(&mut access, completed, &mut effects.host_bytes);
-        let (pane, views) = access.parts();
-        baseline.reconcile(pane, views, DirtyHint::SCREEN);
-    }
+    let frame_offload =
+        apply_decoded_kitty_file(access, file.request, file.image, &mut effects.host_bytes);
     let (pane, views) = access.parts();
+    pane.settle_scrollback_with_views(views);
+    let pane_mirror_changed = pane_before != crate::InputMirror::capture_pane(pane);
+    effects.pane_input_mirror_changed |= pane_mirror_changed;
+    effects.input_context_changed |= pane_mirror_changed;
+    effects.view_input_mirror_changed |= view_before.changed(pane, views);
+    (effects, frame_offload)
+}
+
+pub(crate) fn finish_kitty_file_frame(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: animation::CompletedKittyFrameRenderOffload,
+) -> TerminalEffects {
+    let (pane_before, view_before, baseline) = {
+        let (pane, views) = access.parts();
+        (
+            crate::InputMirror::capture_pane(pane),
+            crate::snapshot_dirty::ViewInputContextBaseline::capture(pane, views),
+            ProtocolBaseline::capture(pane, views, false),
+        )
+    };
+    let mut effects = TerminalEffects::default();
+    animation::commit_rendered_frame(access, completed, &mut effects.host_bytes);
+    let (pane, views) = access.parts();
+    baseline.reconcile(pane, views, DirtyHint::SCREEN);
     pane.settle_scrollback_with_views(views);
     let pane_mirror_changed = pane_before != crate::InputMirror::capture_pane(pane);
     effects.pane_input_mirror_changed |= pane_mirror_changed;
@@ -138,6 +172,21 @@ struct KittyRootRevision {
     image: Option<(u32, u64)>,
 }
 
+/// Wait-free handle for checking whether a [`KittyFileRequest`] still matches
+/// the pane's Kitty file policy generation without locking the terminal.
+#[derive(Clone, Debug)]
+pub struct KittyFilePolicyHandle {
+    generation: Arc<AtomicU64>,
+}
+
+impl KittyFilePolicyHandle {
+    pub(crate) fn from_protocol(protocol: &crate::TerminalProtocolState) -> Self {
+        Self {
+            generation: Arc::clone(&protocol.kitty_file_policy_generation),
+        }
+    }
+}
+
 impl KittyFileRequest {
     /// Whether the policy that admitted this request is still current.
     pub fn allowed_by(
@@ -145,6 +194,17 @@ impl KittyFileRequest {
         terminal: &Terminal,
     ) -> bool {
         self.allowed_by_pane(terminal.pane())
+    }
+
+    /// Wait-free policy check against the pane's policy generation and the
+    /// live feature permissions.
+    pub fn allowed_by_policy(
+        &self,
+        policy: &KittyFilePolicyHandle,
+        permissions: &FeaturePermissions,
+    ) -> bool {
+        self.policy_generation == policy.generation.load(Ordering::Acquire)
+            && self.permitted_by(permissions)
     }
 
     /// Policy generation captured when this request was admitted.

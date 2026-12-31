@@ -87,6 +87,10 @@ pub struct ClientView {
     pub(crate) search: SearchState,
     /// Row-level snapshot invalidation state and sticky-prompt cache.
     pub(crate) snapshot: SnapshotState,
+    /// Latest host resize epoch applied to this view, stamped into published
+    /// snapshots and input mirrors so callers can detect stale pre-resize
+    /// state.
+    pub(crate) host_resize_epoch: u64,
     /// Frozen pre-update scene captured for one `DECSET 2026` epoch.
     pub(crate) synchronized_scene: Option<(u64, Arc<SynchronizedScene>)>,
 }
@@ -129,8 +133,17 @@ impl ClientView {
             is_search_selection: false,
             search: SearchState::new(),
             snapshot,
+            host_resize_epoch: 0,
             synchronized_scene,
         }
+    }
+
+    /// Record that a host-queued resize epoch has been applied to this view.
+    pub fn mark_host_resize_epoch(
+        &mut self,
+        epoch: u64,
+    ) {
+        self.host_resize_epoch = self.host_resize_epoch.max(epoch);
     }
 
     pub(crate) fn new_for_pane(
