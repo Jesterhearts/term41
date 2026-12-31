@@ -13,7 +13,6 @@ use crate::session::TabDestination;
 use crate::session::TabGroup;
 use crate::session::TabRestore;
 use crate::window_host::DetachedTransfer;
-use crate::window_host::InputEndpoint;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
 use crate::window_host::ViewId;
@@ -49,14 +48,12 @@ struct MovePreparation {
     request: u64,
     task: PreparationDeadline,
     group: Box<TabGroup>,
-    endpoints: Vec<(ViewId, InputEndpoint)>,
     pending_messages: Vec<(ViewId, TabMessage)>,
 }
 
 pub(super) struct PreparedMove {
     pub(super) origin: MoveOrigin,
     pub(super) group: TabGroup,
-    pub(super) endpoints: Vec<(ViewId, InputEndpoint)>,
     pub(super) pending_messages: Vec<(ViewId, TabMessage)>,
     pub(super) prepared: Box<PreparedWindow>,
 }
@@ -113,7 +110,6 @@ pub(super) struct NewWindowMove {
     pub(super) id: TabId,
     origin: MoveOrigin,
     group: TabGroup,
-    endpoints: Vec<(ViewId, InputEndpoint)>,
     pub(super) position: Option<WindowPosition>,
     pub(super) launch: crate::window_host::SessionLaunchData,
 }
@@ -205,18 +201,14 @@ impl TabMoveState {
             (focus, detached)
         };
         let launch = detached.launch();
-        let DetachedTransfer {
-            group,
-            endpoints,
-            restore,
-        } = detached;
+        let DetachedTransfer { group, restore } = detached;
         let origin = MoveOrigin {
             source,
             restore,
             focus: source_focus,
         };
         if !can_present_moved_tab(&group) {
-            self.restore_tab(windows, origin, group, endpoints, Vec::new(), None);
+            self.restore_tab(windows, origin, group, Vec::new(), None);
             return None;
         }
         match destination {
@@ -226,7 +218,6 @@ impl TabMoveState {
                     id,
                     origin,
                     group,
-                    endpoints,
                     Vec::new(),
                     window,
                     before,
@@ -238,7 +229,6 @@ impl TabMoveState {
                 id,
                 origin,
                 group,
-                endpoints,
                 position,
                 launch,
             }),
@@ -252,11 +242,7 @@ impl TabMoveState {
         preparation: std::io::Result<(u64, PreparationDeadline)>,
     ) {
         let NewWindowMove {
-            id,
-            origin,
-            group,
-            endpoints,
-            ..
+            id, origin, group, ..
         } = moved;
         match preparation {
             Ok((request, task)) => {
@@ -267,14 +253,13 @@ impl TabMoveState {
                         request,
                         task,
                         group: Box::new(group),
-                        endpoints,
                         pending_messages: Vec::new(),
                     })),
                 );
             }
             Err(error) => {
                 warn!("failed to prepare window for moved tab: {error}");
-                self.restore_tab(windows, origin, group, endpoints, Vec::new(), None);
+                self.restore_tab(windows, origin, group, Vec::new(), None);
             }
         }
     }
@@ -289,9 +274,10 @@ impl TabMoveState {
                 return None;
             };
             preparation
-                .endpoints
+                .group
+                .panes
                 .iter()
-                .any(|(view_id, _)| *view_id == id)
+                .any(|pane| pane.id == id)
                 .then_some(preparation)
         }) else {
             return false;
@@ -326,7 +312,6 @@ impl TabMoveState {
             origin,
             task,
             group,
-            endpoints,
             pending_messages,
             ..
         } = self.take_move_preparation(id);
@@ -338,7 +323,6 @@ impl TabMoveState {
                     return Some(PreparedMove {
                         origin,
                         group: *group,
-                        endpoints,
                         pending_messages,
                         prepared,
                     });
@@ -349,7 +333,7 @@ impl TabMoveState {
                 }
             }
         }
-        self.restore_tab(windows, origin, *group, endpoints, pending_messages, None);
+        self.restore_tab(windows, origin, *group, pending_messages, None);
         None
     }
 
@@ -386,12 +370,11 @@ impl TabMoveState {
             let MovePreparation {
                 origin,
                 group,
-                endpoints,
                 pending_messages,
                 ..
             } = self.take_move_preparation(id);
             warn!("timed out preparing window for moved tab");
-            self.restore_tab(windows, origin, *group, endpoints, pending_messages, None);
+            self.restore_tab(windows, origin, *group, pending_messages, None);
         }
     }
 
@@ -402,7 +385,6 @@ impl TabMoveState {
         id: TabId,
         origin: MoveOrigin,
         group: TabGroup,
-        endpoints: Vec<(ViewId, InputEndpoint)>,
         pending_messages: Vec<(ViewId, TabMessage)>,
         target: WindowAddress,
         before: Option<TabId>,
@@ -414,11 +396,11 @@ impl TabMoveState {
             .get_mut(target)
             .filter(|host| !host.session.should_exit)
         else {
-            self.restore_tab(windows, origin, group, endpoints, pending_messages, None);
+            self.restore_tab(windows, origin, group, pending_messages, None);
             return;
         };
         let waiting_for_presentation = !host.is_launch_presented();
-        if !host.attach_moved_tab_sync(group, endpoints, before, focus_generation) {
+        if !host.attach_moved_tab_sync(group, before, focus_generation) {
             if let Some(source) = windows.get_mut(origin.source) {
                 source.finish_tab_departure();
             }
@@ -452,14 +434,12 @@ impl TabMoveState {
         windows: &mut WindowTable,
         origin: MoveOrigin,
         group: TabGroup,
-        endpoints: Vec<(ViewId, InputEndpoint)>,
         pending_messages: Vec<(ViewId, TabMessage)>,
         toast: Option<&str>,
     ) {
         if let Some(source) = windows.get_mut(origin.source) {
             let focus = origin.focus.filter(|_| origin.restore.was_active);
-            let attached =
-                source.attach_moved_tab_sync(group, endpoints, origin.restore.before, focus);
+            let attached = source.attach_moved_tab_sync(group, origin.restore.before, focus);
             if attached {
                 for (view_id, message) in pending_messages {
                     source.handle_tab_message(view_id, message);
@@ -494,13 +474,12 @@ impl TabMoveState {
                 unreachable!();
             };
             if !closing.is_launch_presented()
-                && let Some((group, endpoints)) = closing.detach_unpresented_tab(id)
+                && let Some(group) = closing.detach_unpresented_tab(id)
             {
                 self.restore_tab(
                     windows,
                     pending.origin,
                     group,
-                    endpoints,
                     Vec::new(),
                     Some("The new window closed before displaying the tab. The tab was restored."),
                 );
@@ -648,7 +627,6 @@ impl TabMoveState {
                         windows,
                         preparation.origin,
                         *preparation.group,
-                        preparation.endpoints,
                         preparation.pending_messages,
                         None,
                     );
@@ -658,15 +636,8 @@ impl TabMoveState {
                         .get_mut(awaiting.target)
                         .filter(|host| !host.is_launch_presented())
                         .and_then(|host| host.detach_unpresented_tab(id));
-                    if let Some((group, endpoints)) = returned {
-                        self.restore_tab(
-                            windows,
-                            awaiting.origin,
-                            group,
-                            endpoints,
-                            Vec::new(),
-                            None,
-                        );
+                    if let Some(group) = returned {
+                        self.restore_tab(windows, awaiting.origin, group, Vec::new(), None);
                     } else if let Some(source) = windows.get_mut(awaiting.origin.source) {
                         source.finish_tab_departure();
                     }
@@ -707,10 +678,8 @@ impl TabMoveState {
                 // no scene the presenter can fall back to, closing returns the
                 // tab group to its source.
                 let unpresentable = visible.into_iter().any(|view_id| {
-                    host.view_endpoint(view_id).is_some_and(|endpoint| {
-                        endpoint.terminal_worker.upgrade().is_some_and(|worker| {
-                            worker.has_failed() && endpoint.route.presented_scene().is_none()
-                        })
+                    host.view_endpoint(view_id).is_some_and(|pane| {
+                        pane.terminal_worker.has_failed() && pane.route.presented_scene().is_none()
                     })
                 });
                 unpresentable.then_some((target.id, Ok(())))
@@ -724,8 +693,8 @@ fn can_present_moved_tab(group: &TabGroup) -> bool {
     group
         .panes
         .iter()
-        .filter(|tab| visible.contains(&tab.id))
-        .all(|tab| !tab.terminal_thread.has_failed() || tab.route.presented_scene().is_some())
+        .filter(|pane| visible.contains(&pane.id))
+        .all(|pane| !pane.terminal_worker.has_failed() || pane.route.presented_scene().is_some())
 }
 
 #[cfg(all(test, unix))]
@@ -787,7 +756,6 @@ mod tests {
             id,
             moved.origin,
             moved.group,
-            moved.endpoints,
             Vec::new(),
             destination,
             None,
@@ -803,9 +771,8 @@ mod tests {
         let mut pairs = Vec::new();
         for &tab_id in tabs {
             let view_id = view_for(tab_id);
-            let (tab, endpoint, reader) = test_tab_pty(view_id, "exec cat");
-            host.input.endpoints.insert(view_id, endpoint);
-            pairs.push((tab_id, tab));
+            let (pane, reader) = test_tab_pty(view_id, "exec cat");
+            pairs.push((tab_id, pane));
             readers.insert(tab_id, reader);
         }
         host.install_test_tabs_with_ids(pairs);
@@ -860,7 +827,11 @@ mod tests {
         assert_eq!(target.session.splits.tab_ids(), vec![MOVED, TARGET]);
         assert_eq!(target.input.active_tab, Some(view_for(MOVED)));
         assert!(Arc::ptr_eq(
-            &target.session.tabs[0].route.view.lock().host_wake,
+            &target.input.endpoints[&view_for(MOVED)]
+                .route
+                .view
+                .lock()
+                .host_wake,
             &target.session.host_wake
         ));
         let endpoint = target.input.endpoints.get_mut(&view_for(MOVED)).unwrap();
@@ -889,8 +860,8 @@ mod tests {
             app.window_table
                 .get(origin)
                 .unwrap()
-                .session
-                .tabs
+                .input
+                .endpoints
                 .is_empty()
         );
         assert!(!app.window_table.get(origin).unwrap().session.should_exit);
@@ -942,8 +913,8 @@ mod tests {
             app.window_table
                 .get(destination)
                 .unwrap()
-                .session
-                .tabs
+                .input
+                .endpoints
                 .is_empty()
         );
     }
@@ -963,9 +934,8 @@ mod tests {
         let reader = readers.remove(&MOVED).unwrap();
         {
             let target = app.window_table.get_mut(destination).unwrap();
-            let worker = target.session.tabs[0].terminal_thread.clone();
-            let endpoint = target.input.endpoints.get_mut(&view_for(MOVED)).unwrap();
-            fail_terminal_worker(&worker, endpoint, reader);
+            let pane = target.input.endpoints.get_mut(&view_for(MOVED)).unwrap();
+            fail_terminal_worker(pane, reader);
         }
 
         let recovered = app.moves.recover_unpresented_moves(&app.window_table);
@@ -1023,7 +993,7 @@ mod tests {
         let dest = app.window_table.get_mut(destination).unwrap();
         dest.request_close_window_sync(None);
         assert!(dest.session.should_exit);
-        assert_eq!(dest.session.tabs.len(), 1);
+        assert_eq!(dest.input.endpoints.len(), 1);
 
         app.close_window(destination.id, Ok(()));
         assert!(app.moves.pending_moves.is_empty());
@@ -1163,7 +1133,6 @@ mod tests {
             MOVED,
             preparation.origin,
             *preparation.group,
-            preparation.endpoints,
             preparation.pending_messages,
             destination,
             None,
@@ -1230,17 +1199,16 @@ mod tests {
         let (destination, target) = unpresented_test_window(2);
         let pane_a = view_for(MOVED);
         let pane_b = ViewId(MOVED.0 + 1_000);
-        let (tab_a, ep_a, _r_a) = test_tab_pty(pane_a, "exec cat");
-        let (tab_b, ep_b, _r_b) = test_tab_pty(pane_b, "exec cat");
-        source.input.endpoints.insert(pane_a, ep_a);
-        source.input.endpoints.insert(pane_b, ep_b);
-        source.install_test_tabs_with_ids(vec![(MOVED, tab_a)]);
+        let (pane_a_session, _r_a) = test_tab_pty(pane_a, "exec cat");
+        let (mut pane_b_session, _r_b) = test_tab_pty(pane_b, "exec cat");
+        source.install_test_tabs_with_ids(vec![(MOVED, pane_a_session)]);
         assert!(source.session.splits.split_pane(
             pane_a,
             term41::split::SplitAxis::Horizontal,
             pane_b
         ));
-        source.session.tabs.push(tab_b);
+        pane_b_session.bind_presentation_owner();
+        source.input.endpoints.insert(pane_b, pane_b_session);
         source.sync_input_state();
 
         app.window_table.windows.insert(origin.id, source);
@@ -1271,11 +1239,10 @@ mod tests {
             // Installing a split targeting an unpresented transfer pane opens
             // as a separate tab rather than mutating the transferred group.
             let extra = ViewId(MOVED.0 + 2_000);
-            let (tab_c, ep_c, _r_c) = test_tab_pty(extra, "exec cat");
+            let (pane_c, _r_c) = test_tab_pty(extra, "exec cat");
             dest.install_new_tab(
                 crate::session::Session {
-                    tab: tab_c,
-                    endpoint: ep_c,
+                    pane: pane_c,
                     start_terminal: crate::session::PendingTerminalWorker::for_test(
                         crate::session::TestTerminalStart::Ready,
                     ),
@@ -1319,17 +1286,16 @@ mod tests {
         let (destination, target) = unpresented_test_window(2);
         let pane_a = view_for(MOVED);
         let pane_b = ViewId(MOVED.0 + 1_000);
-        let (tab_a, ep_a, _r_a) = test_tab_pty(pane_a, "exec cat");
-        let (tab_b, ep_b, _r_b) = test_tab_pty(pane_b, "exec cat");
-        source.input.endpoints.insert(pane_a, ep_a);
-        source.input.endpoints.insert(pane_b, ep_b);
-        source.install_test_tabs_with_ids(vec![(MOVED, tab_a)]);
+        let (pane_a_session, _r_a) = test_tab_pty(pane_a, "exec cat");
+        let (mut pane_b_session, _r_b) = test_tab_pty(pane_b, "exec cat");
+        source.install_test_tabs_with_ids(vec![(MOVED, pane_a_session)]);
         assert!(source.session.splits.split_pane(
             pane_a,
             term41::split::SplitAxis::Horizontal,
             pane_b
         ));
-        source.session.tabs.push(tab_b);
+        pane_b_session.bind_presentation_owner();
+        source.input.endpoints.insert(pane_b, pane_b_session);
         source.sync_input_state();
 
         app.window_table.windows.insert(origin.id, source);
@@ -1367,11 +1333,12 @@ mod tests {
         move_to_unpresented_new_window(&mut app, origin, MOVED, destination);
 
         let dest = app.window_table.get_mut(destination).unwrap();
-        dest.session.tabs[0]
+        let moved_view = view_for(MOVED);
+        dest.input.endpoints[&moved_view]
             .route
             .exited
             .store(true, std::sync::atomic::Ordering::Release);
-        dest.session.tabs[0]
+        dest.input.endpoints[&moved_view]
             .route
             .output_end
             .set(terminal41::TerminalOutputEnd::Pty(
@@ -1379,9 +1346,9 @@ mod tests {
             ))
             .unwrap();
         dest.drain_child_exit_notifications();
-        assert_eq!(dest.session.tabs.len(), 1);
+        assert_eq!(dest.input.endpoints.len(), 1);
         assert!(
-            !dest.session.tabs[0]
+            !dest.input.endpoints[&moved_view]
                 .route
                 .reported_exit
                 .load(std::sync::atomic::Ordering::Acquire)

@@ -8,8 +8,8 @@ use super::PasteFailure;
 use super::PendingLocalPaste;
 use super::PendingPasteInput;
 use super::fail_local_paste;
-use crate::window_host::InputEndpoint;
 use crate::window_host::InputRuntime;
+use crate::window_host::PaneSession;
 use crate::window_host::PermissionDecision;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
@@ -53,7 +53,7 @@ pub(super) fn prepare_terminal_paste(
 }
 
 pub(super) fn finish_kitty_paste(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     target: PasteTerminalState,
     c1: C1Mode,
     kind: ClipboardKind,
@@ -204,7 +204,7 @@ pub(in crate::window_host) fn resolve_raw_paste(
 }
 
 pub(super) fn finish_terminal_paste(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     target: PasteTerminalState,
     bytes: Vec<u8>,
     framing: Option<C1Mode>,
@@ -239,7 +239,7 @@ pub(super) fn finish_terminal_paste(
         &mut endpoint.shell_editor.editing,
         target.prompt(),
     );
-    endpoint.terminal_thread.notify();
+    endpoint.wake_terminal();
     Ok(())
 }
 

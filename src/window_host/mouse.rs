@@ -92,12 +92,12 @@ pub(super) use self::reporting::release_tab_mouse_buttons;
 use self::reporting::report_mouse_press_to_app;
 use self::reporting::send_reported_mouse_button;
 use self::reporting::terminal_mouse_button;
-use super::InputEndpoint;
 #[cfg(test)]
 use super::KeyboardRuntime;
 use super::ModalInput;
 #[cfg(test)]
 use super::MouseReportPosition;
+use super::PaneSession;
 use super::PermissionDecision;
 #[cfg(test)]
 use super::PopupRerunPasteTarget;
@@ -842,7 +842,7 @@ struct PointerTerminalSnapshot {
 
 impl PointerTerminalSnapshot {
     fn capture(
-        target: &InputEndpoint,
+        target: &PaneSession,
         terminal: &Terminal,
         scene: Option<&PresentedTerminalScene>,
         pointer: SelectionPointer<'_>,
@@ -1043,7 +1043,6 @@ mod tab_drag_tests {
     fn tab_menu_new_tab_to_right_anchors_on_the_right_clicked_tab() {
         use terminal41::test_support::TestTerm;
 
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
         use crate::window_host::test_support::ready_echo_pty;
@@ -1054,21 +1053,12 @@ mod tab_drag_tests {
 
         let [tab_a, tab_b, tab_c] = [TabId(10), TabId(20), TabId(30)];
         let [view_a, view_b, view_c] = [ViewId(1), ViewId(2), ViewId(3)];
-        let (mut endpoint_a, pty_a, _reader_a) =
-            ready_echo_pty(view_a, TestTerm::new_80x24().inner);
-        let (mut endpoint_b, pty_b, _reader_b) =
-            ready_echo_pty(view_b, TestTerm::new_80x24().inner);
-        let (mut endpoint_c, pty_c, _reader_c) =
-            ready_echo_pty(view_c, TestTerm::new_80x24().inner);
-        endpoint_a.launch.umask = Some(0o011);
-        endpoint_b.launch.umask = Some(0o022);
-        endpoint_c.launch.umask = Some(0o033);
-        let ta = tab_from_pty(view_a, &endpoint_a, pty_a, Default::default());
-        let tb = tab_from_pty(view_b, &endpoint_b, pty_b, Default::default());
-        let tc = tab_from_pty(view_c, &endpoint_c, pty_c, Default::default());
-        host.input.endpoints.insert(view_a, endpoint_a);
-        host.input.endpoints.insert(view_b, endpoint_b);
-        host.input.endpoints.insert(view_c, endpoint_c);
+        let (mut ta, _reader_a) = ready_echo_pty(view_a, TestTerm::new_80x24().inner);
+        let (mut tb, _reader_b) = ready_echo_pty(view_b, TestTerm::new_80x24().inner);
+        let (mut tc, _reader_c) = ready_echo_pty(view_c, TestTerm::new_80x24().inner);
+        ta.launch.umask = Some(0o011);
+        tb.launch.umask = Some(0o022);
+        tc.launch.umask = Some(0o033);
         host.install_test_tabs_with_ids(vec![(tab_a, ta), (tab_b, tb), (tab_c, tc)]);
         // Keep tab_c active while right-clicking tab_a.
         host.activate_pane_sync(view_c);
@@ -1118,13 +1108,10 @@ mod tab_drag_tests {
         click_menu_new_tab(&mut host, 1);
         assert!(host.session.tab_launches.take_queued_launch().is_none());
 
-        let (opened_endpoint, opened_pty, _reader_opened) =
-            ready_echo_pty(ViewId(4), TestTerm::new_80x24().inner);
-        let opened_tab = tab_from_pty(ViewId(4), &opened_endpoint, opened_pty, Default::default());
+        let (opened_pane, _reader_opened) = ready_echo_pty(ViewId(4), TestTerm::new_80x24().inner);
         host.install_new_tab(
             crate::session::Session {
-                tab: opened_tab,
-                endpoint: opened_endpoint,
+                pane: opened_pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -1221,7 +1208,7 @@ fn set_mouse_grid(
 fn install_active_tab(
     host: &mut WindowHost,
     tab: ViewId,
-    endpoint: InputEndpoint,
+    endpoint: PaneSession,
     gutter_width: u32,
 ) {
     assert!(host.input.endpoints.is_empty());
@@ -1336,9 +1323,8 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"some text");
-        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
-        let snapshot_wake = Arc::new(tokio::sync::Notify::new());
-        endpoint.terminal_thread = snapshot_wake.clone().into();
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
+        let snapshot_wake = endpoint.terminal_worker.wake.clone();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         set_mouse_grid(&mut host, 1, Some(tab));
@@ -1562,7 +1548,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1000h\x1b[?1006h");
-        let (mut endpoint, _pty) = endpoint_with_pending_submission(tab, term);
+        let mut endpoint = endpoint_with_pending_submission(tab, term);
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1736,7 +1722,7 @@ mod tests {
             term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07c\x1b]133;C\x07no\x1b]133;D;0\x07");
             term.process(b"\x1b]133;A\x07$ next");
             term.set_viewport_offset(u32::MAX);
-            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
             let terminal = endpoint.terminal.clone();
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -1787,7 +1773,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07b\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
         term.process(b"\x1b]133;A\x07$ next");
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let displayed = PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -1848,7 +1834,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ next");
         term.set_viewport_offset(u32::MAX);
         term.update_search(view::SearchAction::Open);
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let terminal = endpoint.terminal.clone();
         install_active_tab(&mut host, tab, endpoint, 12);
         let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
@@ -1935,7 +1921,7 @@ mod tests {
             .clipboard
             .set(ClipboardKind::Primary, "primary text");
         term.update_search(view::SearchAction::Open);
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let displayed = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -2047,7 +2033,7 @@ mod tests {
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[1$~one\r\ntwo\r\nthree\r\n\x1b]8;;https://example.com\x07last row\x1b]8;;\x07\x1b[?1000;1006h");
         assert_eq!(term.viewport().rows, 3);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
         install_active_tab(&mut host, tab, endpoint, 12);
@@ -2189,22 +2175,8 @@ mod tests {
             term.process(b"one\r\ntwo\r\nthree\x1b[?1003;1006h");
             ready_echo_pty(tab, term.inner)
         };
-        let (first_endpoint, first_pty, mut first_reader) = spawn(first);
-        let (second_endpoint, second_pty, mut second_reader) = spawn(second);
-        let t1 = crate::renderer::test_support::tab_from_pty(
-            first,
-            &first_endpoint,
-            first_pty,
-            Default::default(),
-        );
-        let t2 = crate::renderer::test_support::tab_from_pty(
-            second,
-            &second_endpoint,
-            second_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(first, first_endpoint);
-        host.input.endpoints.insert(second, second_endpoint);
+        let (t1, mut first_reader) = spawn(first);
+        let (t2, mut second_reader) = spawn(second);
         host.session.config.gutter = false;
         let cw = host.session.font_system.cell_width();
         let ch = host.session.font_system.cell_height();
@@ -2311,7 +2283,7 @@ mod tests {
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"\x1b[?1049h");
         let (_, captured) = terminal41::terminal_snapshot_buffer(&mut term.inner);
-        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, _reader) = ready_echo_pty(tab, term.inner);
         install_active_tab(&mut host, tab, endpoint, 12);
         host.metrics.window_size = (76, 72);
         host.mouse.pos = (0.0, 30.0);
@@ -2516,7 +2488,7 @@ mod displayed_selection_tests {
         term.pane()
             .clipboard
             .set(ClipboardKind::Clipboard, "clipboard");
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
         host.render.input_state.lock().last_presented_tab = Some(tab);
         host.metrics.window_size = (640, 408);
@@ -2556,7 +2528,7 @@ mod displayed_selection_tests {
         term.pane()
             .clipboard
             .set_primary_selection("primary".into());
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let scene = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -2661,7 +2633,7 @@ mod displayed_selection_tests {
         term.pane()
             .clipboard
             .set_primary_selection("primary".into());
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let presented = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -2719,7 +2691,7 @@ mod displayed_selection_tests {
         term.pane()
             .clipboard
             .set(ClipboardKind::Clipboard, "clipboard");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         set_mouse_grid(&mut host, 2, Some(first));
         let bar = renderer41::layout::tab_bar_height(16);
@@ -2754,7 +2726,7 @@ mod displayed_selection_tests {
         let mut term = TestTerm::new_80x24();
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"visible text\x1b[?2026h\rprivate text");
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let (scene, _) = crate::session::scene_for_synchronized_update(
             endpoint.snapshot_output.lock().output_buffer(),
             None,
@@ -2872,7 +2844,7 @@ mod displayed_selection_tests {
         assert!(term.has_selection());
         term.process(b"\x1b[?2026h\x1b[2J");
         assert!(!term.has_selection());
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let (scene, _) = crate::session::scene_for_synchronized_update(
             endpoint.snapshot_output.lock().output_buffer(),
             None,
@@ -2921,7 +2893,7 @@ mod displayed_selection_tests {
             let mut term = TestTerm::new_80x24();
             term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.process(b"visible text\r\nsecond row");
-            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
             let scene = crate::session::PresentedTerminalScene {
                 snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
                 images: Default::default(),
@@ -3034,7 +3006,7 @@ mod displayed_selection_tests {
             .collect::<Vec<_>>()
             .join("\r\n");
         term.process(lines.as_bytes());
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let scene = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -3098,7 +3070,7 @@ mod displayed_selection_tests {
             .collect::<Vec<_>>()
             .join("\r\n");
         term.process(lines.as_bytes());
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         let scene = crate::session::PresentedTerminalScene {
             snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
             images: Default::default(),
@@ -3168,7 +3140,7 @@ mod displayed_selection_tests {
             let mut term = TestTerm::new_80x24();
             term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.process(b"visible text\r\nsecond row");
-            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
             let scene = crate::session::PresentedTerminalScene {
                 snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
                 images: Default::default(),
@@ -3245,23 +3217,16 @@ mod displayed_selection_tests {
         }
         right_term.process(b"\x1b[?1000h\x1b[?1006h");
 
-        let (left_ep, left_pty, left_worker) =
+        let mut left_pane =
             super::super::test_support::test_running_pty(left, left_term.inner, "exec cat");
-        let (right_ep, right_pty, mut right_reader) =
+        let (mut right_pane, mut right_reader) =
             super::super::test_support::ready_echo_pty(right, right_term.inner);
-        let left_tab =
-            crate::renderer::test_support::tab_from_pty(left, &left_ep, left_pty, left_worker);
-        let right_tab = crate::renderer::test_support::tab_from_pty(
-            right,
-            &right_ep,
-            right_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(left, left_ep);
-        host.input.endpoints.insert(right, right_ep);
+        left_pane.bind_presentation_owner();
+        right_pane.bind_presentation_owner();
+        host.input.endpoints.insert(left, left_pane);
+        host.input.endpoints.insert(right, right_pane);
         host.metrics.window_size = (800, 400);
         host.session.config.gutter = false;
-        host.session.tabs = vec![left_tab, right_tab];
         host.session.splits.add_single_tab(tab_id, left, None);
         assert!(
             host.session
@@ -3403,26 +3368,15 @@ mod displayed_selection_tests {
         let mut right_term = TestTerm::new(40, 20, 100, 16, 8);
         right_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
 
-        let (left_ep, left_pty, mut left_reader) =
+        let (mut left_pane, mut left_reader) =
             super::super::test_support::ready_echo_pty(left, left_term.inner);
-        let (right_ep, right_pty, mut right_reader) =
+        let (mut right_pane, mut right_reader) =
             super::super::test_support::ready_echo_pty(right, right_term.inner);
-        let left_tab = crate::renderer::test_support::tab_from_pty(
-            left,
-            &left_ep,
-            left_pty,
-            Default::default(),
-        );
-        let right_tab = crate::renderer::test_support::tab_from_pty(
-            right,
-            &right_ep,
-            right_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(left, left_ep);
-        host.input.endpoints.insert(right, right_ep);
+        left_pane.bind_presentation_owner();
+        right_pane.bind_presentation_owner();
+        host.input.endpoints.insert(left, left_pane);
+        host.input.endpoints.insert(right, right_pane);
         host.metrics.window_size = (800, 400);
-        host.session.tabs = vec![left_tab, right_tab];
         host.session.splits.add_single_tab(tab_id, left, None);
         assert!(
             host.session
@@ -3546,16 +3500,10 @@ mod displayed_selection_tests {
         // dragging the previous tab's presented divider.
         let other_pane = ViewId(3);
         let other_tab = TabId(20);
-        let (other_ep, other_pty, _other_reader) =
+        let (mut other_session_pane, _other_reader) =
             super::super::test_support::ready_echo_pty(other_pane, TestTerm::new_80x24().inner);
-        let other_session_tab = crate::renderer::test_support::tab_from_pty(
-            other_pane,
-            &other_ep,
-            other_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(other_pane, other_ep);
-        host.session.tabs.push(other_session_tab);
+        other_session_pane.bind_presentation_owner();
+        host.input.endpoints.insert(other_pane, other_session_pane);
         host.session
             .splits
             .add_single_tab(other_tab, other_pane, None);
@@ -3669,9 +3617,9 @@ mod displayed_selection_tests {
             right_term.process(format!("right line {i}\r\n").as_bytes());
         }
 
-        let (left_ep, _left_pty, _left_worker) =
+        let left_ep =
             super::super::test_support::test_running_pty(left, left_term.inner, "exec cat");
-        let (right_ep, _right_pty, _right_worker) =
+        let right_ep =
             super::super::test_support::test_running_pty(right, right_term.inner, "exec cat");
         host.input.endpoints.insert(left, left_ep);
         host.input.endpoints.insert(right, right_ep);
@@ -3713,7 +3661,7 @@ mod displayed_selection_tests {
             host.input.endpoints[&left].terminal.lock().has_selection(),
             "open_gutter_popup did not select command on left"
         );
-        host.input.endpoints[&left].terminal_thread.notify();
+        host.input.endpoints[&left].wake_terminal();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !host.input.endpoints[&left]
             .snapshot_output
@@ -3765,7 +3713,7 @@ mod displayed_selection_tests {
         host.mouse.pos = (f64::from(left_rect.x + 4), f64::from(left_rect.y + 8));
         let chrome = capture_pointer_chrome(&host);
         assert!(open_gutter_popup(&mut host, chrome));
-        host.input.endpoints[&left].terminal_thread.notify();
+        host.input.endpoints[&left].wake_terminal();
         let highlight_deadline = Instant::now() + Duration::from_secs(2);
         while !host.input.endpoints[&left]
             .snapshot_output
@@ -3813,7 +3761,7 @@ mod displayed_selection_tests {
         term.process(
             b"\x1b[?1049h\x1b]8;;https://example.com\x07abcdef\x1b]8;;\x07\r\n123456\r\nABCDEF",
         );
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
         let tab_bar_h = host.layout_metrics().tab_bar_height();
         host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);
@@ -3916,7 +3864,7 @@ mod displayed_selection_tests {
         let mut term = TestTerm::new(12, 4, 100, 16, 8);
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006habcdef\r\n123456\r\nABCDEF");
-        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
         let tab_bar_h = host.layout_metrics().tab_bar_height();
         host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);

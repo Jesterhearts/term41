@@ -3,7 +3,7 @@ use std::time::Instant;
 use terminal41::KittyKeys;
 
 use super::ImeOwner;
-use super::InputEndpoint;
+use super::PaneSession;
 use super::TabDrag;
 use super::TabId;
 use super::ViewId;
@@ -65,14 +65,14 @@ impl WindowHost {
     pub(crate) fn view_endpoint(
         &self,
         id: ViewId,
-    ) -> Option<&InputEndpoint> {
+    ) -> Option<&PaneSession> {
         self.input.endpoints.get(&id)
     }
 
     pub(crate) fn tab_endpoint(
         &self,
         id: TabId,
-    ) -> Option<&InputEndpoint> {
+    ) -> Option<&PaneSession> {
         let view = self.session.splits.focused_pane_of_tab(id)?;
         self.input.endpoints.get(&view)
     }

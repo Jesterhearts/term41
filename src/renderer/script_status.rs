@@ -9,7 +9,7 @@ use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
-use crate::session::Tab;
+use crate::window_host::PaneSession;
 use crate::window_host::ViewId;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
@@ -128,8 +128,7 @@ impl ScriptPresentation {
 
     pub(crate) fn sync_active_tab(
         &mut self,
-        active_idx: usize,
-        tabs: &[Tab],
+        active: &PaneSession,
         tab_position: (usize, usize),
         snapshot: &TermSnapshot,
     ) -> ScriptSyncResult {
@@ -137,17 +136,16 @@ impl ScriptPresentation {
             ScriptOutput::default()
         } else {
             self.scripts
-                .update(script_input(tabs, active_idx, tab_position, snapshot))
+                .update(script_input(active, tab_position, snapshot))
         };
         let window_title = self.compute_window_title(
-            active_idx,
-            tabs,
+            active,
             tab_position,
             snapshot.current_title.as_deref(),
             &output,
         );
         self.update_script_status(&output.status_text);
-        let tab_id = tabs[active_idx].id;
+        let tab_id = active.id;
         let display = ScriptDisplay {
             title: output.title,
             status: output.status_text,
@@ -175,8 +173,7 @@ impl ScriptPresentation {
 
     fn compute_window_title(
         &mut self,
-        active_idx: usize,
-        tabs: &[Tab],
+        tab: &PaneSession,
         tab_position: (usize, usize),
         published_title: Option<&str>,
         script_output: &ScriptOutput,
@@ -184,7 +181,6 @@ impl ScriptPresentation {
         use pty_pipe41::PtyOutputEnd;
         use terminal41::TerminalOutputEnd;
 
-        let tab = &tabs[active_idx];
         let (tab_index, tab_count) = tab_position;
         let position = (tab_count > 1).then_some((tab_index + 1, tab_count));
         let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
@@ -197,7 +193,7 @@ impl ScriptPresentation {
             });
         // The worker can also fail after output ends while handling host
         // changes.
-        let output_end = if tab.terminal_thread.has_failed() {
+        let output_end = if tab.terminal_worker.has_failed() {
             Some(TerminalOutputEnd::WorkerFailed)
         } else {
             tab.route.output_end.get().copied()
@@ -240,14 +236,13 @@ impl ScriptPresentation {
 }
 
 fn script_input(
-    tabs: &[Tab],
-    active_idx: usize,
+    active: &PaneSession,
     tab_position: (usize, usize),
     snapshot: &terminal41::TermSnapshot,
 ) -> ScriptInput {
     let (tab_index, tab_count) = tab_position;
     ScriptInput {
-        tab_id: tabs[active_idx].id.0,
+        tab_id: active.id.0,
         tab_title: snapshot.current_title.clone(),
         cwd: snapshot
             .current_directory

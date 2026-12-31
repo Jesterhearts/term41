@@ -18,8 +18,8 @@ use terminal41::selection::start_rendered_selection;
 use terminal41::view;
 use winit::event::MouseButton;
 
-use super::InputEndpoint;
 use super::MouseReportPosition;
+use super::PaneSession;
 use super::SelectionAutoscroll;
 use super::SelectionCopySource;
 use super::TabMessage;
@@ -35,7 +35,7 @@ use crate::window_host::state::MouseRuntime;
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
 pub(super) fn captured_or_live_text(
-    target: &super::InputEndpoint,
+    target: &super::PaneSession,
     terminal: &terminal41::Terminal,
     presented: Option<PresentedTerminalScene>,
 ) -> Option<String> {
@@ -63,7 +63,7 @@ pub(crate) fn clear_terminal_selection_for_tab(
     clear_endpoint_selection(target)
 }
 
-pub(super) fn clear_endpoint_selection(target: &InputEndpoint) -> bool {
+pub(super) fn clear_endpoint_selection(target: &PaneSession) -> bool {
     let (live_cleared, captured) = {
         let mut terminal = target.terminal.lock();
         let captured = target.route.take_captured_selection().is_some();
@@ -72,7 +72,7 @@ pub(super) fn clear_endpoint_selection(target: &InputEndpoint) -> bool {
     if live_cleared {
         // Wake this endpoint's own worker so clearing selection on a visible
         // non-active pane publishes a snapshot without the stale highlight.
-        target.terminal_thread.notify();
+        target.wake_terminal();
     }
     live_cleared || captured
 }
@@ -337,7 +337,7 @@ pub(super) enum SelectionExtension {
 
 pub(super) fn extend_pointer_selection(
     pointer: SelectionPointer<'_>,
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &mut terminal41::Terminal,
     scene: Option<&PresentedTerminalScene>,
     captured: &mut Option<Arc<CapturedSelection>>,
@@ -462,7 +462,7 @@ fn current_selection_autoscroll_direction(
 
 pub(super) fn pointer_autoscroll_direction(
     pointer: SelectionPointer<'_>,
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
     scene: Option<&PresentedTerminalScene>,
     captured: bool,
@@ -1036,7 +1036,7 @@ enum SelectionPress {
 }
 
 pub(super) fn terminal_scene_is_frozen(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
 ) -> bool {
     target
@@ -1048,7 +1048,7 @@ pub(super) fn terminal_scene_is_frozen(
 }
 
 pub(super) fn terminal_output_is_synchronized(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
 ) -> bool {
     terminal41::host::synchronized_update_active(terminal.pane().modes.synchronized_update_since())
@@ -1219,7 +1219,7 @@ fn captured_cell(
 }
 
 pub(super) fn sticky_prompt_at_pointer<'a>(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &'a terminal41::Terminal,
     viewport_row: u32,
 ) -> Option<view::StickyPrompt<'a>> {
@@ -1240,7 +1240,7 @@ pub(super) fn sticky_prompt_at_pointer<'a>(
 }
 
 fn extend_mouse_selection(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
     (col, row): (u32, u32),
     extend: SelectionExtend,

@@ -10,7 +10,7 @@ use terminal41::ShellIntegrationPhase;
 use terminal41::Terminal;
 
 use super::CommandEditorContext;
-use super::InputEndpoint;
+use super::PaneSession;
 use super::command_editor::clear_view_completions;
 use super::command_editor::command_editor_input_allowed_for_mirror;
 use super::command_editor::command_editor_input_context_from_mirror;
@@ -71,7 +71,7 @@ struct PendingSubmission {
 }
 
 pub(super) fn submit_shell_input(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     prompt: Option<u64>,
     command: String,
     config: &config41::CommandEditorConfig,
@@ -121,13 +121,13 @@ pub(super) fn submit_shell_input(
     };
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    target.terminal_thread.notify();
+    target.wake_terminal();
     suspend_shell_editing_at(&mut target.shell_editor.editing, Some(prompt));
     Ok(())
 }
 
 pub(super) fn confirm_shell_submission(
-    target: &mut InputEndpoint
+    target: &mut PaneSession
 ) -> Option<(history41::StoreCommandRequest, history41::DirectoryKey)> {
     let submitted = target.shell_editor.editing.submission.as_ref()?;
     if submitted
@@ -199,7 +199,7 @@ pub(crate) enum ShellEditPolicy {
 fn paste_target_changed_for_mirror(
     expected: Option<PasteTerminalState>,
     mirror: &terminal41::InputMirror,
-    endpoint: &InputEndpoint,
+    endpoint: &PaneSession,
 ) -> bool {
     expected.is_some_and(|expected| !endpoint.paste_target_matches_mirror(expected, mirror))
 }
@@ -207,7 +207,7 @@ fn paste_target_changed_for_mirror(
 fn paste_target_changed(
     expected: Option<PasteTerminalState>,
     terminal: &Terminal,
-    endpoint: &InputEndpoint,
+    endpoint: &PaneSession,
 ) -> bool {
     let Some(expected) = expected else {
         return false;
@@ -215,7 +215,7 @@ fn paste_target_changed(
     !endpoint.paste_target_matches_mirror(expected, &terminal.input_mirror())
 }
 
-pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
+pub(crate) fn adopt_shell_input(target: &mut PaneSession) {
     if target.terminal_paste_pending() {
         return;
     }
@@ -239,7 +239,7 @@ pub(super) struct PromptEditorSnapshot {
 }
 
 pub(super) fn prompt_editor_snapshot(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     access: PromptEditorAccess,
 ) -> PromptEditorSnapshot {
     let mirror = endpoint.input_mirror();
@@ -266,7 +266,7 @@ pub(super) fn prompt_editor_snapshot(
 }
 
 pub(super) fn command_editor_ready(
-    endpoint: &InputEndpoint,
+    endpoint: &PaneSession,
     config: &CommandEditorConfig,
 ) -> bool {
     if !config.enabled {
@@ -278,7 +278,7 @@ pub(super) fn command_editor_ready(
 }
 
 pub(super) fn prepare_editor_paste(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     expected: Option<PasteTerminalState>,
 ) -> Result<Option<(PasteTerminalState, CommandEditorContext)>, &'static str> {
     let mirror = endpoint.input_mirror();
@@ -369,7 +369,7 @@ fn shell_input_adoption(
 }
 
 pub(super) fn shell_editing_available_for_mirror(
-    target: &InputEndpoint,
+    target: &PaneSession,
     mirror: &terminal41::InputMirror,
 ) -> bool {
     if target.terminal_paste_pending() {
@@ -382,19 +382,19 @@ pub(super) fn shell_editing_available_for_mirror(
     }
 }
 
-pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
+pub(crate) fn shell_editing_active(target: &PaneSession) -> bool {
     !target.terminal_paste_pending()
         && !target.shell_editor.editing.is_suspended()
         && target.shell_editor.editing.sent.is_some()
 }
 
-pub(super) fn shell_editing_suspended_at_current_prompt(target: &InputEndpoint) -> bool {
+pub(super) fn shell_editing_suspended_at_current_prompt(target: &PaneSession) -> bool {
     target.shell_editor.editing.is_suspended()
         && target.shell_editor.editing.prompt.is_some()
         && target.input_mirror().prompt.prompt_id == target.shell_editor.editing.prompt
 }
 
-pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
+pub(super) fn has_multiline_draft(target: &PaneSession) -> bool {
     target
         .shell_editor
         .editing
@@ -404,7 +404,7 @@ pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
 }
 
 pub(super) fn owns_empty_fish_prompt(
-    target: &InputEndpoint,
+    target: &PaneSession,
     prompt: Option<u64>,
 ) -> bool {
     target.shell_editor.shell == Some(hooks41::Shell::Fish)
@@ -419,7 +419,7 @@ pub(super) fn owns_empty_fish_prompt(
             .is_some_and(|(text, _)| text.is_empty())
 }
 
-pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
+pub(crate) fn suspend_shell_editing(target: &mut PaneSession) {
     let prompt = target.input_mirror().prompt.prompt_id;
     suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
 }
@@ -435,7 +435,7 @@ pub(super) fn suspend_shell_editing_at(
 }
 
 pub(super) fn interrupt_shell_editor_at(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     prompt: Option<u64>,
 ) {
     suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
@@ -446,7 +446,7 @@ pub(super) fn interrupt_shell_editor_at(
 }
 
 pub(super) fn interrupt_shell_editor(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     prompt: Option<u64>,
     expected: Option<PasteTerminalState>,
 ) -> Result<(), &'static str> {
@@ -465,7 +465,7 @@ pub(super) fn interrupt_shell_editor(
     Ok(())
 }
 
-pub(super) fn discard_interrupted_editor_paste(target: &mut InputEndpoint) {
+pub(super) fn discard_interrupted_editor_paste(target: &mut PaneSession) {
     if target
         .shell_editor
         .editing
@@ -544,7 +544,7 @@ enum PlannedShellEdit {
 }
 
 pub(crate) fn sync_shell_input(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     view: &mut CommandLineView,
     policy: ShellEditPolicy,
     expected: Option<PasteTerminalState>,
@@ -557,7 +557,7 @@ pub(crate) fn sync_shell_input(
 }
 
 fn sync_active_shell_input(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     view: &mut CommandLineView,
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
@@ -600,7 +600,7 @@ fn sync_active_shell_input(
 }
 
 fn capture_shell_sync_mode(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &Terminal,
     expected: Option<PasteTerminalState>,
 ) -> Result<ShellSyncMode, ShellSyncAbort> {
@@ -728,7 +728,7 @@ fn plan_shell_edit(
 }
 
 fn commit_shell_edit(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     mut terminal: parking_lot::MutexGuard<'_, Terminal>,
     view: &mut CommandLineView,
     policy: &ShellEditPolicy,
@@ -808,7 +808,7 @@ fn commit_shell_edit(
     }
     drop(terminal);
     if has_bytes {
-        target.terminal_thread.notify();
+        target.wake_terminal();
     }
     if fish_handoff {
         target.shell_editor.editing.ownership = ShellEditOwnership::Suspended {
@@ -829,7 +829,7 @@ fn commit_shell_edit(
 }
 
 fn handle_shell_edit_error(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     policy: &ShellEditPolicy,
     error: ShellSyncAbort,
 ) -> Result<bool, &'static str> {
@@ -857,13 +857,13 @@ fn handle_shell_edit_error(
 }
 
 pub(super) fn editor_paste_uses_terminal_brackets(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &Terminal,
 ) -> bool {
     target.shell_editor.shell == Some(hooks41::Shell::Fish) && terminal.pane().modes.bracketed_paste
 }
 
-fn confirm_shell_edit(target: &mut InputEndpoint) {
+fn confirm_shell_edit(target: &mut PaneSession) {
     if let Some(confirmed) = &mut target.shell_editor.editing.confirmed {
         target.shell_editor.editor.update_checkpoint(confirmed);
     } else {
@@ -883,7 +883,7 @@ fn keep_shell_cursor(
 }
 
 fn commit_shell_cancel(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     terminal: &mut Terminal,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
@@ -898,13 +898,13 @@ fn commit_shell_cancel(
         return Err("Could not clear input: terminal input is full or closed");
     }
     reset_viewport_and_invalidate(terminal);
-    target.terminal_thread.notify();
+    target.wake_terminal();
     interrupt_shell_editor_at(target, prompt);
     Ok(false)
 }
 
 pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
-    target: &mut InputEndpoint
+    target: &mut PaneSession
 ) -> Result<bool, &'static str> {
     if !target.shell_editor.editing.has_fish_abbreviation_handoff() {
         return Ok(false);
@@ -921,7 +921,7 @@ pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
         .inspect_err(|_| restore_shell_editor(target))
 }
 
-pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
+pub(crate) fn restore_shell_editor(target: &mut PaneSession) {
     if let Some(editor) = &mut target.shell_editor.editing.confirmed {
         // An edit that failed still consumed the key that completed the Vim
         // command.
@@ -988,7 +988,6 @@ pub(super) mod tests {
         let HookedBashPty {
             hooks,
             mut endpoint,
-            pty: _pty,
             mut reader,
         } = hooked_bash_pty(
             ViewId(1),
@@ -1096,7 +1095,6 @@ pub(super) mod tests {
             let HookedBashPty {
                 hooks,
                 mut endpoint,
-                pty: _pty,
                 mut reader,
             } = hooked_bash_pty(
                 ViewId(1),
@@ -1170,11 +1168,11 @@ pub(super) mod tests {
     pub(in crate::window_host) fn endpoint_with_pending_submission(
         tab: crate::window_host::ViewId,
         mut term: TestTerm,
-    ) -> (InputEndpoint, pty_pipe41::Pty) {
+    ) -> PaneSession {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         adopt_shell_input(&mut endpoint);
         submit_shell_input(
             &mut endpoint,
@@ -1188,12 +1186,12 @@ pub(super) mod tests {
             read_pty_until(&mut reader, b"\r", std::time::Duration::from_secs(5)),
             b"\r"
         );
-        (endpoint, pty)
+        endpoint
     }
 
     #[cfg(unix)]
     #[track_caller]
-    pub(in crate::window_host) fn assert_submitted_command_recalled(endpoint: &mut InputEndpoint) {
+    pub(in crate::window_host) fn assert_submitted_command_recalled(endpoint: &mut PaneSession) {
         terminal41::TerminalProcessor::new().process_bytes(
             &mut endpoint.terminal.lock(),
             b"\x1b]133;C;term41=test-token\x07",
@@ -1214,8 +1212,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_editor_interrupt_preserves_pending_shell_history() {
-        let (mut endpoint, _pty) =
-            endpoint_with_pending_submission(ViewId(1), TestTerm::new_80x24());
+        let mut endpoint = endpoint_with_pending_submission(ViewId(1), TestTerm::new_80x24());
         let prompt = endpoint.terminal.lock().shell_prompt_id();
         endpoint.writer.shutdown();
         assert_eq!(
@@ -1363,7 +1360,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, _reader) = ready_echo_pty(ViewId(1), term.inner);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
         for input in [
@@ -1438,7 +1435,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, _reader) = ready_echo_pty(ViewId(1), term.inner);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings {
             vim_mode: true,
@@ -1505,7 +1502,7 @@ pub(super) mod tests {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let tab = crate::window_host::ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(tab, term.inner, "exec cat");
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
@@ -1527,7 +1524,7 @@ pub(super) mod tests {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let timeout = Duration::from_secs(5);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
@@ -1606,7 +1603,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let (original, _) = prepare_editor_paste(&mut endpoint, None).unwrap().unwrap();
 
         // The original paste passed validation, but the shell and editor now
@@ -1663,7 +1660,7 @@ pub(super) mod tests {
         term.process(
             b"\x1b]133;A;term41=test-token;fish=1;abbreviations=1\x07$ \x1b]133;B;term41=test-token\x07",
         );
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
@@ -1724,7 +1721,7 @@ pub(super) mod tests {
         term.process(
             b"\x1b]133;A;term41=test-token;fish=1;abbreviations=list:ll\x07$ \x1b]133;B;term41=test-token\x07",
         );
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
@@ -1799,7 +1796,7 @@ pub(super) mod tests {
             b"\x1b]133;A;term41=test-token;fish=1;abbreviations=list:ll\x07$ \x1b]133;B;term41=test-token\x07",
         );
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
@@ -1856,7 +1853,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         {
             let mut state = host.render.input_state.lock();
@@ -1923,7 +1920,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -1976,7 +1973,7 @@ pub(super) mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         let tab = ViewId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
         let (mut host, _) = headless_host();
@@ -2194,7 +2191,7 @@ pub(super) mod tests {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07");
         let tab = ViewId(1);
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         adopt_shell_input(&mut endpoint);
         let terminal = endpoint.terminal.clone();

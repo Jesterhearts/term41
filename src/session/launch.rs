@@ -20,7 +20,6 @@ use terminal41::TerminalOutputEnd;
 use terminal41::TerminalThread;
 use terminal41::settings;
 
-use super::Tab;
 use super::effects::PendingEffects;
 use super::effects::PtyEffects;
 use super::effects::handle_terminal_effects;
@@ -28,7 +27,7 @@ use super::route::SessionRoute;
 use crate::app_events::AppEvent;
 use crate::app_events::WindowEventSender;
 use crate::output_recording::RecorderControl;
-use crate::window_host::InputEndpoint;
+use crate::window_host::PaneSession;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
@@ -319,10 +318,9 @@ pub(crate) struct SessionRequest {
     pub(crate) window_sync_epoch: Option<u64>,
 }
 
-/// A live session, split by the thread that owns each half.
+/// A newly constructed pane session and its deferred terminal worker.
 pub(crate) struct Session {
-    pub(crate) tab: Tab,
-    pub(crate) endpoint: InputEndpoint,
+    pub(crate) pane: PaneSession,
     /// Start processing once the window thread can route replies and the
     /// terminal has its initial view visibility.
     pub(crate) start_terminal: PendingTerminalWorker,
@@ -643,77 +641,66 @@ fn spawn_session_inner(
     let terminal = Arc::new(Mutex::new(terminal));
     let recorder = RecorderControl::new();
 
-    let endpoint = InputEndpoint::new(
-        terminal.clone(),
-        snapshot_output.clone(),
-        terminal_thread_handle.into(),
-        Arc::downgrade(&terminal_thread),
-        writer,
-        &pty,
-        recorder.clone(),
-        SessionLaunchData {
-            environment,
-            directory: launch_directory,
-            umask,
-        },
-        route.clone(),
-    );
-    let start_terminal = prepare_terminal_worker(
-        id,
-        events,
-        &endpoint,
-        &pty,
-        pty_reader,
-        snapshot_publisher,
-        completion,
-    );
-    let tab = Tab::new(
+    let pane = PaneSession::new(
         id,
         terminal,
         snapshot_output,
         terminal_thread,
         pty,
+        writer,
         window_sync_epoch,
+        recorder,
+        SessionLaunchData {
+            environment,
+            directory: launch_directory,
+            umask,
+        },
         route,
     );
+    let start_terminal = prepare_terminal_worker(
+        id,
+        events,
+        &pane,
+        pty_reader,
+        snapshot_publisher,
+        completion,
+    );
     Ok(Session {
+        pane,
         start_terminal,
-        endpoint,
-        tab,
     })
 }
 
 fn prepare_terminal_worker(
     id: ViewId,
     events: WindowEventSender,
-    endpoint: &InputEndpoint,
-    pty: &Pty,
+    pane: &PaneSession,
     pty_reader: pty_pipe41::PtyReader,
     snapshot_publisher: terminal41::TermSnapshotPublisher,
     completion: Option<LaunchCommandCompletion>,
 ) -> PendingTerminalWorker {
-    let snapshots = endpoint.snapshot_output.clone();
-    let snapshot_route = endpoint.route.clone();
-    let output = endpoint.recorder.clone();
+    let snapshots = pane.snapshot_output.clone();
+    let snapshot_route = pane.route.clone();
+    let output = pane.recorder.clone();
     #[cfg(target_os = "linux")]
     let output_events = events.clone();
-    let resize = pty.resize_handle();
+    let resize = pane.pty.resize_handle();
     let effects = PtyEffects {
         id,
         events,
-        route: endpoint.route.clone(),
-        terminal: endpoint.terminal.clone(),
-        foreground: endpoint.foreground.clone(),
-        replies: endpoint.writer.reply_writer(),
+        route: pane.route.clone(),
+        terminal: pane.terminal.clone(),
+        foreground: pane.foreground.clone(),
+        replies: pane.writer.reply_writer(),
         pending: PendingEffects::default(),
     };
-    let shutdown_input = endpoint.writer.input_shutdown_handle();
+    let shutdown_input = pane.writer.input_shutdown_handle();
     let drained_input = shutdown_input.clone();
-    let drain_route = endpoint.route.clone();
-    let drain_recorder = endpoint.recorder.clone();
+    let drain_route = pane.route.clone();
+    let drain_recorder = pane.recorder.clone();
     let task = terminal41::TerminalTaskSpec {
         name: format!("terminal-{}", id.0),
-        terminal: endpoint.terminal.clone(),
+        terminal: pane.terminal.clone(),
         pty_reader,
         snapshot_publisher,
         snapshot_ready: Box::new(move || snapshot_route.notify_published_snapshot(&snapshots)),
@@ -732,10 +719,10 @@ fn prepare_terminal_worker(
         }),
     };
     PendingTerminalWorker(PendingWorker::Terminal(Box::new(TerminalWorker {
-        worker: endpoint.terminal_worker.clone(),
+        worker: Arc::downgrade(&pane.terminal_worker),
         task,
         input: shutdown_input,
-        recorder: endpoint.recorder.clone(),
+        recorder: pane.recorder.clone(),
         completion,
     })))
 }

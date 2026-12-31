@@ -1,8 +1,8 @@
 //! Terminal session construction.
 //!
 //! A session has one PTY, one [`Terminal`](terminal41::Terminal), and one
-//! terminal task. Both [`Tab`] and [`InputEndpoint`](crate::window_host::InputEndpoint)
-//! live on [`WindowHost`](crate::window_host::WindowHost) on the UI thread.
+//! terminal task. Its [`PaneSession`](crate::window_host::PaneSession) lives
+//! on [`WindowHost`](crate::window_host::WindowHost) on the UI thread.
 //! Both new windows and new tabs use this setup.
 
 mod effects;

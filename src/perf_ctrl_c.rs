@@ -379,7 +379,7 @@ mod enabled {
             use crate::window_host::test_pty;
 
             let id = ViewId(u64::MAX - 1);
-            let (mut endpoint, _pty, mut reader) = test_pty(
+            let (mut endpoint, mut reader) = test_pty(
                 id,
                 TestTerm::new_80x24().inner,
                 "stty raw -echo; printf ready; dd bs=1 count=1 >/dev/null 2>&1; dd bs=1 count=1 \

@@ -361,18 +361,18 @@ impl WindowHost {
         focus_request: u64,
         target: TabLaunchTarget,
     ) {
-        let id = session.tab.id;
+        let id = session.pane.id;
         let latest = config_snapshot();
-        grid::apply_tab_settings(&session.tab, &latest, latest.allows_scrollback_trim());
-        session.tab.route.set_view(
+        grid::apply_tab_settings(&session.pane, &latest, latest.allows_scrollback_trim());
+        session.pane.route.set_view(
             SessionView {
                 host_wake: self.session.host_wake.clone(),
                 gpu_wake: self.gpu_wake_clone(),
             },
-            &session.tab.snapshot_output,
+            &session.pane.snapshot_output,
         );
-        session.tab.bind_presentation_owner();
-        let first_tab = self.session.tabs.is_empty();
+        session.pane.bind_presentation_owner();
+        let first_tab = self.input.endpoints.is_empty();
         let requested_focus = self.input.tab_focus_generation == focus_request;
         let active = first_tab || requested_focus;
         let split_target = match target {
@@ -413,10 +413,9 @@ impl WindowHost {
             .tab_id_for_pane(self.session.active_tab_id)
             == self.session.splits.tab_id_for_pane(id);
         if (!active && !in_active_tab) || self.current_window_grid_size().is_none() {
-            update_terminal_cell_dimensions(&session.tab, &self.session.font_system);
+            update_terminal_cell_dimensions(&session.pane, &self.session.font_system);
         }
-        self.session.tabs.push(session.tab);
-        self.input.endpoints.insert(id, session.endpoint);
+        self.input.endpoints.insert(id, session.pane);
         if let Some(tab_id) = self.session.splits.tab_id_for_pane(id) {
             self.sync_tab_host_resize_permissions(tab_id);
         }
@@ -443,9 +442,7 @@ impl WindowHost {
             // Queued replacement opens are already enqueued synchronously
             // above, so removing the failed tab keeps the window open while
             // they run.
-            if let Some(idx) = self.session.tabs.iter().position(|tab| tab.id == id) {
-                self.close_tab_at(idx);
-            }
+            self.close_pane_id(id);
             self.drain_child_exit_notifications();
             return;
         }
@@ -471,10 +468,8 @@ mod tests {
     fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
         let (mut window, _messages) = headless_host();
         let [first, second, third] = [ViewId(1), ViewId(2), ViewId(3)];
-        let (first_tab, first_ep, mut first_reader) = test_tab_pty(first, "exec cat");
-        let (second_tab, second_ep, mut second_reader) = test_tab_pty(second, "exec cat");
-        window.input.endpoints.insert(first, first_ep);
-        window.input.endpoints.insert(second, second_ep);
+        let (first_tab, mut first_reader) = test_tab_pty(first, "exec cat");
+        let (second_tab, mut second_reader) = test_tab_pty(second, "exec cat");
         window.install_test_tabs(vec![first_tab, second_tab]);
 
         let second_tab_id = window.session.splits.tab_id_for_pane(second).unwrap();
@@ -491,11 +486,10 @@ mod tests {
 
         // Now the slow third tab arrives. It must not steal focus or replay
         // abandoned input.
-        let (third_tab, third_ep, _third_reader) = test_tab_pty(third, "exec cat");
+        let (third_tab, _third_reader) = test_tab_pty(third, "exec cat");
         window.install_new_tab(
             session::Session {
-                tab: third_tab,
-                endpoint: third_ep,
+                pane: third_tab,
                 start_terminal: session::PendingTerminalWorker::for_test(
                     session::TestTerminalStart::Ready,
                 ),
@@ -519,20 +513,17 @@ mod tests {
     fn install_new_tab_after_places_tab_right_of_anchor_even_when_inactive() {
         let (mut window, _) = headless_host();
         let [first, second, third] = [ViewId(1), ViewId(2), ViewId(3)];
-        let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-        let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
-        window.input.endpoints.insert(first, e1);
-        window.input.endpoints.insert(second, e2);
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
+        let (t2, _r2) = test_tab_pty(second, "exec cat");
         window.install_test_tabs(vec![t1, t2]);
         let anchor = window.session.splits.tab_id_for_pane(first).unwrap();
         let second_tab_id = window.session.splits.tab_id_for_pane(second).unwrap();
         super::super::events::select_input_tab(&mut window, second_tab_id);
 
-        let (t3, e3, _r3) = test_tab_pty(third, "exec cat");
+        let (t3, _r3) = test_tab_pty(third, "exec cat");
         window.install_new_tab(
             session::Session {
-                tab: t3,
-                endpoint: e3,
+                pane: t3,
                 start_terminal: session::PendingTerminalWorker::for_test(
                     session::TestTerminalStart::Ready,
                 ),
@@ -571,11 +562,10 @@ mod tests {
             result: replacement_rx,
         });
 
-        let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
         window.install_new_tab(
             session::Session {
-                tab: t1,
-                endpoint: e1,
+                pane: t1,
                 start_terminal: session::PendingTerminalWorker::for_test(
                     session::TestTerminalStart::Unavailable,
                 ),
@@ -583,17 +573,16 @@ mod tests {
             focus_request,
             TabLaunchTarget::NewTab(NewTabPlacement::End),
         );
-        assert!(window.session.tabs.is_empty());
+        assert!(window.input.endpoints.is_empty());
         assert!(!window.session.should_exit);
         assert!(window.session.tab_launches.has_pending());
 
-        let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
+        let (t2, _r2) = test_tab_pty(second, "exec cat");
         finish_replacement
             .send((
                 Instant::now(),
                 Ok(session::Session {
-                    tab: t2,
-                    endpoint: e2,
+                    pane: t2,
                     start_terminal: session::PendingTerminalWorker::for_test(
                         session::TestTerminalStart::Ready,
                     ),
@@ -601,8 +590,8 @@ mod tests {
             ))
             .unwrap();
         window.advance_tab_launches();
-        assert_eq!(window.session.tabs.len(), 1);
-        assert_eq!(window.session.tabs[0].id, second);
+        assert_eq!(window.input.endpoints.len(), 1);
+        assert!(window.input.endpoints.contains_key(&second));
         assert!(!window.session.should_exit);
     }
 
@@ -611,8 +600,7 @@ mod tests {
         for succeeds in [true, false] {
             let (mut window, _) = headless_host();
             let [original, replacement] = [ViewId(1), ViewId(2)];
-            let (t1, e1, _r1) = test_tab_pty(original, "exec cat");
-            window.input.endpoints.insert(original, e1);
+            let (t1, _r1) = test_tab_pty(original, "exec cat");
             window.install_test_tabs(vec![t1]);
 
             let focus_request = window.begin_tab_focus();
@@ -627,15 +615,14 @@ mod tests {
             let original_tab = window.session.splits.tab_id_for_pane(original).unwrap();
             let detached = window.detach_tab_for_move(original_tab).unwrap();
             window.finish_tab_departure();
-            assert!(window.session.tabs.is_empty());
+            assert!(window.input.endpoints.is_empty());
             assert!(!window.session.should_exit);
             drop(detached);
 
             let outcome = if succeeds {
-                let (t2, e2, _r2) = test_tab_pty(replacement, "exec cat");
+                let (t2, _r2) = test_tab_pty(replacement, "exec cat");
                 Ok(session::Session {
-                    tab: t2,
-                    endpoint: e2,
+                    pane: t2,
                     start_terminal: session::PendingTerminalWorker::for_test(
                         session::TestTerminalStart::Ready,
                     ),
@@ -646,7 +633,7 @@ mod tests {
             finish.send((Instant::now(), outcome)).unwrap();
             window.advance_tab_launches();
             assert_eq!(window.session.should_exit, !succeeds);
-            assert_eq!(window.session.tabs.len(), usize::from(succeeds));
+            assert_eq!(window.input.endpoints.len(), usize::from(succeeds));
         }
     }
 
@@ -654,8 +641,7 @@ mod tests {
     fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
         let (mut window, _) = headless_host();
         let first = ViewId(1);
-        let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-        window.input.endpoints.insert(first, e1);
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
         window.install_test_tabs(vec![t1]);
         window.session.config.command_editor.enabled = false;
         window.sync_input_state();
@@ -689,19 +675,17 @@ mod tests {
         let (mut window, _) = headless_host();
         let first = ViewId(1);
         let second = ViewId(2);
-        let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-        window.input.endpoints.insert(first, e1);
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
         window.install_test_tabs(vec![t1]);
 
         let commands = std::sync::Arc::new(crate::renderer::hardware::GpuCommandQueue::new());
         let gpu_wake = std::sync::Arc::new(term41::RenderWake::default());
         window.gpu = crate::window_host::gpu::GpuState::test_active(commands.clone(), gpu_wake);
 
-        let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
+        let (t2, _r2) = test_tab_pty(second, "exec cat");
         window.install_new_tab(
             session::Session {
-                tab: t2,
-                endpoint: e2,
+                pane: t2,
                 start_terminal: session::PendingTerminalWorker::for_test(
                     session::TestTerminalStart::Ready,
                 ),
@@ -727,8 +711,7 @@ mod tests {
         window.session.tab_launches.pause_spawns = true;
         let first = ViewId(1);
         let second = ViewId(2);
-        let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-        window.input.endpoints.insert(first, e1);
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
         window.install_test_tabs(vec![t1]);
 
         crate::window_host::events::queue_input_tab(
@@ -743,11 +726,11 @@ mod tests {
             .expect("expected queued launch");
 
         // Mark the first shell as exited while the replacement is in flight.
-        window.session.tabs[0]
+        window.input.endpoints[&first]
             .route
             .exited
             .store(true, std::sync::atomic::Ordering::Release);
-        window.session.tabs[0]
+        window.input.endpoints[&first]
             .route
             .output_end
             .set(terminal41::TerminalOutputEnd::Pty(
@@ -757,11 +740,10 @@ mod tests {
 
         // Install a replacement whose terminal worker fails to start; removing
         // the failed replacement must drain the deferred exit on tab 1.
-        let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
+        let (t2, _r2) = test_tab_pty(second, "exec cat");
         window.install_new_tab(
             session::Session {
-                tab: t2,
-                endpoint: e2,
+                pane: t2,
                 start_terminal: session::PendingTerminalWorker::for_test(
                     session::TestTerminalStart::Unavailable,
                 ),
@@ -770,7 +752,7 @@ mod tests {
             TabLaunchTarget::NewTab(NewTabPlacement::End),
         );
 
-        assert!(window.session.tabs.is_empty());
+        assert!(window.input.endpoints.is_empty());
         assert!(window.session.should_exit);
     }
 }

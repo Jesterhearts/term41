@@ -39,12 +39,12 @@ use self::modal::handle_history_deletion_key;
 use self::modal::handle_modal_input;
 use super::ForwardedKeyEncoding;
 use super::ImeOwner;
-use super::InputEndpoint;
 use super::InputOverlay;
 use super::InputRuntime;
 use super::KeyboardRuntime;
 use super::LocalKeyOwner;
 use super::ModalInput;
+use super::PaneSession;
 #[cfg(test)]
 use super::PermissionRequest;
 use super::ViewId;
@@ -83,7 +83,7 @@ pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
 }
 
 pub(super) fn emit_popup_rerun_paste(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     expected: PasteTerminalState,
     text: &str,
     mode: PasteMode,
@@ -112,7 +112,7 @@ pub(super) fn emit_popup_rerun_paste(
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     super::shell_editing::suspend_shell_editing_at(&mut target.shell_editor.editing, prompt);
-    target.terminal_thread.notify();
+    target.wake_terminal();
     Ok(())
 }
 
@@ -195,7 +195,7 @@ pub(crate) struct PendingFocusReport {
 }
 
 pub(super) fn report_terminal_focus(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     focused: bool,
     now: Instant,
 ) -> io::Result<()> {
@@ -877,7 +877,7 @@ const DEC_MODIFIERS: [(terminal41::DecModifierKey, ModifiersState); 3] = [
 ];
 
 fn send_dec_modifier_press(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     tab_id: ViewId,
     key: terminal41::DecModifierKey,
 ) -> std::io::Result<Option<super::ModifierPress>> {
@@ -1338,14 +1338,12 @@ pub(super) fn handle_ime_commit_for_target(
     terminal.echo_keyboard_input(bytes);
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    target.terminal_thread.notify();
+    target.wake_terminal();
     host.notify_interaction_changed();
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1437,7 +1435,7 @@ mod tests {
     fn popup_rerun_rejects_stale_bracketed_paste_framing() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2004h");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), term.inner);
         let expected = endpoint.paste_target(&endpoint.terminal.lock());
         let text = "first\nsecond";
         let timeout = Duration::from_secs(5);
@@ -1503,7 +1501,7 @@ mod tests {
             term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
             term.pane().clipboard.set(ClipboardKind::Clipboard, "stale");
             term.process(mode);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             request_local_paste(
                 &mut host,
                 tab,
@@ -1537,7 +1535,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?2004h");
-        let (mut endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+        let (mut endpoint, mut reader) = test_pty(tab, term.inner, &script);
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
 
@@ -1567,8 +1565,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rerun_does_not_consume_a_deferred_clipboard_paste() {
-        let (mut endpoint, _pty, mut reader) =
-            ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
         let expected = endpoint.paste_target(&endpoint.terminal.lock());
         endpoint.writer.begin_deferred_write().unwrap();
         endpoint.writer.write(b"held").unwrap();
@@ -1594,7 +1591,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>24u\x1b[?2l");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         handle_ime_commit(&mut host, "\u{754c}");
         terminal41::TerminalProcessor::new()
@@ -1614,7 +1611,7 @@ mod tests {
 
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
 
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
         let press = |host: &mut WindowHost, text: &str, code, queued_preedit| {
@@ -1842,11 +1839,9 @@ mod tests {
         let second_tab = crate::window_host::TabId(20);
         let first = ViewId(1);
         let second = ViewId(2);
-        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(first, "exec cat");
-        e1.terminal.lock().update_search(SearchAction::Open);
-        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(second, "exec cat");
-        host.input.endpoints.insert(first, e1);
-        host.input.endpoints.insert(second, e2);
+        let (t1, _r1) = crate::renderer::test_support::test_tab_pty(first, "exec cat");
+        t1.terminal.lock().update_search(SearchAction::Open);
+        let (t2, _r2) = crate::renderer::test_support::test_tab_pty(second, "exec cat");
         host.install_test_tabs_with_ids(vec![(first_tab, t1), (second_tab, t2)]);
         host.input.active_tab = Some(first);
         host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
@@ -1879,7 +1874,7 @@ mod tests {
         let view_id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"a.b axb");
-        let (endpoint, _pty, _reader) = test_pty(view_id, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(view_id, term.inner, "exec cat");
         host.input.endpoints.insert(view_id, endpoint);
         host.input.active_tab = Some(view_id);
         host.session.splits.add_single_tab(tab_id, view_id, None);
@@ -2097,7 +2092,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("copy-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=copy-test\x07");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -2133,7 +2128,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
@@ -2173,7 +2168,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1004h");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2214,7 +2209,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1004h");
-        let (mut endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, _reader) = ready_echo_pty(tab, term.inner);
         let _reservations = reserve_remaining_input(&mut endpoint.writer);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2238,7 +2233,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("scroll-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=scroll-test\x07");
-        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (mut endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
         endpoint
             .shell_editor
             .editor
@@ -2279,7 +2274,7 @@ mod tests {
     #[test]
     fn shift_enter_before_modifiers_changed_inserts_a_newline_without_submitting() {
         let tab = ViewId(1);
-        let (mut host, _events, _pty, mut reader) = echo_editor_pty(tab);
+        let (mut host, _events, mut reader) = echo_editor_pty(tab);
         handle_ime_commit(&mut host, "draft");
         sync_modifier_key_from_keyboard_event(
             &mut host.keyboard,
@@ -2317,7 +2312,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
@@ -2347,7 +2342,7 @@ mod tests {
     fn stalled_window_does_not_delay_replies_or_accumulate_effects() {
         use terminal41::TerminalEffects;
 
-        let (endpoint, _pty, mut reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let (endpoint, mut reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
         let writer = endpoint.writer.reply_writer();
         let pending = crate::session::PendingEffects::default();
         let mut term = TestTerm::new_80x24();
@@ -2396,7 +2391,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn streaming_scrollback_offset_shifts_do_not_publish_window_effects() {
-        let (endpoint, _pty, _reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let (endpoint, _reader) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
         let writer = endpoint.writer.reply_writer();
         let pending = crate::session::PendingEffects::default();
         let mut term = TestTerm::new_80x24();
@@ -2422,7 +2417,7 @@ mod tests {
     fn color_table_and_cursor_queries_leave_room_for_typing_and_ctrl_c() {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         // Simulate a full shared queue without allocating 128 MiB of replies.
         let interactive = writer
@@ -2469,7 +2464,7 @@ mod tests {
             .set(ClipboardKind::Clipboard, &"x".repeat(30));
         term.process(b"\x1b[5n\x1b]52;p;?\x07\x1b]52;c;?\x07");
 
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
         let foreground = endpoint.foreground.clone();
         let group = foreground.process_group().unwrap();
         for approval in std::mem::take(&mut term.effects.clipboard_requests) {
@@ -2513,7 +2508,7 @@ mod tests {
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+        let (mut endpoint, _reader) = test_pty(id, term.inner, "exec cat");
         crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
         assert!(crate::window_host::shell_editing::shell_editing_active(
             &endpoint
@@ -2544,7 +2539,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let terminal = endpoint.terminal.clone();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -2954,7 +2949,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let (_pty, _reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let _reader = attach_echo_pty(&mut host, tab, term.inner);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
         let (notify, changes) = std::sync::mpsc::channel();
@@ -3057,7 +3052,7 @@ mod tests {
             );
         let id = ViewId(1);
         let timeout = std::time::Duration::from_secs(5);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
 
         handle_ime_commit(&mut host, "unsubmitted draft");
         assert_eq!(
@@ -3191,7 +3186,7 @@ mod tests {
             ),
         ] {
             let id = ViewId(1);
-            let (mut host, _, _pty, mut reader) = echo_editor_pty(id);
+            let (mut host, _, mut reader) = echo_editor_pty(id);
 
             let press = |host: &mut WindowHost, key: Key, code, text| {
                 handle_key_press(
@@ -3257,7 +3252,7 @@ mod tests {
             (Some(hooks41::Shell::Zsh), "one\ntwo", false),
             (None, "one\ntwo", false),
         ] {
-            let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
+            let (mut host, replies, mut reader) = echo_editor_pty(tab);
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             endpoint.shell_editor.shell = shell;
             endpoint
@@ -3363,7 +3358,7 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             term.set_shell_prompt_token(Some("keyboard-test"));
             term.process(prompt);
-            let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
             endpoint.shell_editor.shell = Some(shell);
             crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
             assert!(crate::window_host::shell_editing::shell_editing_active(
@@ -3399,7 +3394,7 @@ mod tests {
     fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
         let timeout = Duration::from_secs(5);
         let tab = ViewId(1);
-        let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
+        let (mut host, _, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         endpoint.shell_editor.shell = Some(hooks41::Shell::Zsh);
         for command in ["older", "tab\tentry", "new", "multi\nline"] {
@@ -3444,8 +3439,7 @@ mod tests {
             if application_cursor {
                 term.process(b"\x1b[?1h");
             }
-            let (mut endpoint, _pty, mut reader) =
-                ready_bash_pty(tab, term.inner, home.path(), "C");
+            let (mut endpoint, mut reader) = ready_bash_pty(tab, term.inner, home.path(), "C");
             endpoint.shell_editor.shell = Some(hooks41::Shell::Bash);
             let ready = BASH_PTY_PROMPT.as_bytes();
             endpoint
@@ -3501,7 +3495,6 @@ mod tests {
         let HookedBashPty {
             hooks,
             mut endpoint,
-            pty: _pty,
             mut reader,
         } = hooked_bash_pty(
             tab,
@@ -3639,7 +3632,7 @@ mod tests {
             .as_bytes(),
         );
         assert!(term.shell_prompt_directory().is_some());
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
@@ -3721,7 +3714,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let tab = ViewId(1);
         for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
-            let (mut host, replies, _pty, mut reader) = echo_editor_pty(tab);
+            let (mut host, replies, mut reader) = echo_editor_pty(tab);
             host.input.endpoints[&tab]
                 .terminal
                 .lock()
@@ -3821,7 +3814,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (endpoint, pty, mut reader) = ready_bash_pty(tab, term.inner, home.path(), "C.UTF-8");
+        let (endpoint, mut reader) = ready_bash_pty(tab, term.inner, home.path(), "C.UTF-8");
         let timeout = Duration::from_secs(5);
         let ready = BASH_PTY_PROMPT.as_bytes();
         let (mut host, _) = headless_host();
@@ -3896,7 +3889,7 @@ mod tests {
             Some(pty_pipe41::PtyOutputEnd::Eof),
             "{output:?}"
         );
-        drop((host, reader, pty));
+        drop((host, reader));
         assert_eq!(std::fs::read(history).unwrap(), original_history);
     }
 
@@ -3906,7 +3899,7 @@ mod tests {
         use commands41::CommandEditorCursorStyle;
 
         let tab = ViewId(1);
-        let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
+        let (mut host, _, mut reader) = echo_editor_pty(tab);
         let timeout = Duration::from_secs(5);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .vim_mode = true;
@@ -3942,7 +3935,6 @@ mod tests {
     fn reloaded_completion_sources_invalidate_candidates_on_both_tabs() {
         use config41::Config;
 
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::command_runtime::toggle_command_editor;
         use crate::window_host::events::activate_input_tab;
 
@@ -3955,9 +3947,8 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             term.set_shell_prompt_token(Some("keyboard-test"));
             term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-            let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
-            tabs.push(tab_from_pty(id, &endpoint, pty, Default::default()));
-            host.input.endpoints.insert(id, endpoint);
+            let (pane, reader) = ready_echo_pty(id, term.inner);
+            tabs.push(pane);
             readers.push(reader);
         }
         host.install_test_tabs(tabs);
@@ -4019,7 +4010,6 @@ mod tests {
         reader: pty_pipe41::PtyReader,
         processor: terminal41::TerminalProcessor,
         primary_prompt: String,
-        _pty: pty_pipe41::Pty,
         _hooks: hooks41::InstalledHooks,
         root: tempfile::TempDir,
     }
@@ -4039,7 +4029,6 @@ mod tests {
             let HookedBashPty {
                 hooks,
                 endpoint,
-                pty,
                 reader,
             } = hooked_bash_pty(Self::TAB, root.path(), &rc_setup);
             let primary_prompt = format!(
@@ -4066,7 +4055,6 @@ mod tests {
                 reader,
                 processor: terminal41::TerminalProcessor::new(),
                 primary_prompt,
-                _pty: pty,
                 _hooks: hooks,
                 root,
             };
@@ -4074,7 +4062,7 @@ mod tests {
             fixture
         }
 
-        fn endpoint(&self) -> &InputEndpoint {
+        fn endpoint(&self) -> &PaneSession {
             &self.host.input.endpoints[&Self::TAB]
         }
 
@@ -4346,7 +4334,7 @@ mod tests {
                 .as_bytes(),
             );
             assert!(term.shell_prompt_directory().is_some());
-            let (mut endpoint, _pty, mut reader) = test_pty(
+            let (mut endpoint, mut reader) = test_pty(
                 id,
                 term.inner,
                 "stty -echo; export TERM=xterm-256color LC_ALL=C.UTF-8; exec zsh -f -i",
@@ -4422,7 +4410,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
 
             let key = Key::Named(NamedKey::Space);
@@ -4514,7 +4502,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
 
             let key = Key::Named(NamedKey::Space);
@@ -4554,7 +4542,7 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
         let (mut host, _) = headless_host();
         let id = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(id, term.inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
         host.session.config.keybindings = Keybindings::from_config(vec![Keybinding {
@@ -4724,8 +4712,7 @@ mod tests {
         for headroom in [0, b"\x1b_:0040\x1b\\".len()] {
             let (mut host, _) = headless_host();
             let tab = ViewId(1);
-            let (mut endpoint, _pty, mut reader) =
-                ready_echo_pty(tab, dec_modifier_test_terminal());
+            let (mut endpoint, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
             let release_room = endpoint.writer.reserve_write(headroom).unwrap();
             let reservations = reserve_remaining_input(&mut endpoint.writer);
             drop(release_room);
@@ -4755,7 +4742,7 @@ mod tests {
         for cleanup in [false, true] {
             let (mut host, _) = headless_host();
             let tab = ViewId(1);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
+            let (endpoint, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
             let shutdown = endpoint.writer.input_shutdown_handle();
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -4789,8 +4776,8 @@ mod tests {
         let first_tab = crate::window_host::TabId(10);
         let second_tab = crate::window_host::TabId(20);
         let second = ViewId(2);
-        let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
-        let (second_endpoint, _second_pty, mut second_reader) = spawn(second);
+        let (first_endpoint, mut first_reader) = spawn(first);
+        let (second_endpoint, mut second_reader) = spawn(second);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
@@ -4840,7 +4827,7 @@ mod tests {
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         host.input.endpoints.insert(tab, endpoint);
@@ -4896,24 +4883,11 @@ mod tests {
             let mut readers = Vec::new();
             let mut tabs = Vec::new();
             for id in [ViewId(1), original, keeper] {
-                let (mut endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
-                let terminal_thread = Arc::new(terminal41::TerminalThread::new());
-                endpoint.terminal_worker = Arc::downgrade(&terminal_thread);
-                tabs.push(crate::session::Tab {
-                    id,
-                    terminal: endpoint.terminal.clone(),
-                    snapshot_output: endpoint.snapshot_output.clone(),
-                    pty,
-                    window_sync_epoch: None,
-                    synced_grid: None,
-                    terminal_thread,
-                    route: endpoint.route.clone(),
-                    presentation_owner: crate::session::PresenterId::next(),
-                });
-                host.input.endpoints.insert(id, endpoint);
+                let (pane, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
+                tabs.push(pane);
                 readers.push((id, reader));
             }
-            let recorder = host.input.endpoints[&ViewId(1)].recorder.clone();
+            let recorder = tabs[0].recorder.clone();
             let prepared =
                 PreparedRecording::with_test_writer("close-other-tabs.rec".into(), Vec::new())
                     .unwrap();
@@ -4958,14 +4932,8 @@ mod tests {
         let tab_1 = crate::window_host::TabId(10);
         let tab_2 = crate::window_host::TabId(20);
         let timeout = Duration::from_secs(5);
-        let (ep1, pty1, reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
-        let (ep2, pty2, mut reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
-        let t1 =
-            crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
-        let t2 =
-            crate::renderer::test_support::tab_from_pty(ViewId(2), &ep2, pty2, Default::default());
-        host.input.endpoints.insert(ViewId(1), ep1);
-        host.input.endpoints.insert(ViewId(2), ep2);
+        let (t1, reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let (t2, mut reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
         host.install_test_tabs_with_ids(vec![(tab_1, t1), (tab_2, t2)]);
         host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
         host.input.active_tab = Some(ViewId(1));
@@ -4982,13 +4950,13 @@ mod tests {
             );
         };
         press(&mut host, false);
-        assert_eq!(host.session.tabs.len(), 1);
+        assert_eq!(host.input.endpoints.len(), 1);
         assert_eq!(host.input.active_tab, Some(ViewId(2)));
         for _ in 0..3 {
             press(&mut host, true);
         }
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyW));
-        assert_eq!(host.session.tabs.len(), 1);
+        assert_eq!(host.input.endpoints.len(), 1);
         assert!(host.keyboard.forwarded_keys.is_empty());
         host.keyboard.modifiers = ModifiersState::empty();
         press_test_key(
@@ -5085,11 +5053,11 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         let tab = ViewId(1);
         let worker = Arc::new(terminal41::TerminalThread::new());
-        let (mut endpoint, _pty, mut output) = super::super::test_support::test_pty_with_wakeup(
+        let (endpoint, mut output) = super::super::test_support::test_pty_with_worker(
             tab,
             TestTerm::new_80x24().inner,
             "printf tail; read -r line",
-            worker.wake.clone(),
+            worker.clone(),
         );
         let timeout = Duration::from_secs(5);
         let deadline = std::time::Instant::now() + timeout;
@@ -5100,7 +5068,6 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        endpoint.terminal_worker = Arc::downgrade(&worker);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("recordings/stop.rec");
         let prepared = crate::output_recording::RecorderControl::prepare(path.clone()).unwrap();
@@ -5213,7 +5180,7 @@ mod tests {
     fn recording_confirmation_requires_a_fresh_enter_press() {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
         host.session

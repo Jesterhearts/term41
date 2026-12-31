@@ -71,7 +71,7 @@ fn rejected_terminal_paste_preserves_pending_shell_history() {
     use crate::window_host::shell_editing::tests::assert_submitted_command_recalled;
     use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
 
-    let (mut endpoint, _pty) = endpoint_with_pending_submission(ViewId(1), TestTerm::new_80x24());
+    let mut endpoint = endpoint_with_pending_submission(ViewId(1), TestTerm::new_80x24());
     let target = endpoint.paste_target(&endpoint.terminal.lock());
     let stale = {
         let mut terminal = endpoint.terminal.lock();
@@ -124,7 +124,7 @@ fn raw_paste_commits_before_enter_or_cancels_the_enter() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     for (clipboard, expire, expected) in [
@@ -189,7 +189,7 @@ fn a_paste_with_only_an_end_marker_cancels_queued_enter() {
         term.process(b"\x1b[?2004h");
         term.process(mode);
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         for text in ["\x1b[201~", "\u{009b}201~"] {
@@ -215,7 +215,7 @@ fn oversized_unbracketed_multiline_paste_cancels_queued_enter() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
     let text = "x".repeat(MAX_RAW_PASTE_REVIEW_BYTES) + "\n";
     begin_raw_paste_test(&mut host, tab, &text);
@@ -255,7 +255,7 @@ fn authorized_paste_keeps_the_original_binary_representation() {
         Instant::now() + timeout,
         |_| {}
     ));
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     request_local_paste(&mut host, tab, kind, LocalPasteDestination::Terminal);
     dispatch_local_paste_reply(&mut host, &replies, timeout);
     let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
@@ -293,7 +293,7 @@ fn kitty_paste_password_reads_only_the_original_text_once() {
     term.apply_settings((&config41::Config::default()).into());
     term.process(b"\x1b[?2004;5522h");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
     begin_raw_paste_test(&mut host, tab, "private text");
     dispatch_local_paste_reply(&mut host, &replies, timeout);
@@ -357,7 +357,7 @@ fn prepared_bracketed_paste_rechecks_c1_mode_before_releasing_enter() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?2004h");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     for (mode, expected) in [
@@ -387,8 +387,8 @@ fn terminal_paste_rechecks_the_foreground_group_before_writing() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-    let (other, _other_pty, _other_reader) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
+    let (other, _other_reader) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
     let tab_group = endpoint.foreground.process_group().unwrap();
     let other_group = other.foreground.process_group().unwrap();
     assert_ne!(tab_group, other_group);
@@ -433,7 +433,7 @@ fn raw_paste_with_controls_requires_review_and_defaults_to_deny() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     host.input.window_focused = true;
@@ -538,8 +538,7 @@ fn raw_paste_review_grants_more_time_only_for_new_pages() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (endpoint, _pty, mut reader) =
-        crate::window_host::test_support::ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = crate::window_host::test_support::ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
     let read = |reader: &mut _, suffix| {
         crate::window_host::test_support::read_pty_until(reader, suffix, timeout)
@@ -647,7 +646,7 @@ fn raw_multiline_paste_does_not_survive_target_change_or_expiry() {
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.set_shell_prompt_token(Some("paste-test"));
     term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     let mut processor = terminal41::TerminalProcessor::new();
@@ -720,7 +719,7 @@ fn raw_multiline_paste_does_not_survive_target_change_or_expiry() {
 fn a_stale_raw_paste_decision_cannot_settle_a_later_review() {
     let (mut host, replies) = headless_host();
     let tab = ViewId(1);
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
@@ -804,7 +803,7 @@ fn a_rejected_second_paste_cannot_submit_the_first_paste() {
     term.process(b"\x1b[>10u");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.pane().clipboard.set(ClipboardKind::Clipboard, "first");
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     for deliver_first_before_enter in [false, true] {
@@ -862,7 +861,7 @@ fn rejected_paste_blocks_super_enter_only_when_it_sends_a_legacy_return() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     let mut processor = terminal41::TerminalProcessor::new();
@@ -896,7 +895,7 @@ fn an_empty_paste_reply_blocks_only_an_immediate_uninterrupted_submit() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
     let timeout = Duration::from_secs(5);
 
     let reject = |host: &mut WindowHost| {
@@ -1027,7 +1026,7 @@ fn hooked_fish_clipboard_paste_uses_native_brackets_when_enabled() {
         term.pane()
             .clipboard
             .set(ClipboardKind::Clipboard, "one\n\ttwo");
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         endpoint.shell_editor.shell = Some(shell);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1082,7 +1081,7 @@ fn hooked_fish_shift_enter_inserts_a_newline_only_with_bracketed_paste() {
         if bracketed {
             term.process(b"\x1b[?2004h");
         }
-        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -1129,7 +1128,7 @@ fn ctrl_c_cancels_raw_paste_and_preserves_terminal_key_encoding() {
         if kitty {
             term.process(b"\x1b[>11u");
         }
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let paste = |host: &mut WindowHost, text| {
@@ -1217,7 +1216,7 @@ fn ctrl_c_cuts_off_an_accepted_clipboard_paste() {
         }
         let text = "p".repeat(1024 * 1024);
         term.pane().clipboard.set(ClipboardKind::Clipboard, &text);
-        let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+        let (endpoint, mut reader) = test_pty(tab, term.inner, &script);
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
@@ -1306,7 +1305,6 @@ struct EditorPastePty {
     host: WindowHost,
     tab: ViewId,
     replies: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
-    _pty: pty_pipe41::Pty,
     reader: pty_pipe41::PtyReader,
 }
 
@@ -1320,7 +1318,7 @@ impl EditorPastePty {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         let tab = ViewId(1);
-        let (endpoint, pty, reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, reader) = ready_echo_pty(tab, term.inner);
         let (mut host, replies) = headless_host();
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
@@ -1330,7 +1328,6 @@ impl EditorPastePty {
             host,
             tab,
             replies,
-            _pty: pty,
             reader,
         };
         fixture.type_key(Key::Character("echo ".into()));
@@ -1338,7 +1335,7 @@ impl EditorPastePty {
         fixture
     }
 
-    fn endpoint(&self) -> &InputEndpoint {
+    fn endpoint(&self) -> &PaneSession {
         &self.host.input.endpoints[&self.tab]
     }
 
@@ -1557,7 +1554,7 @@ fn bracketed_terminal_paste_can_exceed_the_editor_limit() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?2004h");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+    let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
     let text = "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1);
     begin_raw_paste_test(&mut host, tab, &text);
@@ -1659,7 +1656,7 @@ fn terminal_state_change_cancels_editor_paste_and_dependent_input() {
 #[test]
 fn foreground_group_change_cancels_editor_paste_and_dependent_input() {
     let mut fixture = EditorPastePty::with_draft();
-    let (other, _pty, _reader) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
+    let (other, _reader) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
     let original_group = fixture.endpoint().foreground.process_group().unwrap();
     assert_ne!(other.foreground.process_group().unwrap(), original_group);
 
@@ -1671,7 +1668,7 @@ fn foreground_group_change_cancels_editor_paste_and_dependent_input() {
         .endpoints
         .get_mut(&fixture.tab)
         .unwrap()
-        .foreground = other.foreground;
+        .foreground = other.foreground.clone();
     fixture.deliver_clipboard_reply();
 
     fixture
@@ -1693,7 +1690,7 @@ fn ctrl_c_cancels_editor_paste_and_the_live_command() {
     term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[>11u");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.pane().clipboard.set(ClipboardKind::Clipboard, "stale");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
     std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config).enabled =
         true;
@@ -1770,7 +1767,7 @@ fn check_interrupt_editor_paste(replay: bool) {
         term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
         let text = "p".repeat(MAX_EDITOR_PASTE_BYTES);
         term.pane().clipboard.set(ClipboardKind::Clipboard, &text);
-        let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+        let (endpoint, mut reader) = test_pty(tab, term.inner, &script);
         let timeout = Duration::from_secs(5);
         assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -1853,7 +1850,7 @@ fn editor_paste_rejected_by_a_full_queue_restores_the_draft() {
     let mut term = TestTerm::new_80x24();
     term.set_shell_prompt_token(Some("paste-test"));
     term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[?2004h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
     std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config).enabled =
         true;
@@ -1894,8 +1891,7 @@ fn find_rejects_paste_that_would_exceed_the_query_limit_and_replays_keys() {
     let mut term = TestTerm::new_80x24().inner;
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.update_search(SearchAction::Open);
-    let (endpoint, _pty, _reader) =
-        crate::window_host::test_support::test_pty(tab, term, "exec cat");
+    let (endpoint, _reader) = crate::window_host::test_support::test_pty(tab, term, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
 
@@ -1958,7 +1954,7 @@ fn find_paste_never_reaches_the_child() {
         .clipboard
         .set(ClipboardKind::Clipboard, "needle");
     term.update_search(SearchAction::Open);
-    let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term);
+    let mut reader = attach_echo_pty(&mut host, tab, term);
     let timeout = Duration::from_secs(5);
 
     host.session.config.keybindings = config41::keybindings::Keybindings::defaults();

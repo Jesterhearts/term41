@@ -37,8 +37,8 @@ pub(super) use terminal::resolve_raw_paste;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 
-use super::InputEndpoint;
 use super::KeyboardRuntime;
+use super::PaneSession;
 use super::PermissionRequest;
 use super::TabMessage;
 use super::ViewId;
@@ -297,7 +297,7 @@ pub(super) fn expire_pastes(
 }
 
 fn cancel_pending_paste(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     pending: &PendingLocalPaste,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
     tab_id: ViewId,
@@ -336,7 +336,7 @@ pub(super) fn cancel_raw_paste_on_detach(
 }
 
 pub(super) fn cancel_paste_for_interrupt(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
     tab_id: ViewId,
 ) -> bool {

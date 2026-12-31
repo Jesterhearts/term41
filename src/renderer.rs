@@ -79,59 +79,34 @@ impl RenderRestartSettings {
 
 #[cfg(all(test, unix))]
 pub(crate) mod test_support {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
-    use crate::session::Tab;
-    use crate::window_host::InputEndpoint;
+    use crate::window_host::PaneSession;
     use crate::window_host::ViewId;
-
-    pub(crate) fn tab_from_pty(
-        id: ViewId,
-        endpoint: &InputEndpoint,
-        pty: pty_pipe41::Pty,
-        terminal_thread: Arc<terminal41::TerminalThread>,
-    ) -> Tab {
-        Tab {
-            id,
-            terminal: endpoint.terminal.clone(),
-            snapshot_output: endpoint.snapshot_output.clone(),
-            route: endpoint.route.clone(),
-            presentation_owner: crate::session::PresenterId::next(),
-            pty,
-            window_sync_epoch: None,
-            synced_grid: None,
-            terminal_thread,
-        }
-    }
 
     /// Spawn the child without a terminal worker so the test can read PTY
     /// output.
     pub(crate) fn test_tab_pty(
         id: ViewId,
         script: &str,
-    ) -> (Tab, InputEndpoint, pty_pipe41::PtyReader) {
+    ) -> (PaneSession, pty_pipe41::PtyReader) {
         let terminal = terminal41::test_support::TestTerm::new_80x24().inner;
-        let (endpoint, pty, reader) = crate::window_host::test_pty(id, terminal, script);
-        let tab = tab_from_pty(id, &endpoint, pty, Default::default());
-        (tab, endpoint, reader)
+        crate::window_host::test_pty(id, terminal, script)
     }
 
     pub(crate) fn fail_terminal_worker(
-        worker: &Arc<terminal41::TerminalThread>,
-        endpoint: &mut InputEndpoint,
+        pane: &mut PaneSession,
         reader: pty_pipe41::PtyReader,
     ) {
-        endpoint.terminal_worker = Arc::downgrade(worker);
-        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut pane.terminal.lock());
         let (finished, failure) = mpsc::channel();
         let publication_attempted = AtomicBool::new(false);
-        worker
+        pane.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "failed-render-test-worker".into(),
-                terminal: endpoint.terminal.clone(),
+                terminal: pane.terminal.clone(),
                 pty_reader: reader,
                 snapshot_publisher: publisher,
                 snapshot_ready: Box::new(move || {

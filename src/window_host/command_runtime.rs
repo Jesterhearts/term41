@@ -306,7 +306,7 @@ pub(super) fn prepare_command_editor_settings(
     })
 }
 
-pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<PathBuf> {
+pub(crate) fn session_completion_home(target: &super::PaneSession) -> Option<PathBuf> {
     shellhist41::ShellHistoryContext {
         environment: target.launch.environment.as_deref(),
         cwd: None,
@@ -383,7 +383,7 @@ mod tests {
 
         let id = ViewId(1);
         let (mut host, _events) = headless_host();
-        let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
         let mut config = CommandEditorConfig {
             command_completions: [config41::CommandCompletionConfig {
@@ -459,7 +459,7 @@ mod tests {
             let mut terminal = TestTerm::new_80x24();
             terminal.set_shell_prompt_token(token);
             terminal.process(markers);
-            let (mut endpoint, _pty, _reader) =
+            let (mut endpoint, _reader) =
                 super::super::test_support::test_pty(id, terminal.inner, "exec cat");
             endpoint.shell_editor.shell = hooked_shell;
             host.input.active_tab = Some(id);
@@ -494,7 +494,7 @@ mod tests {
         let mut terminal = TestTerm::new_80x24();
         terminal.set_shell_prompt_token(Some("test"));
         terminal.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test\x07");
-        let (endpoint, _pty, _reader) = test_pty(id, terminal.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(id, terminal.inner, "exec cat");
         host.input.active_tab = Some(id);
         host.input.endpoints.insert(id, endpoint);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)

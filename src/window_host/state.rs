@@ -127,11 +127,22 @@ pub(crate) enum RecordingStart {
     Canceled,
 }
 
-pub(crate) struct InputEndpoint {
+pub(crate) struct PaneSession {
+    pub(crate) id: ViewId,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
-    pub(crate) terminal_thread: pty_pipe41::ConsumerWake,
-    pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
+    /// Signal the terminal task to stop before dropping the PTY.
+    pub(crate) terminal_worker: Arc<terminal41::TerminalThread>,
+    pub(crate) pty: Pty,
+    /// The window grid this pane matches, if it has been fitted in this window.
+    pub(crate) window_sync_epoch: Option<u64>,
+    /// Last pane grid dimensions `(cols, rows)` fitted to this pane.
+    pub(crate) synced_grid: Option<(u32, u32)>,
+    /// Unique ownership token for this pane's current window/presenter
+    /// attachment. Minted fresh on every attach or presenter handoff so a
+    /// frame prepared before detachment cannot commit after reattachment to
+    /// the same window.
+    pub(crate) presentation_owner: crate::session::PresenterId,
     pub(crate) writer: PtyWriter,
     pub(crate) pending_focus_report: Option<super::input::PendingFocusReport>,
     pub(super) pending_kitty_file_replies: PendingKittyFileReplies,
@@ -152,7 +163,28 @@ pub(crate) struct TabShellEditor {
     pub(super) editing: super::shell_editing::ShellEditing,
 }
 
-impl InputEndpoint {
+impl Drop for PaneSession {
+    fn drop(&mut self) {
+        crate::perf_ctrl_c::forget_tab(self.id);
+    }
+}
+
+impl PaneSession {
+    pub(crate) fn wake_terminal(&self) {
+        self.terminal_worker.wake.notify_one();
+    }
+
+    pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
+        let owner = crate::session::PresenterId::next();
+        self.presentation_owner = owner;
+        self.route.set_presenter_owner(Some(owner));
+        owner
+    }
+
+    pub(crate) fn clear_presentation_owner(&self) {
+        self.route.set_presenter_owner(None);
+    }
+
     pub(crate) fn input_mirror(&self) -> terminal41::InputMirror {
         self.terminal.lock().input_mirror()
     }
@@ -194,33 +226,44 @@ impl InputEndpoint {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        id: ViewId,
         terminal: Arc<Mutex<Terminal>>,
         snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
-        terminal_thread: pty_pipe41::ConsumerWake,
-        terminal_worker: std::sync::Weak<TerminalThread>,
+        terminal_worker: Arc<TerminalThread>,
+        pty: Pty,
         writer: PtyWriter,
-        pty: &Pty,
+        window_sync_epoch: Option<u64>,
         recorder: RecorderControl,
         launch: SessionLaunchData,
         route: Arc<SessionRoute>,
     ) -> Self {
+        let presentation_owner = crate::session::PresenterId::next();
+        route.set_presenter_owner(Some(presentation_owner));
+        let foreground = pty.foreground();
+        let job_watch =
+            (!route.retain_on_exit && pty.shell_prompt_token().is_none()).then(Default::default);
+        let shell = pty.hooked_shell();
         Self {
+            id,
             snapshot_output,
             terminal,
-            terminal_thread,
             terminal_worker,
+            pty,
+            window_sync_epoch,
+            synced_grid: None,
+            presentation_owner,
             writer,
             pending_focus_report: None,
             pending_kitty_file_replies: PendingKittyFileReplies::default(),
-            foreground: pty.foreground(),
-            job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
-                .then(Default::default),
+            foreground,
+            job_watch,
             recorder,
             recording_start: RecordingStart::Idle,
             shell_editor: TabShellEditor {
                 editor: CommandEditor::new(),
-                shell: pty.hooked_shell(),
+                shell,
                 editing: Default::default(),
             },
             pending_local_paste: None,
@@ -624,7 +667,7 @@ pub(crate) struct WindowHostInit {
     pub(crate) window: Option<Arc<Window>>,
     pub(crate) startup: StartupState,
     pub(crate) session: super::session::WindowSessionInit,
-    pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
+    pub(crate) endpoints: HashMap<ViewId, PaneSession>,
     pub(crate) active_tab: Option<ViewId>,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
     pub(crate) launch_umask: Option<u16>,
@@ -634,7 +677,10 @@ pub(crate) struct WindowHostInit {
 }
 
 impl WindowHost {
-    pub(crate) fn new(init: WindowHostInit) -> Self {
+    pub(crate) fn new(mut init: WindowHostInit) -> Self {
+        for pane in init.endpoints.values_mut() {
+            pane.bind_presentation_owner();
+        }
         Self {
             backdrop: init.backdrop,
             window: init.window,
@@ -707,6 +753,35 @@ impl WindowHost {
     ) {
         self.metrics.test_cell_metrics = Some((cell_width, cell_height, gutter_width));
     }
+
+    pub(crate) fn ordered_pane_ids(&self) -> Vec<ViewId> {
+        let count = self.input.endpoints.len();
+        let mut ids = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        for tab in self.session.splits.tabs() {
+            let start = ids.len();
+            tab.collect_panes(&mut ids);
+            let mut write = start;
+            for read in start..ids.len() {
+                let id = ids[read];
+                if self.input.endpoints.contains_key(&id) && seen.insert(id) {
+                    ids[write] = id;
+                    write += 1;
+                }
+            }
+            ids.truncate(write);
+        }
+        if seen.len() < count {
+            let extra_start = ids.len();
+            for &id in self.input.endpoints.keys() {
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+            ids[extra_start..].sort_unstable();
+        }
+        ids
+    }
 }
 
 pub(crate) struct StartupState {
@@ -724,7 +799,7 @@ pub(crate) struct StartupState {
 pub(crate) struct InputRuntime {
     pub(in crate::window_host) job_monitor: pty_pipe41::JobMonitor,
     pub(super) reset_job_watches: bool,
-    pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
+    pub(crate) endpoints: HashMap<ViewId, PaneSession>,
     pub(crate) closing_tabs: HashSet<ViewId>,
     pub(crate) active_tab: Option<ViewId>,
     pub(crate) tab_focus_generation: u64,
@@ -737,7 +812,7 @@ pub(crate) struct InputRuntime {
 }
 
 impl InputRuntime {
-    pub(in crate::window_host) fn active_endpoint(&self) -> Option<&InputEndpoint> {
+    pub(in crate::window_host) fn active_endpoint(&self) -> Option<&PaneSession> {
         self.endpoints.get(&self.active_tab?)
     }
 

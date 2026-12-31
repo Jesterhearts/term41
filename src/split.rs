@@ -124,8 +124,16 @@ impl SplitTree {
     /// Return all view IDs in deterministic left-to-right, top-to-bottom order.
     pub fn views(&self) -> Vec<ViewId> {
         let mut out = Vec::with_capacity(self.pane_count());
-        self.root.collect_views(&mut out);
+        self.collect_views(&mut out);
         out
+    }
+
+    /// Append all view IDs in deterministic left-to-right, top-to-bottom order.
+    pub fn collect_views(
+        &self,
+        out: &mut Vec<ViewId>,
+    ) {
+        self.root.collect_views(out);
     }
 
     /// Split the currently focused view along `axis`, placing `new_view` in the

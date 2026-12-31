@@ -19,7 +19,7 @@ use term41::split::SplitNodeId;
 use view41::ViewId;
 use view41::ViewRect;
 
-use super::InputEndpoint;
+use super::PaneSession;
 use super::WindowHost;
 use super::closing::WindowClose;
 use super::tab_launch::TabLaunches;
@@ -49,7 +49,6 @@ use crate::renderer::pasted_background::spawn_clear_pasted_backgrounds_with;
 use crate::renderer::pasted_background::spawn_save_software_wallpaper;
 use crate::renderer::script_status::ScriptPresentation;
 use crate::session::SessionView;
-use crate::session::Tab;
 use crate::session::TabGroup;
 use crate::session::TabRestore;
 use crate::split_state::PaneRemoval;
@@ -72,18 +71,18 @@ pub(crate) enum InitialFontFit {
 
 pub(crate) struct DetachedTransfer {
     pub(crate) group: TabGroup,
-    pub(crate) endpoints: Vec<(ViewId, InputEndpoint)>,
     pub(crate) restore: TabRestore,
 }
 
 impl DetachedTransfer {
     pub(crate) fn launch(&self) -> super::SessionLaunchData {
         let focused = self.group.focused_pane();
-        self.endpoints
+        self.group
+            .panes
             .iter()
-            .find(|(id, _)| *id == focused)
-            .or_else(|| self.endpoints.first())
-            .map(|(_, endpoint)| endpoint.launch.clone())
+            .find(|pane| pane.id == focused)
+            .or_else(|| self.group.panes.first())
+            .map(|pane| pane.launch.clone())
             .unwrap_or_default()
     }
 }
@@ -97,7 +96,6 @@ pub(crate) struct SyncedLayout {
 }
 
 pub(crate) struct WindowSession {
-    pub(crate) tabs: Vec<Tab>,
     pub(crate) splits: TabSplits,
     pub(crate) active_tab_id: ViewId,
     pub(crate) config: Config,
@@ -129,7 +127,6 @@ pub(crate) struct WindowSession {
 }
 
 pub(crate) struct WindowSessionInit {
-    pub(crate) tabs: Vec<Tab>,
     pub(crate) splits: TabSplits,
     pub(crate) active_tab_id: ViewId,
     pub(crate) config: Config,
@@ -142,7 +139,7 @@ pub(crate) struct WindowSessionInit {
 }
 
 impl WindowSession {
-    pub(crate) fn new(mut init: WindowSessionInit) -> Self {
+    pub(crate) fn new(init: WindowSessionInit) -> Self {
         let mut config = init.config;
         init.render_settings.apply_to(&mut config);
         config.script_permissions = config41::config().script_permissions.clone();
@@ -164,9 +161,6 @@ impl WindowSession {
             init.font_system
                 .wake_when_fonts_ready_with(Arc::new(move || wake.notify()));
         }
-        for tab in &mut init.tabs {
-            tab.bind_presentation_owner();
-        }
         let cell_width = init.font_system.cell_width();
         let cell_height = init.font_system.cell_height();
         let gutter_width = if config.gutter {
@@ -181,7 +175,6 @@ impl WindowSession {
             gutter_width,
         };
         Self {
-            tabs: init.tabs,
             splits: init.splits,
             active_tab_id: init.active_tab_id,
             config,
@@ -301,22 +294,15 @@ impl WindowHost {
     }
 
     pub(crate) fn sync_active_script_and_title(&mut self) {
-        let Some(active_idx) = self
-            .session
-            .tabs
-            .iter()
-            .position(|tab| tab.id == self.session.active_tab_id)
-        else {
+        let Some(active) = self.input.endpoints.get(&self.session.active_tab_id) else {
             return;
         };
-        let snapshot = read_snapshot(&self.session.tabs[active_idx].snapshot_output);
-        let tab_position = self.active_tab_position(active_idx);
-        let sync = self.session.script_presentation.sync_active_tab(
-            active_idx,
-            &self.session.tabs,
-            tab_position,
-            &snapshot,
-        );
+        let snapshot = read_snapshot(&active.snapshot_output);
+        let tab_position = self.active_tab_position();
+        let sync =
+            self.session
+                .script_presentation
+                .sync_active_tab(active, tab_position, &snapshot);
         if let Some(title) = sync.window_title
             && let Some(window) = &self.window
         {
@@ -353,8 +339,9 @@ impl WindowHost {
                 .display_for_tab(self.session.active_tab_id)
                 .cloned()
                 .unwrap_or_default();
+            let ordered = self.ordered_pane_ids();
             let scene = GpuSceneState::from_parts(
-                &self.session.tabs,
+                ordered.iter().filter_map(|id| self.input.endpoints.get(id)),
                 &self.session.splits,
                 self.session.active_tab_id,
                 &self.session.config,
@@ -488,11 +475,11 @@ impl WindowHost {
         } else {
             Vec::new()
         };
-        for tab in &self.session.tabs {
-            if visible.contains(&tab.id) {
+        for pane in self.input.endpoints.values() {
+            if visible.contains(&pane.id) {
                 continue;
             }
-            update_terminal_cell_dimensions(tab, &self.session.font_system);
+            update_terminal_cell_dimensions(pane, &self.session.font_system);
         }
     }
 
@@ -567,7 +554,7 @@ impl WindowHost {
         let Some(active_id) = self
             .input
             .active_tab
-            .or_else(|| (!self.session.tabs.is_empty()).then_some(self.session.active_tab_id))
+            .or_else(|| (!self.input.endpoints.is_empty()).then_some(self.session.active_tab_id))
         else {
             return SplitLayout::default();
         };
@@ -582,7 +569,7 @@ impl WindowHost {
     }
 
     pub(crate) fn visible_pane_ids(&self) -> Vec<ViewId> {
-        if self.session.tabs.is_empty() {
+        if self.input.endpoints.is_empty() {
             return Vec::new();
         }
         self.session
@@ -590,10 +577,7 @@ impl WindowHost {
             .visible_panes_for_pane(self.session.active_tab_id)
     }
 
-    fn active_tab_position(
-        &self,
-        active_idx: usize,
-    ) -> (usize, usize) {
+    fn active_tab_position(&self) -> (usize, usize) {
         if self.session.splits.tab_count() > 0 {
             let tab_idx = self
                 .session
@@ -609,7 +593,7 @@ impl WindowHost {
                 .unwrap_or(0);
             (tab_idx, self.session.splits.tab_count())
         } else {
-            (active_idx, self.session.tabs.len())
+            (0, self.input.endpoints.len())
         }
     }
 
@@ -636,7 +620,7 @@ impl WindowHost {
             let visible = self.visible_pane_ids();
             self.flush_pending_config_for_panes(&visible);
         }
-        if !self.session.tabs.is_empty()
+        if !self.input.endpoints.is_empty()
             && let Some(content_rect) = self.active_content_rect()
         {
             let layout = self.session.splits.layout_for_pane(
@@ -653,13 +637,14 @@ impl WindowHost {
                     (slot.rect.width, slot.rect.height),
                 );
                 let is_split = self.session.splits.is_pane_split(pane_id);
-                if let Some(tab) = self.session.tabs.iter_mut().find(|tab| tab.id == pane_id) {
-                    if is_split || tab.window_sync_epoch != epoch || tab.synced_grid != Some(grid) {
-                        resize_tab_to_grid(tab, grid.0, grid.1, &self.session.font_system);
-                        tab.window_sync_epoch = epoch;
-                        tab.synced_grid = Some(grid);
+                if let Some(pane) = self.input.endpoints.get_mut(&pane_id) {
+                    if is_split || pane.window_sync_epoch != epoch || pane.synced_grid != Some(grid)
+                    {
+                        resize_tab_to_grid(pane, grid.0, grid.1, &self.session.font_system);
+                        pane.window_sync_epoch = epoch;
+                        pane.synced_grid = Some(grid);
                     } else {
-                        grid::retry_tab_pty_size(tab, &self.session.font_system);
+                        grid::retry_tab_pty_size(pane, &self.session.font_system);
                     }
                 }
             }
@@ -671,9 +656,9 @@ impl WindowHost {
     #[cfg(test)]
     pub(crate) fn sync_pane_host_resize_permissions(&self) {
         let configured = self.session.config.feature_permissions.host_resize;
-        for tab in &self.session.tabs {
-            let allow = configured && !self.session.splits.is_pane_split(tab.id);
-            let mut terminal = tab.terminal.lock();
+        for pane in self.input.endpoints.values() {
+            let allow = configured && !self.session.splits.is_pane_split(pane.id);
+            let mut terminal = pane.terminal.lock();
             if terminal.pane().protocol.feature_permissions.host_resize != allow {
                 terminal.with_pane_mut(|pane| {
                     pane.protocol.feature_permissions.host_resize = allow;
@@ -690,8 +675,8 @@ impl WindowHost {
         let configured = self.session.config.feature_permissions.host_resize;
         let allow = configured && panes.len() <= 1;
         for pane_id in panes {
-            if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == pane_id) {
-                let mut terminal = tab.terminal.lock();
+            if let Some(pane) = self.input.endpoints.get(&pane_id) {
+                let mut terminal = pane.terminal.lock();
                 if terminal.pane().protocol.feature_permissions.host_resize != allow {
                     terminal.with_pane_mut(|pane| {
                         pane.protocol.feature_permissions.host_resize = allow;
@@ -703,18 +688,15 @@ impl WindowHost {
 
     // -- Synchronous tab & split mutations ----------------------------------
 
-    pub(crate) fn active_session_tab(&self) -> Option<&Tab> {
-        self.session
-            .tabs
-            .iter()
-            .find(|tab| tab.id == self.session.active_tab_id)
+    pub(crate) fn active_session_tab(&self) -> Option<&PaneSession> {
+        self.input.endpoints.get(&self.session.active_tab_id)
     }
 
     pub(crate) fn activate_pane_sync(
         &mut self,
         pane_id: ViewId,
     ) {
-        if !self.session.tabs.iter().any(|tab| tab.id == pane_id) {
+        if !self.input.endpoints.contains_key(&pane_id) {
             return;
         }
         self.session.active_tab_id = pane_id;
@@ -1181,6 +1163,27 @@ impl WindowHost {
 
     // -- Child exit & tab removal -------------------------------------------
 
+    fn is_exit_ready_to_process(
+        &self,
+        pane: &PaneSession,
+        pane_count: usize,
+    ) -> bool {
+        if !pane.route.exited.load(Ordering::Acquire)
+            || pane.route.output_end.get().is_none()
+            || pane.route.reported_exit.load(Ordering::Acquire)
+            || self.input.closing_tabs.contains(&pane.id)
+        {
+            return false;
+        }
+        if pane.route.retain_on_exit {
+            return true;
+        }
+        !(pane_count == 1
+            && (self.session.close.blocks_child_exit()
+                || self.session.tab_launches.has_pending()
+                || self.session.pending_departures > 0))
+    }
+
     pub(crate) fn drain_child_exit_notifications(&mut self) {
         // Defer child exits while an uncommitted tab transfer is still awaiting
         // this window's first frame, so recovery back to the source window
@@ -1189,31 +1192,25 @@ impl WindowHost {
             return;
         }
         loop {
-            let next = self.session.tabs.iter().position(|tab| {
-                if !tab.route.exited.load(Ordering::Acquire)
-                    || tab.route.output_end.get().is_none()
-                    || tab.route.reported_exit.load(Ordering::Acquire)
-                    || self.input.closing_tabs.contains(&tab.id)
-                {
-                    return false;
-                }
-                if tab.route.retain_on_exit {
-                    return true;
-                }
-                if self.session.tabs.len() == 1
-                    && (self.session.close.blocks_child_exit()
-                        || self.session.tab_launches.has_pending()
-                        || self.session.pending_departures > 0)
-                {
-                    return false;
-                }
-                true
+            let pane_count = self.input.endpoints.len();
+            if !self
+                .input
+                .endpoints
+                .values()
+                .any(|pane| self.is_exit_ready_to_process(pane, pane_count))
+            {
+                break;
+            }
+            let next = self.ordered_pane_ids().into_iter().find(|pane_id| {
+                self.input
+                    .endpoints
+                    .get(pane_id)
+                    .is_some_and(|pane| self.is_exit_ready_to_process(pane, pane_count))
             });
-            let Some(idx) = next else {
+            let Some(tab_id) = next else {
                 break;
             };
-            let tab_id = self.session.tabs[idx].id;
-            if self.session.tabs[idx]
+            if self.input.endpoints[&tab_id]
                 .route
                 .reported_exit
                 .swap(true, Ordering::AcqRel)
@@ -1228,12 +1225,12 @@ impl WindowHost {
         &mut self,
         tab_id: ViewId,
     ) {
-        let Some(idx) = self.session.tabs.iter().position(|tab| tab.id == tab_id) else {
+        let Some(pane) = self.input.endpoints.get(&tab_id) else {
             return;
         };
-        let route = &self.session.tabs[idx].route;
-        if route.retain_on_exit {
-            let status = route
+        if pane.route.retain_on_exit {
+            let status = pane
+                .route
                 .exit_status
                 .lock()
                 .clone()
@@ -1241,12 +1238,25 @@ impl WindowHost {
             super::interaction::show_toast(self, format!("Command exited: {status}"));
             return;
         }
-        if self.session.tabs.len() == 1 {
+        if self.input.endpoints.len() == 1 {
             self.request_close_window_sync(None);
             return;
         }
-        let (_, removal) = self.take_tab(idx, true);
-        self.sync_after_tabs_removed(idx, removal);
+        let fallback_idx = self
+            .session
+            .splits
+            .tab_id_for_pane(tab_id)
+            .and_then(|owner| {
+                self.session
+                    .splits
+                    .tabs()
+                    .iter()
+                    .position(|tab| tab.tab_id == owner)
+            })
+            .unwrap_or(0);
+        if let Some((_, removal)) = self.take_pane(tab_id) {
+            self.sync_after_tabs_removed(fallback_idx, removal);
+        }
     }
 
     pub(crate) fn close_tab_group(
@@ -1265,47 +1275,55 @@ impl WindowHost {
             .position(|tab| tab.tab_id == tab_id)
             .unwrap_or(0);
         let mut last_removal = PaneRemoval::NotFound;
-        for idx in (0..self.session.tabs.len()).rev() {
-            if views.contains(&self.session.tabs[idx].id) {
-                let (_, removal) = self.take_tab(idx, true);
+        for pane_id in views.into_iter().rev() {
+            if let Some((_, removal)) = self.take_pane(pane_id) {
                 last_removal = removal;
             }
         }
         self.sync_after_tabs_removed(fallback_idx, last_removal);
     }
 
-    pub(crate) fn close_tab_at(
+    pub(crate) fn close_pane_id(
         &mut self,
-        tab_idx: usize,
+        pane_id: ViewId,
     ) {
-        if tab_idx >= self.session.tabs.len() {
-            return;
+        let fallback_idx = self
+            .session
+            .splits
+            .tab_id_for_pane(pane_id)
+            .and_then(|owner| {
+                self.session
+                    .splits
+                    .tabs()
+                    .iter()
+                    .position(|tab| tab.tab_id == owner)
+            })
+            .unwrap_or(0);
+        if let Some((_, removal)) = self.take_pane(pane_id) {
+            self.sync_after_tabs_removed(fallback_idx, removal);
         }
-        let (_, removal) = self.take_tab(tab_idx, true);
-        self.sync_after_tabs_removed(tab_idx, removal);
     }
 
-    pub(crate) fn take_tab(
+    pub(crate) fn take_pane(
         &mut self,
-        idx: usize,
-        close_endpoint: bool,
-    ) -> (Tab, PaneRemoval) {
-        let tab = self.session.tabs.remove(idx);
-        let removal = self.session.splits.remove_pane(tab.id);
+        pane_id: ViewId,
+    ) -> Option<(PaneSession, PaneRemoval)> {
+        if !self.input.endpoints.contains_key(&pane_id) {
+            return None;
+        }
+        let removal = self.session.splits.remove_pane(pane_id);
         let closed_tab = match removal {
             PaneRemoval::RemovedTab { tab_id, .. } => Some(tab_id),
             PaneRemoval::RemovedFromSplit { .. } | PaneRemoval::NotFound => None,
         };
-        tab.clear_presentation_owner();
-        tab.route.view.lock().gpu_wake = None;
-        tab.route
-            .set_snapshot_foreground(true, &tab.snapshot_output);
-        self.session.script_presentation.forget_tab(tab.id);
-        if close_endpoint {
-            self.take_input_endpoint(tab.id, closed_tab);
-            self.session.reclaim_allocator = true;
-        }
-        (tab, removal)
+        let pane = self.take_input_endpoint(pane_id, closed_tab)?;
+        pane.clear_presentation_owner();
+        pane.route.view.lock().gpu_wake = None;
+        pane.route
+            .set_snapshot_foreground(true, &pane.snapshot_output);
+        self.session.script_presentation.forget_tab(pane.id);
+        self.session.reclaim_allocator = true;
+        Some((pane, removal))
     }
 
     pub(crate) fn sync_after_tabs_removed(
@@ -1313,7 +1331,7 @@ impl WindowHost {
         fallback_idx: usize,
         removal: PaneRemoval,
     ) {
-        if self.session.tabs.is_empty() {
+        if self.input.endpoints.is_empty() {
             self.sync_input_state();
             self.sync_gpu_scene();
             self.sync_active_input_tab();
@@ -1322,14 +1340,13 @@ impl WindowHost {
             return;
         }
         if !self
-            .session
-            .tabs
-            .iter()
-            .any(|tab| tab.id == self.session.active_tab_id)
+            .input
+            .endpoints
+            .contains_key(&self.session.active_tab_id)
         {
             let split_focus = match removal {
                 PaneRemoval::RemovedFromSplit { new_focus, .. }
-                    if self.session.tabs.iter().any(|tab| tab.id == new_focus) =>
+                    if self.input.endpoints.contains_key(&new_focus) =>
                 {
                     Some(new_focus)
                 }
@@ -1346,10 +1363,11 @@ impl WindowHost {
                 _ => None,
             };
             self.session.active_tab_id = split_focus
-                .filter(|id| self.session.tabs.iter().any(|tab| tab.id == *id))
+                .filter(|id| self.input.endpoints.contains_key(id))
                 .unwrap_or_else(|| {
-                    let new_idx = fallback_idx.min(self.session.tabs.len() - 1);
-                    self.session.tabs[new_idx].id
+                    let ordered = self.ordered_pane_ids();
+                    let new_idx = fallback_idx.min(ordered.len() - 1);
+                    ordered[new_idx]
                 });
         }
         if let PaneRemoval::RemovedFromSplit { tab_id, .. } = removal {
@@ -1370,7 +1388,7 @@ impl WindowHost {
     }
 
     pub(crate) fn exit_if_no_tabs_or_launches(&mut self) {
-        if self.session.tabs.is_empty()
+        if self.input.endpoints.is_empty()
             && self.session.pending_departures == 0
             && self.session.pending_replay_opens == 0
             && !self.session.tab_launches.has_pending()
@@ -1406,7 +1424,7 @@ impl WindowHost {
         let pane_ids = self.session.splits.tabs()[tab_idx].panes();
         if !pane_ids
             .iter()
-            .all(|pane_id| self.session.tabs.iter().any(|tab| tab.id == *pane_id))
+            .all(|pane_id| self.input.endpoints.contains_key(pane_id))
         {
             return None;
         }
@@ -1431,22 +1449,17 @@ impl WindowHost {
         };
         let (_, split_tab) = self.session.splits.remove_tab(tab_id).unwrap();
         let mut panes = Vec::with_capacity(pane_ids.len());
-        let mut endpoints = Vec::with_capacity(pane_ids.len());
         for &pane_id in &pane_ids {
-            if let Some(index) = self.session.tabs.iter().position(|tab| tab.id == pane_id) {
-                let tab = self.session.tabs.remove(index);
-                tab.clear_presentation_owner();
-                *tab.route.view.lock() = SessionView {
+            if let Some(pane) = self.take_input_endpoint(pane_id, Some(tab_id)) {
+                pane.clear_presentation_owner();
+                *pane.route.view.lock() = SessionView {
                     host_wake: Arc::default(),
                     gpu_wake: None,
                 };
-                tab.route
-                    .set_snapshot_foreground(true, &tab.snapshot_output);
-                self.session.script_presentation.forget_tab(tab.id);
-                panes.push(tab);
-            }
-            if let Some(endpoint) = self.take_input_endpoint(pane_id, Some(tab_id)) {
-                endpoints.push((pane_id, endpoint));
+                pane.route
+                    .set_snapshot_foreground(true, &pane.snapshot_output);
+                self.session.script_presentation.forget_tab(pane.id);
+                panes.push(pane);
             }
         }
         self.sync_after_tabs_removed(
@@ -1458,7 +1471,6 @@ impl WindowHost {
         );
         Some(DetachedTransfer {
             group: TabGroup { split_tab, panes },
-            endpoints,
             restore,
         })
     }
@@ -1466,7 +1478,7 @@ impl WindowHost {
     pub(crate) fn detach_unpresented_tab(
         &mut self,
         tab_id: TabId,
-    ) -> Option<(TabGroup, Vec<(ViewId, InputEndpoint)>)> {
+    ) -> Option<TabGroup> {
         if self.is_launch_presented() {
             return None;
         }
@@ -1480,22 +1492,17 @@ impl WindowHost {
         let (tab_idx, split_tab) = self.session.splits.remove_tab(tab_id)?;
         let pane_ids = split_tab.panes();
         let mut panes = Vec::with_capacity(pane_ids.len());
-        let mut endpoints = Vec::with_capacity(pane_ids.len());
         for &pane_id in &pane_ids {
-            if let Some(index) = self.session.tabs.iter().position(|tab| tab.id == pane_id) {
-                let tab = self.session.tabs.remove(index);
-                tab.clear_presentation_owner();
-                *tab.route.view.lock() = SessionView {
+            if let Some(pane) = self.take_input_endpoint(pane_id, Some(tab_id)) {
+                pane.clear_presentation_owner();
+                *pane.route.view.lock() = SessionView {
                     host_wake: Arc::default(),
                     gpu_wake: None,
                 };
-                tab.route
-                    .set_snapshot_foreground(true, &tab.snapshot_output);
-                self.session.script_presentation.forget_tab(tab.id);
-                panes.push(tab);
-            }
-            if let Some(endpoint) = self.take_input_endpoint(pane_id, Some(tab_id)) {
-                endpoints.push((pane_id, endpoint));
+                pane.route
+                    .set_snapshot_foreground(true, &pane.snapshot_output);
+                self.session.script_presentation.forget_tab(pane.id);
+                panes.push(pane);
             }
         }
         self.session.awaiting_transfer_presentation = false;
@@ -1507,17 +1514,12 @@ impl WindowHost {
             },
         );
         self.drain_child_exit_notifications();
-        if panes.len() == pane_ids.len() && endpoints.len() == pane_ids.len() {
-            Some((TabGroup { split_tab, panes }, endpoints))
-        } else {
-            None
-        }
+        (panes.len() == pane_ids.len()).then_some(TabGroup { split_tab, panes })
     }
 
     pub(crate) fn attach_moved_tab_sync(
         &mut self,
         mut group: TabGroup,
-        endpoints: Vec<(ViewId, InputEndpoint)>,
         before: Option<TabId>,
         focus_generation: Option<u64>,
     ) -> bool {
@@ -1525,17 +1527,8 @@ impl WindowHost {
         if group.panes.is_empty() {
             return false;
         }
-        let was_empty = self.session.tabs.is_empty();
+        let was_empty = self.input.endpoints.is_empty();
         let focused_view = group.focused_pane();
-        let idx = before
-            .and_then(|anchor| self.session.splits.panes_in_tab(anchor).into_iter().next())
-            .and_then(|anchor_view| {
-                self.session
-                    .tabs
-                    .iter()
-                    .position(|tab| tab.id == anchor_view)
-            })
-            .unwrap_or(self.session.tabs.len());
         if !self
             .session
             .splits
@@ -1545,6 +1538,7 @@ impl WindowHost {
         }
         let host_wake = self.session.host_wake.clone();
         let gpu_wake = self.gpu_wake_clone();
+        let attached_ids: Vec<ViewId> = group.panes.iter().map(|pane| pane.id).collect();
         for attached in &mut group.panes {
             attached.window_sync_epoch = None;
             attached.synced_grid = None;
@@ -1557,17 +1551,13 @@ impl WindowHost {
                 &attached.snapshot_output,
             );
         }
-        let pane_count = group.panes.len();
         if !self.is_launch_presented() {
             self.session.awaiting_transfer_presentation = true;
         }
-        self.session.tabs.splice(idx..idx, group.panes);
-        for (view_id, endpoint) in endpoints {
-            self.input.endpoints.insert(view_id, endpoint);
-        }
         let latest = config_snapshot();
-        for attached in &self.session.tabs[idx..idx + pane_count] {
-            grid::apply_tab_settings(attached, &latest, latest.allows_scrollback_trim());
+        for attached in group.panes {
+            grid::apply_tab_settings(&attached, &latest, latest.allows_scrollback_trim());
+            self.input.endpoints.insert(attached.id, attached);
         }
         let generation = self.input.tab_focus_generation;
         let activate = was_empty || focus_generation == Some(generation);
@@ -1582,8 +1572,10 @@ impl WindowHost {
             } else {
                 Vec::new()
             };
-        for attached in &self.session.tabs[idx..idx + pane_count] {
-            if !visible_after_attach.contains(&attached.id) {
+        for pane_id in attached_ids {
+            if !visible_after_attach.contains(&pane_id)
+                && let Some(attached) = self.input.endpoints.get(&pane_id)
+            {
                 update_terminal_cell_dimensions(attached, &self.session.font_system);
             }
         }
@@ -1694,32 +1686,36 @@ impl WindowHost {
         let visible = self.visible_pane_ids();
         let previous_pending: std::collections::HashMap<ViewId, Option<u32>> =
             self.session.pending_config_tabs.drain(..).collect();
-        for tab in &self.session.tabs {
+        let ordered = self.ordered_pane_ids();
+        for pane_id in ordered {
+            let Some(pane) = self.input.endpoints.get(&pane_id) else {
+                continue;
+            };
             let approved_trim_limit = if allow_scrollback_trim {
                 Some(self.session.config.scrollback_lines)
             } else {
                 previous_pending
-                    .get(&tab.id)
+                    .get(&pane.id)
                     .copied()
                     .flatten()
                     .map(|approved| approved.max(self.session.config.scrollback_lines))
             };
-            if visible.contains(&tab.id) {
-                let is_split = self.session.splits.is_pane_split(tab.id);
+            if visible.contains(&pane.id) {
+                let is_split = self.session.splits.is_pane_split(pane.id);
                 grid::apply_tab_settings_for_pane(
-                    tab,
+                    pane,
                     &self.session.config,
                     approved_trim_limit,
                     is_split,
                 );
             } else {
                 if permissions_changed {
-                    let is_split = self.session.splits.is_pane_split(tab.id);
-                    grid::apply_tab_permissions(tab, &self.session.config, is_split);
+                    let is_split = self.session.splits.is_pane_split(pane.id);
+                    grid::apply_tab_permissions(pane, &self.session.config, is_split);
                 }
                 self.session
                     .pending_config_tabs
-                    .push_back((tab.id, approved_trim_limit));
+                    .push_back((pane.id, approved_trim_limit));
             }
         }
         if !self.session.pending_config_tabs.is_empty() {
@@ -1733,10 +1729,10 @@ impl WindowHost {
         if gutter_changed && !self.session.config.gutter {
             let popup = self.render.input_state.lock().gutter_popup.take();
             if let Some(popup) = popup
-                && let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == popup.view_id)
+                && let Some(pane) = self.input.endpoints.get(&popup.view_id)
             {
-                tab.terminal.lock().clear_selection();
-                tab.terminal_thread.wake.notify_one();
+                pane.terminal.lock().clear_selection();
+                pane.wake_terminal();
             }
         }
 
@@ -1804,12 +1800,12 @@ impl WindowHost {
             && let Some((pane_id, approved_trim_limit)) =
                 self.session.pending_config_tabs.pop_front()
         {
-            let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == pane_id) else {
+            let Some(pane) = self.input.endpoints.get(&pane_id) else {
                 continue;
             };
             let is_split = self.session.splits.is_pane_split(pane_id);
             grid::apply_tab_settings_for_pane(
-                tab,
+                pane,
                 &self.session.config,
                 approved_trim_limit,
                 is_split,
@@ -1831,10 +1827,10 @@ impl WindowHost {
             self.session.pending_config_tabs.pop_front()
         {
             if panes.contains(&pane_id) {
-                if let Some(tab) = self.session.tabs.iter().find(|tab| tab.id == pane_id) {
+                if let Some(pane) = self.input.endpoints.get(&pane_id) {
                     let is_split = self.session.splits.is_pane_split(pane_id);
                     grid::apply_tab_settings_for_pane(
-                        tab,
+                        pane,
                         &self.session.config,
                         approved_trim_limit,
                         is_split,
@@ -1923,9 +1919,9 @@ impl WindowHost {
 
     fn sync_snapshot_visibility(&self) {
         let visible = self.visible_pane_ids();
-        for tab in &self.session.tabs {
-            tab.route
-                .set_snapshot_foreground(visible.contains(&tab.id), &tab.snapshot_output);
+        for pane in self.input.endpoints.values() {
+            pane.route
+                .set_snapshot_foreground(visible.contains(&pane.id), &pane.snapshot_output);
         }
     }
 
@@ -1981,11 +1977,11 @@ impl WindowHost {
     #[cfg(all(test, unix))]
     pub(crate) fn install_test_tabs(
         &mut self,
-        tabs: Vec<Tab>,
+        panes: Vec<PaneSession>,
     ) {
-        let with_ids = tabs
+        let with_ids = panes
             .into_iter()
-            .map(|tab| (crate::session::next_tab_id(), tab))
+            .map(|pane| (crate::session::next_tab_id(), pane))
             .collect();
         self.install_test_tabs_with_ids(with_ids);
     }
@@ -1993,25 +1989,26 @@ impl WindowHost {
     #[cfg(all(test, unix))]
     pub(crate) fn install_test_tabs_with_ids(
         &mut self,
-        tabs: Vec<(TabId, Tab)>,
+        panes: Vec<(TabId, PaneSession)>,
     ) {
         let host_wake = self.session.host_wake.clone();
         let gpu_wake = self.gpu_wake_clone();
-        for (tab_id, mut tab) in tabs {
-            tab.bind_presentation_owner();
-            tab.route.set_view(
+        let first_id = panes.first().map(|(_, pane)| pane.id);
+        for (tab_id, mut pane) in panes {
+            pane.bind_presentation_owner();
+            pane.route.set_view(
                 SessionView {
                     host_wake: host_wake.clone(),
                     gpu_wake: gpu_wake.clone(),
                 },
-                &tab.snapshot_output,
+                &pane.snapshot_output,
             );
-            self.session.splits.add_single_tab(tab_id, tab.id, None);
-            self.session.tabs.push(tab);
+            self.session.splits.add_single_tab(tab_id, pane.id, None);
+            self.input.endpoints.insert(pane.id, pane);
         }
-        if let Some(first) = self.session.tabs.first() {
-            self.session.active_tab_id = first.id;
-            self.session.splits.focus_pane(first.id);
+        if let Some(first_id) = first_id {
+            self.session.active_tab_id = first_id;
+            self.session.splits.focus_pane(first_id);
         }
         self.reconcile_active_tab_grid();
         self.sync_active_input_tab();

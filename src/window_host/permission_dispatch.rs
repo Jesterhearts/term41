@@ -575,7 +575,7 @@ mod tests {
         let mut config = config41::Config::default();
         config.feature_permissions.clipboard.read = PermissionPolicy::Ask;
         term.apply_settings((&config).into());
-        let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
         let mut processor = TerminalProcessor::new();
         let mut batch = b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".to_vec();
         batch.extend_from_slice(KITTY_FILE_QUERY);
@@ -614,7 +614,7 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             term.process(KITTY_FILE_QUERY);
             let request = term.effects.kitty_file_requests.pop().unwrap();
-            let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+            let (mut endpoint, _reader) = test_pty(id, term.inner, "exec cat");
             let _reservations = reserve_remaining_input(&mut endpoint.writer);
             host.input.endpoints.insert(id, endpoint);
 
@@ -651,7 +651,7 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             term.process(KITTY_FILE_QUERY);
             let request = term.effects.kitty_file_requests.pop().unwrap();
-            let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+            let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
             let route = endpoint.route.clone();
             host.input.endpoints.insert(id, endpoint);
 
@@ -686,7 +686,7 @@ mod tests {
             };
             assert_eq!(download.suggested_name.as_deref(), Some("a.txt"));
             assert_eq!(download.bytes, b"a");
-            let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+            let (endpoint, _reader) = test_pty(id, term.inner, "exec cat");
             endpoint.route.pending_permissions.lock().files = term.effects;
             host.input.endpoints.insert(id, endpoint);
             host.input.active_tab = Some(active_tab);
@@ -712,7 +712,7 @@ mod tests {
     fn download_overflow_from_both_queues_is_reported_together() {
         let (mut host, _) = headless_host();
         let id = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         let route = endpoint.route.clone();
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);

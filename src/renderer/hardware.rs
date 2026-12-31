@@ -58,9 +58,9 @@ use super::tab_presentation::PresentedTabBar;
 use super::test_support;
 use crate::app_events::WindowProxy;
 use crate::session::SessionRoute;
-use crate::session::Tab;
 use crate::split_state::TabSplits;
 use crate::split_state::layout_constraints;
+use crate::window_host::PaneSession;
 use crate::window_host::SharedPresentation;
 use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
@@ -83,14 +83,14 @@ pub(crate) struct PaneRenderHandle {
 }
 
 impl PaneRenderHandle {
-    pub(crate) fn from_tab(tab: &Tab) -> Self {
+    pub(crate) fn from_pane(pane: &PaneSession) -> Self {
         Self {
-            id: tab.id,
-            terminal: tab.terminal.clone(),
-            snapshot_output: tab.snapshot_output.clone(),
-            terminal_thread: Arc::downgrade(&tab.terminal_thread),
-            route: tab.route.clone(),
-            presentation_owner: tab.presentation_owner,
+            id: pane.id,
+            terminal: pane.terminal.clone(),
+            snapshot_output: pane.snapshot_output.clone(),
+            terminal_thread: Arc::downgrade(&pane.terminal_worker),
+            route: pane.route.clone(),
+            presentation_owner: pane.presentation_owner,
         }
     }
 }
@@ -112,15 +112,15 @@ pub(crate) struct GpuSceneState {
 }
 
 impl GpuSceneState {
-    pub(crate) fn from_parts(
-        tabs: &[Tab],
+    pub(crate) fn from_parts<'a>(
+        panes: impl IntoIterator<Item = &'a PaneSession>,
         splits: &TabSplits,
         active_pane_id: ViewId,
         config: &Config,
         script: ScriptDisplay,
     ) -> Self {
         Self {
-            panes: tabs.iter().map(PaneRenderHandle::from_tab).collect(),
+            panes: panes.into_iter().map(PaneRenderHandle::from_pane).collect(),
             splits: splits.clone(),
             active_pane_id,
             script,
@@ -139,7 +139,7 @@ impl GpuSceneState {
         active_pane_id: ViewId,
     ) -> Self {
         Self::from_parts(
-            &[],
+            std::iter::empty(),
             &TabSplits::default(),
             active_pane_id,
             config,
@@ -1423,12 +1423,12 @@ fn closing_gpu_command_queue_recovers_latest_wallpaper_paste_for_software_fallba
 #[test]
 fn gpu_command_queue_coalesces_superseded_scenes_and_resizes_and_releases_closed_tabs() {
     let config = Config::default();
-    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let route = Arc::downgrade(&tab.route);
     let commands = GpuCommandQueue::new();
 
     let mut first_scene = GpuSceneState::from_config(&config, tab.id);
-    first_scene.panes.push(PaneRenderHandle::from_tab(&tab));
+    first_scene.panes.push(PaneRenderHandle::from_pane(&tab));
     commands
         .send(RenderCommand::SyncScene(Box::new(first_scene)))
         .ok()
@@ -1459,7 +1459,6 @@ fn gpu_command_queue_coalesces_superseded_scenes_and_resizes_and_releases_closed
         .ok()
         .unwrap();
 
-    drop(endpoint);
     drop(tab);
     assert!(route.upgrade().is_some());
 
@@ -1562,8 +1561,8 @@ fn stale_resolved_background_preserves_newer_gpu_pasted_wallpaper() {
 fn release_resources_drops_retained_pane_handles_and_fonts() {
     let (host, _) = headless_host();
     let config = Config::default();
-    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
-    let worker = Arc::downgrade(&tab.terminal_thread);
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let worker = Arc::downgrade(&tab.terminal_worker);
     let route = Arc::downgrade(&tab.route);
     let wake = Arc::new(term41::RenderWake::default());
     let mut presenter = GpuPresenter::new(
@@ -1574,7 +1573,7 @@ fn release_resources_drops_retained_pane_handles_and_fonts() {
     );
     let commands = Arc::new(GpuCommandQueue::new());
     let mut scene = GpuSceneState::from_config(&config, tab.id);
-    scene.panes.push(PaneRenderHandle::from_tab(&tab));
+    scene.panes.push(PaneRenderHandle::from_pane(&tab));
     commands
         .send(RenderCommand::SyncScene(Box::new(scene)))
         .ok()
@@ -1590,7 +1589,6 @@ fn release_resources_drops_retained_pane_handles_and_fonts() {
 
     // Dropping the tab stops the terminal worker immediately even before the
     // presenter drains a scene update or releases GPU resources.
-    drop(endpoint);
     drop(tab);
     assert!(worker.upgrade().is_none());
     assert!(route.upgrade().is_some());
@@ -1662,7 +1660,7 @@ fn a_covered_window_can_exit_without_a_frame_callback() {
 #[cfg(all(test, unix))]
 #[test]
 fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let incoming = {
         let mut terminal = tab.terminal.lock();
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
@@ -1704,7 +1702,7 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
     for software_first in [false, true] {
         let (mut window, _) = headless_host();
         let tab_id = ViewId(1);
-        let (tab, _, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
+        let (tab, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
         let shared = window.render.input_state.clone();
         shared.lock().first_paint_started_at = Some(Instant::now());
         let wake = Arc::new(term41::RenderWake::default());

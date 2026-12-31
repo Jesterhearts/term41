@@ -6,14 +6,14 @@ use winit::keyboard::ModifiersState;
 use super::LocalPasteDestination;
 use super::PendingLocalPaste;
 use super::PendingPasteInput;
-use crate::window_host::InputEndpoint;
+use crate::window_host::PaneSession;
 use crate::window_host::input::handle_search_key;
 
 // The Find matcher compiles the query (prefix table or regex) on each edit.
 pub(super) const MAX_FIND_PASTE_QUERY_BYTES: usize = 16 * 1024;
 
 pub(in crate::window_host) fn queue_search_key_during_paste(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     key: &Key,
     modifiers: ModifiersState,
     closes_search: bool,
@@ -35,14 +35,14 @@ pub(in crate::window_host) fn queue_search_key_during_paste(
     false
 }
 
-pub(in crate::window_host) fn discard_search_paste(endpoint: &mut InputEndpoint) {
+pub(in crate::window_host) fn discard_search_paste(endpoint: &mut PaneSession) {
     endpoint
         .pending_local_paste
         .take_if(|pending| pending.destination() == LocalPasteDestination::Search);
 }
 
 pub(super) fn apply_search_paste(
-    endpoint: &InputEndpoint,
+    endpoint: &PaneSession,
     text: &str,
     keys: &[(Key, ModifiersState)],
 ) -> Result<(), &'static str> {

@@ -677,7 +677,7 @@ pub(super) fn notify_pointer_left(
         terminal41::HostInput::PointerLeft,
     );
     if !effects.is_empty() {
-        target.terminal_thread.notify();
+        target.wake_terminal();
         if let Err(error) = target.writer.write_owned_reply(effects.host_bytes) {
             host.show_pty_write_error(error, PtyWriteKind::Reply);
         }

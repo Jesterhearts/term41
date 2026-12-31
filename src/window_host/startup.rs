@@ -81,26 +81,23 @@ fn startup_displayed_tab(
 fn software_frame_source(
     tab_id: ViewId,
     presentation_owner: crate::session::PresenterId,
-    tab: &super::InputEndpoint,
+    pane: &super::PaneSession,
 ) -> WindowFrameSource<'_> {
     WindowFrameSource {
         id: tab_id,
         presentation_owner,
-        route: &tab.route,
-        terminal: &tab.terminal,
-        worker_failed: tab
-            .terminal_worker
-            .upgrade()
-            .is_some_and(|worker| worker.has_failed()),
+        route: &pane.route,
+        terminal: &pane.terminal,
+        worker_failed: pane.terminal_worker.has_failed(),
     }
 }
 
 #[cfg(all(test, unix))]
 fn prepare_software_terminal_frame(
     snapshot: &Arc<terminal41::TermSnapshot>,
-    tab: &super::InputEndpoint,
+    pane: &super::PaneSession,
 ) -> PreparedTerminalFrame {
-    let source = software_frame_source(ViewId(0), crate::session::PresenterId::next(), tab);
+    let source = software_frame_source(ViewId(0), crate::session::PresenterId::next(), pane);
     prepare_terminal_frame(
         snapshot,
         source.route,
@@ -225,16 +222,10 @@ pub(crate) fn present_startup_frame(
         .iter()
         .filter_map(|slot| {
             let pane_id = slot.view_id;
-            let endpoint = host.input.endpoints.get(&pane_id)?;
-            let presentation_owner = host
-                .session
-                .tabs
-                .iter()
-                .find(|tab| tab.id == pane_id)?
-                .presentation_owner;
+            let pane = host.input.endpoints.get(&pane_id)?;
             Some(PaneFrameSource {
-                source: software_frame_source(pane_id, presentation_owner, endpoint),
-                output: &endpoint.snapshot_output,
+                source: software_frame_source(pane_id, pane.presentation_owner, pane),
+                output: &pane.snapshot_output,
                 rect: slot.rect,
             })
         })
@@ -409,7 +400,7 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
         None
     );
 
-    let (endpoint, _pty, _reader) = super::test_pty(
+    let (endpoint, _reader) = super::test_pty(
         tab_id,
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
@@ -511,7 +502,7 @@ fn software_background_only_frame_schedules_live_wallpaper_redraw() {
 #[cfg(all(test, unix))]
 #[test]
 fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
-    let (tab, _pty, _reader) = super::test_pty(
+    let (tab, _reader) = super::test_pty(
         ViewId(1),
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
@@ -558,7 +549,7 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
     use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
 
-    let (tab, mut endpoint, reader) = test_tab_pty(ViewId(1), "exec cat");
+    let (mut tab, reader) = test_tab_pty(ViewId(1), "exec cat");
     let saved = {
         let mut terminal = tab.terminal.lock();
         terminal41::TerminalProcessor::new().process_bytes(
@@ -568,13 +559,13 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
         output.read().clone()
     };
-    let first = prepare_software_terminal_frame(&saved, &endpoint);
+    let first = prepare_software_terminal_frame(&saved, &tab);
     assert_eq!(first.scene.images.len(), 1);
     first.commit_if_presented(&tab.route, true);
-    fail_terminal_worker(&tab.terminal_thread, &mut endpoint, reader);
+    fail_terminal_worker(&mut tab, reader);
     tab.terminal.lock().resize(40, 10);
 
-    let frame = prepare_software_terminal_frame(&saved, &endpoint);
+    let frame = prepare_software_terminal_frame(&saved, &tab);
     let mut launch_presented = false;
     assert!(frame.mode().is_frozen());
     assert!(Arc::ptr_eq(&frame.scene.snapshot, &first.scene.snapshot));
@@ -582,7 +573,7 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
     assert!(frame.acknowledge_launch(&mut launch_presented));
 
     let previous = tab.route.take_presented_scene();
-    let frame = prepare_software_terminal_frame(&saved, &endpoint);
+    let frame = prepare_software_terminal_frame(&saved, &tab);
     assert!(frame.scene.snapshot.rows.is_empty());
     let mut launch_presented = false;
     assert!(!frame.acknowledge_launch(&mut launch_presented));
@@ -596,7 +587,7 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
 fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     use renderer41::frame_state::TerminalFrameMode;
 
-    let (tab, _pty, _reader) = super::test_pty(
+    let (tab, _reader) = super::test_pty(
         ViewId(1),
         terminal41::test_support::TestTerm::new_80x24().inner,
         "exec cat",
@@ -703,9 +694,8 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     let earlier = ViewId(1);
     let recording = ViewId(2);
     let terminal = || terminal41::test_support::TestTerm::new_80x24().inner;
-    let (earlier_endpoint, _earlier_pty, _earlier_reader) =
-        test_pty(earlier, terminal(), "exec cat");
-    let (mut endpoint, _pty, _reader) = test_pty(recording, terminal(), "exec cat");
+    let (earlier_endpoint, _earlier_reader) = test_pty(earlier, terminal(), "exec cat");
+    let (mut endpoint, _reader) = test_pty(recording, terminal(), "exec cat");
     endpoint.recording_start = RecordingStart::Preparing;
     host.input.endpoints.insert(earlier, earlier_endpoint);
     host.input.endpoints.insert(recording, endpoint);

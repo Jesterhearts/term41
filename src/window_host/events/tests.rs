@@ -27,7 +27,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     term.process(b"echo draft");
     let selection = start_document_selection(term.active(), 0, 0, SelectionMode::Line).unwrap();
     term.set_selection(Some(selection));
-    let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     host.handle_window_event(
@@ -227,7 +227,6 @@ mod ime_tests {
 
     #[test]
     fn close_confirmation_cancels_queued_input_but_keeps_tab_launches() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
@@ -235,10 +234,8 @@ mod ime_tests {
 
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
-        let (t1, e1, _r1) = test_tab_pty(ViewId(1), "exec cat");
-        let (t2, e2, _r2) = test_tab_pty(ViewId(2), "exec cat");
-        host.input.endpoints.insert(ViewId(1), e1);
-        host.input.endpoints.insert(ViewId(2), e2);
+        let (t1, _r1) = test_tab_pty(ViewId(1), "exec cat");
+        let (t2, _r2) = test_tab_pty(ViewId(2), "exec cat");
         host.install_test_tabs(vec![t1, t2]);
         let tab = ViewId(3);
         host.set_test_cell_metrics(8, 16, 0);
@@ -276,12 +273,10 @@ mod ime_tests {
             assert!(modal.was_presented_at(geometry));
         }
 
-        let (endpoint, pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
-        let session_tab = tab_from_pty(tab, &endpoint, pty, Default::default());
+        let (pane, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
         host.install_new_tab(
             crate::session::Session {
-                tab: session_tab,
-                endpoint,
+                pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -345,7 +340,6 @@ mod ime_tests {
         use winit::event::DeviceId;
         use winit::event::MouseButton;
 
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
@@ -355,15 +349,8 @@ mod ime_tests {
         let original = ViewId(1);
         let launched = ViewId(2);
         let spawn = |tab| ready_echo_pty(tab, TestTerm::new_80x24().inner);
-        let (original_endpoint, original_pty, mut original_reader) = spawn(original);
-        let (launched_endpoint, launched_pty, mut launched_reader) = spawn(launched);
-        let t1 = tab_from_pty(
-            original,
-            &original_endpoint,
-            original_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(original, original_endpoint);
+        let (t1, mut original_reader) = spawn(original);
+        let (t2, mut launched_reader) = spawn(launched);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
         host.set_test_cell_metrics(8, 16, 0);
@@ -404,16 +391,9 @@ mod ime_tests {
             Some(original_tab)
         );
 
-        let t2 = tab_from_pty(
-            launched,
-            &launched_endpoint,
-            launched_pty,
-            Default::default(),
-        );
         host.install_new_tab(
             crate::session::Session {
-                tab: t2,
-                endpoint: launched_endpoint,
+                pane: t2,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -439,7 +419,7 @@ mod ime_tests {
     fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
         open_command_palette(&mut host);
@@ -464,7 +444,7 @@ mod ime_tests {
         term.pane()
             .clipboard
             .set(ClipboardKind::Clipboard, "paste ");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
             .enabled = true;
@@ -533,7 +513,7 @@ mod ime_tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         host.modals
@@ -625,7 +605,7 @@ mod ime_tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         host.handle_window_event(
@@ -657,7 +637,6 @@ mod ime_tests {
 
     #[test]
     fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
@@ -667,10 +646,8 @@ mod ime_tests {
         let new = ViewId(2);
         let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
-        let (endpoint, original_pty, mut original_reader) = spawn(original);
+        let (t1, mut original_reader) = spawn(original);
         let original_tab = crate::window_host::TabId(10);
-        let t1 = tab_from_pty(original, &endpoint, original_pty, Default::default());
-        host.input.endpoints.insert(original, endpoint);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
@@ -694,12 +671,10 @@ mod ime_tests {
             b"|"
         );
 
-        let (endpoint, new_pty, mut new_reader) = spawn(new);
-        let t2 = tab_from_pty(new, &endpoint, new_pty, Default::default());
+        let (t2, mut new_reader) = spawn(new);
         host.install_new_tab(
             crate::session::Session {
-                tab: t2,
-                endpoint,
+                pane: t2,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -740,17 +715,14 @@ mod ime_tests {
 
     #[test]
     fn pending_tab_overflow_discards_preedit_and_its_late_commit() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let [first, second] = [ViewId(1), ViewId(2)];
-        let (first_endpoint, first_pty, mut first_reader) =
-            ready_echo_pty(first, TestTerm::new_80x24().inner);
-        let (second_endpoint, second_pty, mut second_reader) =
-            ready_echo_pty(second, TestTerm::new_80x24().inner);
+        let (first_pane, mut first_reader) = ready_echo_pty(first, TestTerm::new_80x24().inner);
+        let (second_pane, mut second_reader) = ready_echo_pty(second, TestTerm::new_80x24().inner);
 
         open_input_tab(&mut host);
         for _ in 0..128 {
@@ -773,16 +745,11 @@ mod ime_tests {
         );
         assert!(host.input.new_tab_input.as_ref().unwrap().preedit.is_none());
 
-        for (tab_id, endpoint, pty) in [
-            (first, first_endpoint, first_pty),
-            (second, second_endpoint, second_pty),
-        ] {
-            let tab = tab_from_pty(tab_id, &endpoint, pty, Default::default());
+        for pane in [first_pane, second_pane] {
             let focus_request = host.input.pending_tab_focus.unwrap();
             host.install_new_tab(
                 crate::session::Session {
-                    tab,
-                    endpoint,
+                    pane,
                     start_terminal: crate::session::PendingTerminalWorker::for_test(
                         crate::session::TestTerminalStart::Ready,
                     ),
@@ -816,7 +783,6 @@ mod ime_tests {
         use config41::keybindings::Keybindings;
         use winit::keyboard::ModifiersState;
 
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::test_support::press_test_key;
 
         let (mut host, _) = headless_host();
@@ -826,9 +792,7 @@ mod ime_tests {
         let original = ViewId(1);
         let launched = ViewId(2);
         let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
-        let (endpoint, original_pty, mut original_reader) = spawn(original);
-        let t1 = tab_from_pty(original, &endpoint, original_pty, Default::default());
-        host.input.endpoints.insert(original, endpoint);
+        let (t1, mut original_reader) = spawn(original);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
         host.session.config.keybindings = Keybindings::defaults();
@@ -836,16 +800,15 @@ mod ime_tests {
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
 
-        let (endpoint, launched_pty, mut launched_reader) = spawn(launched);
-        let t2 = tab_from_pty(launched, &endpoint, launched_pty, Default::default());
-        host.session.tabs.push(t2);
+        let (mut t2, mut launched_reader) = spawn(launched);
+        t2.bind_presentation_owner();
         host.session
             .splits
             .add_single_tab(launched_tab, launched, None);
         host.session.active_tab_id = launched;
+        host.input.endpoints.insert(launched, t2);
         host.sync_input_state();
         host.session.config.keybindings = Keybindings::defaults();
-        host.input.endpoints.insert(launched, endpoint);
         let focus_request = host.input.pending_tab_focus.unwrap();
         let input = host
             .finish_tab_focus(focus_request, Some(launched))
@@ -880,7 +843,6 @@ mod ime_tests {
 
     #[test]
     fn pending_composition_follows_queued_tab_actions_to_find() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
@@ -888,11 +850,9 @@ mod ime_tests {
         host.session.tab_launches.pause_spawns = true;
         let first = ViewId(1);
         let second = ViewId(2);
-        let (first_endpoint, first_pty, mut first_reader) =
-            ready_echo_pty(first, TestTerm::new_80x24().inner);
-        let (second_endpoint, second_pty, mut second_reader) =
-            ready_echo_pty(second, TestTerm::new_80x24().inner);
-        let second_terminal = second_endpoint.terminal.clone();
+        let (first_pane, mut first_reader) = ready_echo_pty(first, TestTerm::new_80x24().inner);
+        let (second_pane, mut second_reader) = ready_echo_pty(second, TestTerm::new_80x24().inner);
+        let second_terminal = second_pane.terminal.clone();
 
         open_input_tab(&mut host);
         open_input_tab(&mut host);
@@ -901,11 +861,9 @@ mod ime_tests {
             false,
         );
         let first_focus = host.input.pending_tab_focus.unwrap();
-        let t1 = tab_from_pty(first, &first_endpoint, first_pty, Default::default());
         host.install_new_tab(
             crate::session::Session {
-                tab: t1,
-                endpoint: first_endpoint,
+                pane: first_pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -916,11 +874,9 @@ mod ime_tests {
         assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
         let second_focus = host.input.pending_tab_focus.unwrap();
-        let t2 = tab_from_pty(second, &second_endpoint, second_pty, Default::default());
         host.install_new_tab(
             crate::session::Session {
-                tab: t2,
-                endpoint: second_endpoint,
+                pane: second_pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::OpenSearch(second_terminal),
                 ),
@@ -953,14 +909,13 @@ mod ime_tests {
 
     #[test]
     fn a_failed_terminal_worker_retries_queued_opens_but_not_terminal_input() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let failed = ViewId(1);
-        let (endpoint, pty, mut reader) = ready_echo_pty(failed, TestTerm::new_80x24().inner);
+        let (pane, mut reader) = ready_echo_pty(failed, TestTerm::new_80x24().inner);
 
         open_input_tab(&mut host);
         let (_, focus_request, target) = host
@@ -979,11 +934,9 @@ mod ime_tests {
             NewTabPlacement::End,
         );
 
-        let failed_tab = tab_from_pty(failed, &endpoint, pty, Default::default());
         host.install_new_tab(
             crate::session::Session {
-                tab: failed_tab,
-                endpoint,
+                pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Unavailable,
                 ),
@@ -997,7 +950,7 @@ mod ime_tests {
             .tab_launches
             .take_queued_launch()
             .expect("expected the queued tab launch");
-        assert!(host.session.tabs.is_empty());
+        assert!(host.input.endpoints.is_empty());
         assert_eq!(launch.umask, Some(0o077));
         assert_ne!(focus_request, next);
         assert_eq!(host.input.pending_tab_focus, Some(next));
@@ -1022,7 +975,7 @@ mod ime_tests {
         for delayed_commit in [false, true] {
             let (mut host, _) = headless_host();
             let tab = ViewId(1);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+            let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
 
             host.handle_window_event(WindowEvent::Focused(true), false);
             host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
@@ -1052,25 +1005,22 @@ mod ime_tests {
 
     #[test]
     fn focus_loss_cancels_composition_while_a_tab_is_opening() {
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
 
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let tab_id = ViewId(1);
-        let (endpoint, pty, mut reader) = ready_echo_pty(tab_id, TestTerm::new_80x24().inner);
+        let (pane, mut reader) = ready_echo_pty(tab_id, TestTerm::new_80x24().inner);
 
         host.handle_window_event(WindowEvent::Focused(true), false);
         open_input_tab(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
         host.handle_window_event(WindowEvent::Focused(false), false);
         let focus_request = host.input.pending_tab_focus.unwrap();
-        let tab = tab_from_pty(tab_id, &endpoint, pty, Default::default());
         host.install_new_tab(
             crate::session::Session {
-                tab,
-                endpoint,
+                pane,
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
@@ -1093,15 +1043,11 @@ mod ime_tests {
 
     #[test]
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
-        use crate::renderer::test_support::tab_from_pty;
-
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let original = ViewId(1);
         let original_tab = crate::window_host::TabId(10);
-        let (endpoint, pty, mut reader) = ready_echo_pty(original, TestTerm::new_80x24().inner);
-        let t1 = tab_from_pty(original, &endpoint, pty, Default::default());
-        host.input.endpoints.insert(original, endpoint);
+        let (t1, mut reader) = ready_echo_pty(original, TestTerm::new_80x24().inner);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
         let timeout = Duration::from_secs(5);
@@ -1166,7 +1112,7 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     let (mut host, _) = crate::window_host::headless_host();
     host.session.tab_launches.pause_spawns = true;
     let tab = ViewId(1);
-    let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+    let (endpoint, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.session.config.keybindings = Keybindings::from_config(vec![
         Keybinding {
@@ -1243,9 +1189,8 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
     let other_bar_id = crate::window_host::TabId(20);
     let tab_id = ViewId(1);
     let other_id = ViewId(2);
-    let (tab, _tab_pty, _tab_reader) = test_pty(tab_id, TestTerm::new_80x24().inner, "exec cat");
-    let (other, _other_pty, _other_reader) =
-        test_pty(other_id, TestTerm::new_80x24().inner, "exec cat");
+    let (tab, _tab_reader) = test_pty(tab_id, TestTerm::new_80x24().inner, "exec cat");
+    let (other, _other_reader) = test_pty(other_id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab_id, tab);
     host.input.endpoints.insert(other_id, other);
     host.session.splits.add_single_tab(tab_bar_id, tab_id, None);
@@ -1463,9 +1408,7 @@ fn queued_close_tab_cancels_remaining_terminal_input_and_preserves_tab_opens() {
     host.session.tab_launches.pause_spawns = true;
     host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
-    let (ep1, pty1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
-    let t1 = crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
-    host.input.endpoints.insert(ViewId(1), ep1);
+    let (t1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
     host.install_test_tabs_with_ids(vec![(TabId(10), t1)]);
 
     queue_input_tab(&mut host, Default::default(), NewTabPlacement::End);
@@ -1490,12 +1433,10 @@ fn queued_close_tab_cancels_remaining_terminal_input_and_preserves_tab_opens() {
     queued.push(NewTabEvent::ImeCommit("nope".into()));
     queued.push(NewTabEvent::OpenFromActiveTab);
 
-    let (ep2, pty2, _reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
-    let t2 = crate::renderer::test_support::tab_from_pty(ViewId(2), &ep2, pty2, Default::default());
+    let (t2, _reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
     host.install_new_tab(
         crate::session::Session {
-            tab: t2,
-            endpoint: ep2,
+            pane: t2,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
@@ -1555,12 +1496,10 @@ fn queued_close_last_tab_still_preserves_queued_tab_opens() {
     });
     queued.push(NewTabEvent::OpenFromShortcut);
 
-    let (ep1, pty1, _reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
-    let t1 = crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
+    let (t1, _reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
     host.install_new_tab(
         crate::session::Session {
-            tab: t1,
-            endpoint: ep1,
+            pane: t1,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
@@ -1572,7 +1511,7 @@ fn queued_close_last_tab_still_preserves_queued_tab_opens() {
     // Closing the sole replacement tab during replay must not exit the window
     // before the queued OpenFromShortcut launches a replacement tab.
     assert!(!host.session.should_exit);
-    assert!(host.session.tabs.is_empty());
+    assert!(host.input.endpoints.is_empty());
     assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
     assert!(host.session.tab_launches.take_queued_launch().is_some());
 }
@@ -1598,9 +1537,7 @@ fn nested_tab_launch_failure_during_replay_cancels_following_text() {
     host.session.tab_launches.pause_spawns = true;
     host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
-    let (ep1, pty1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
-    let t1 = crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
-    host.input.endpoints.insert(ViewId(1), ep1);
+    let (t1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
     host.install_test_tabs_with_ids(vec![(TabId(10), t1)]);
 
     queue_input_tab(&mut host, Default::default(), NewTabPlacement::End);
@@ -1625,12 +1562,10 @@ fn nested_tab_launch_failure_during_replay_cancels_following_text() {
     host.session.tab_launches.pause_spawns = false;
     host.session.tab_launches.fail_spawns = true;
 
-    let (ep2, pty2, mut reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
-    let t2 = crate::renderer::test_support::tab_from_pty(ViewId(2), &ep2, pty2, Default::default());
+    let (t2, mut reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
     host.install_new_tab(
         crate::session::Session {
-            tab: t2,
-            endpoint: ep2,
+            pane: t2,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),

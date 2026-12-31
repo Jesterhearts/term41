@@ -5,7 +5,7 @@ use config41::keybindings::Action;
 use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
 
-use super::InputEndpoint;
+use super::PaneSession;
 #[cfg(test)]
 use super::TabId;
 use super::ViewId;
@@ -367,7 +367,7 @@ pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
 }
 
 pub(crate) fn launch_from_endpoint(
-    target: &InputEndpoint,
+    target: &PaneSession,
     argument: Option<String>,
 ) -> crate::session::SessionLaunch {
     crate::session::SessionLaunch {
@@ -495,7 +495,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));
         term.process(b"\x1b]7;file://localhost/logical\x07\x1b]133;P;term41=local;file://localhost/physical\x07\x1b]133;A\x07$ \x1b]133;B;term41=local\x07\x1b]7;file://localhost/other\x07");
-        let (endpoint, _pty, _reader) = test_pty(ViewId(1), term.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(ViewId(1), term.inner, "exec cat");
         let launch = super::launch_from_endpoint(&endpoint, None);
         assert_eq!(
             launch.directory_source.unwrap().reported.as_deref(),
@@ -512,7 +512,7 @@ mod tests {
         let (mut host, replies) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let tab = ViewId(1);
-        let (mut endpoint, _pty, mut reader) = test_pty(
+        let (mut endpoint, mut reader) = test_pty(
             tab,
             TestTerm::new_80x24().inner,
             "cd / && printf ready && exec cat",
@@ -598,9 +598,7 @@ mod tests {
         let views = [ViewId(1), ViewId(2), ViewId(3)];
         let mut session_tabs = Vec::new();
         for (tab_id, view_id) in tabs.into_iter().zip(views) {
-            let (tab, endpoint, _reader) =
-                crate::renderer::test_support::test_tab_pty(view_id, "exec cat");
-            host.input.endpoints.insert(view_id, endpoint);
+            let (tab, _reader) = crate::renderer::test_support::test_tab_pty(view_id, "exec cat");
             session_tabs.push((tab_id, tab));
         }
         host.install_test_tabs_with_ids(session_tabs);
@@ -624,7 +622,7 @@ mod tests {
             assert_eq!(host.input.active_tab, Some(expected_view));
         }
         super::super::events::request_close_tab(&mut host, tabs[1]);
-        assert_eq!(host.session.tabs.len(), 2);
+        assert_eq!(host.input.endpoints.len(), 2);
         press(&mut host, true);
         assert_eq!(host.input.active_tab, Some(views[2]));
         assert_eq!(host.session.active_tab_id, views[2]);
@@ -645,11 +643,9 @@ mod tests {
         let other_tab_id = TabId(20);
         let tab = ViewId(1);
         let other = ViewId(2);
-        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(tab, "exec cat");
-        e1.terminal.lock().update_search(SearchAction::Open);
-        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(other, "exec cat");
-        host.input.endpoints.insert(tab, e1);
-        host.input.endpoints.insert(other, e2);
+        let (t1, _r1) = crate::renderer::test_support::test_tab_pty(tab, "exec cat");
+        t1.terminal.lock().update_search(SearchAction::Open);
+        let (t2, _r2) = crate::renderer::test_support::test_tab_pty(other, "exec cat");
         host.install_test_tabs_with_ids(vec![(tab_id, t1), (other_tab_id, t2)]);
         host.input.active_tab = Some(tab);
         host.session.config.keybindings = Keybindings::defaults();
@@ -697,7 +693,7 @@ mod tests {
             key,
             None,
         );
-        assert_eq!(host.session.tabs.len(), 2);
+        assert_eq!(host.input.endpoints.len(), 2);
         host.session.config.keybindings = Keybindings::defaults();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let key = Key::Character("T".into());

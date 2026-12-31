@@ -24,7 +24,7 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
 
 #[cfg(unix)]
-use super::InputEndpoint;
+use super::PaneSession;
 #[cfg(unix)]
 use super::ViewId;
 use super::WindowHost;
@@ -38,7 +38,6 @@ pub(crate) struct HostFixture {
     pub(crate) host: WindowHost,
     _events: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
     pub(crate) tab: ViewId,
-    _ptys: Vec<pty_pipe41::Pty>,
     pub(crate) reader: Option<PtyReader>,
 }
 
@@ -50,25 +49,22 @@ impl HostFixture {
             host,
             _events,
             tab: ViewId(1),
-            _ptys: Vec::new(),
             reader: None,
         }
     }
 
     pub(crate) fn echo(terminal: Terminal) -> Self {
         let mut fixture = Self::new();
-        let (pty, reader) = attach_echo_pty(&mut fixture.host, fixture.tab, terminal);
-        fixture._ptys.push(pty);
+        let reader = attach_echo_pty(&mut fixture.host, fixture.tab, terminal);
         fixture.reader = Some(reader);
         fixture
     }
 
     pub(crate) fn cat(terminal: Terminal) -> Self {
         let mut fixture = Self::new();
-        let (endpoint, pty, reader) = test_pty(fixture.tab, terminal, "exec cat");
+        let (endpoint, reader) = test_pty(fixture.tab, terminal, "exec cat");
         fixture.host.input.endpoints.insert(fixture.tab, endpoint);
         fixture.host.input.active_tab = Some(fixture.tab);
-        fixture._ptys.push(pty);
         fixture.reader = Some(reader);
         fixture
     }
@@ -225,11 +221,11 @@ impl HostFixture {
         super::keyboard::handle_key_release(&mut self.host, PhysicalKey::Code(code));
     }
 
-    pub(crate) fn endpoint(&self) -> &InputEndpoint {
+    pub(crate) fn endpoint(&self) -> &PaneSession {
         &self.host.input.endpoints[&self.tab]
     }
 
-    pub(crate) fn endpoint_mut(&mut self) -> &mut InputEndpoint {
+    pub(crate) fn endpoint_mut(&mut self) -> &mut PaneSession {
         self.host.input.endpoints.get_mut(&self.tab).unwrap()
     }
 
@@ -298,7 +294,6 @@ pub(crate) fn headless_host() -> (
             app_started: std::time::Instant::now(),
         },
         session: super::WindowSessionInit {
-            tabs: Vec::new(),
             splits: crate::split_state::TabSplits::default(),
             active_tab_id: super::ViewId(1),
             config,
@@ -404,11 +399,19 @@ pub(crate) fn test_pty(
     id: ViewId,
     terminal: Terminal,
     script: &str,
-) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
-    test_pty_with_wakeup(
+) -> (PaneSession, pty_pipe41::PtyReader) {
+    test_pty_with_options(
         id,
         terminal,
-        script,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+            ])),
+            ..PtyLaunchOptions::default()
+        },
+        std::sync::Arc::new(terminal41::TerminalThread::new()),
         std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
     )
 }
@@ -427,7 +430,7 @@ pub(super) fn ready_bash_pty(
     terminal: Terminal,
     home: &std::path::Path,
     locale: &str,
-) -> (InputEndpoint, pty_pipe41::Pty, PtyReader) {
+) -> (PaneSession, PtyReader) {
     // Bash defaults an unset HISTFILE to ~/.bash_history.
     let script = format!(
         "export HOME={} HISTFILE= HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL= HISTIGNORE= \
@@ -436,7 +439,7 @@ pub(super) fn ready_bash_pty(
          --norc -i",
         quote_shell_path(home)
     );
-    let (mut endpoint, pty, mut reader) = test_pty(id, terminal, &script);
+    let (mut endpoint, mut reader) = test_pty(id, terminal, &script);
     let prompt = BASH_PTY_PROMPT.as_bytes();
     let timeout = std::time::Duration::from_secs(5);
     let output = read_pty_until(&mut reader, prompt, timeout);
@@ -447,14 +450,13 @@ pub(super) fn ready_bash_pty(
         .unwrap();
     let output = read_pty_until(&mut reader, prompt, timeout);
     assert!(output.ends_with(prompt), "{output:?}");
-    (endpoint, pty, reader)
+    (endpoint, reader)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) struct HookedBashPty {
-    pub(super) endpoint: InputEndpoint,
+    pub(super) endpoint: PaneSession,
     pub(super) reader: PtyReader,
-    pub(super) pty: pty_pipe41::Pty,
     pub(super) hooks: hooks41::InstalledHooks,
 }
 
@@ -504,7 +506,7 @@ pub(super) fn hooked_bash_pty(
         .collect();
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.set_shell_prompt_token(hooks.prompt_token());
-    let (endpoint, pty, reader) = test_pty_with_options(
+    let (endpoint, reader) = test_pty_with_options(
         id,
         term.inner,
         PtyLaunchOptions {
@@ -513,12 +515,12 @@ pub(super) fn hooked_bash_pty(
             cwd: Some(root.to_owned()),
             ..PtyLaunchOptions::default()
         },
+        std::sync::Arc::new(terminal41::TerminalThread::new()),
         std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
     );
     HookedBashPty {
         endpoint,
         reader,
-        pty,
         hooks,
     }
 }
@@ -529,15 +531,15 @@ pub(super) fn hooked_bash_pty(
 pub(crate) fn ready_echo_pty(
     id: ViewId,
     terminal: Terminal,
-) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
-    let (endpoint, pty, mut reader) =
+) -> (PaneSession, pty_pipe41::PtyReader) {
+    let (endpoint, mut reader) =
         test_pty(id, terminal, "stty raw -echo && printf ready && exec cat");
     assert_eq!(
         read_pty_until(&mut reader, b"ready", std::time::Duration::from_secs(5)),
         b"ready",
         "raw echo PTY did not become ready"
     );
-    (endpoint, pty, reader)
+    (endpoint, reader)
 }
 
 #[cfg(unix)]
@@ -545,11 +547,11 @@ pub(super) fn attach_echo_pty(
     host: &mut WindowHost,
     id: ViewId,
     terminal: Terminal,
-) -> (pty_pipe41::Pty, PtyReader) {
-    let (endpoint, pty, reader) = ready_echo_pty(id, terminal);
+) -> PtyReader {
+    let (endpoint, reader) = ready_echo_pty(id, terminal);
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
-    (pty, reader)
+    reader
 }
 
 #[cfg(unix)]
@@ -558,7 +560,6 @@ pub(crate) fn echo_editor_pty(
 ) -> (
     WindowHost,
     std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
-    pty_pipe41::Pty,
     PtyReader,
 ) {
     let mut term = terminal41::test_support::TestTerm::new_80x24();
@@ -566,19 +567,20 @@ pub(crate) fn echo_editor_pty(
     term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     let (mut host, events) = headless_host();
-    let (pty, reader) = attach_echo_pty(&mut host, id, term.inner);
+    let reader = attach_echo_pty(&mut host, id, term.inner);
     std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config).enabled =
         true;
-    (host, events, pty, reader)
+    (host, events, reader)
 }
 
 #[cfg(unix)]
-pub(crate) fn test_pty_with_wakeup(
+pub(crate) fn test_pty_with_worker(
     id: ViewId,
     terminal: Terminal,
     script: &str,
-    thread: impl Into<pty_pipe41::ConsumerWake>,
-) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+    worker: std::sync::Arc<terminal41::TerminalThread>,
+) -> (PaneSession, pty_pipe41::PtyReader) {
+    let wake = worker.wake.clone();
     test_pty_with_options(
         id,
         terminal,
@@ -590,7 +592,8 @@ pub(crate) fn test_pty_with_wakeup(
             ])),
             ..PtyLaunchOptions::default()
         },
-        thread,
+        worker,
+        wake,
     )
 }
 
@@ -599,8 +602,9 @@ fn test_pty_with_options(
     id: ViewId,
     mut terminal: Terminal,
     options: PtyLaunchOptions<'_>,
+    worker: std::sync::Arc<terminal41::TerminalThread>,
     thread: impl Into<pty_pipe41::ConsumerWake>,
-) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+) -> (PaneSession, pty_pipe41::PtyReader) {
     use std::sync::Arc;
 
     let thread = thread.into();
@@ -613,25 +617,26 @@ fn test_pty_with_options(
             ..TEST_GEOMETRY
         },
         options,
-        thread.clone(),
+        thread,
         |_, _| {},
     )
     .unwrap();
     let (_, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-    let mut endpoint = InputEndpoint::new(
+    let mut pane = PaneSession::new(
+        id,
         Arc::new(terminal.into()),
         Arc::new(snapshot_output.into()),
-        thread,
-        Default::default(),
+        worker,
+        pty,
         writer,
-        &pty,
+        None,
         crate::output_recording::RecorderControl::new(),
         Default::default(),
         Arc::new(crate::session::SessionRoute::new(Default::default(), false)),
     );
-    endpoint.job_watch = None;
-    endpoint.shell_editor.shell = None;
-    (endpoint, pty, reader)
+    pane.job_watch = None;
+    pane.shell_editor.shell = None;
+    (pane, reader)
 }
 
 #[cfg(unix)]
@@ -639,27 +644,20 @@ pub(crate) fn test_running_pty(
     id: ViewId,
     terminal: Terminal,
     script: &str,
-) -> (
-    InputEndpoint,
-    pty_pipe41::Pty,
-    std::sync::Arc<terminal41::TerminalThread>,
-) {
+) -> PaneSession {
     use std::sync::Arc;
 
     let worker = Arc::new(terminal41::TerminalThread::new());
-    let (mut endpoint, pty, reader) =
-        test_pty_with_wakeup(id, terminal, script, worker.wake.clone());
-    endpoint.terminal_worker = Arc::downgrade(&worker);
-    let (publisher, snapshots) =
-        terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
-    endpoint.snapshot_output = Arc::new(snapshots.into());
-    let output = endpoint.recorder.clone();
-    let finish = endpoint.recorder.clone();
-    let route = endpoint.route.clone();
+    let (mut pane, reader) = test_pty_with_worker(id, terminal, script, worker.clone());
+    let (publisher, snapshots) = terminal41::terminal_snapshot_buffer(&mut pane.terminal.lock());
+    pane.snapshot_output = Arc::new(snapshots.into());
+    let output = pane.recorder.clone();
+    let finish = pane.recorder.clone();
+    let route = pane.route.clone();
     worker
         .spawn(terminal41::TerminalTaskSpec {
             name: format!("test-terminal-{}", id.0),
-            terminal: endpoint.terminal.clone(),
+            terminal: pane.terminal.clone(),
             pty_reader: reader,
             snapshot_publisher: publisher,
             snapshot_ready: Box::new(|| {}),
@@ -668,7 +666,7 @@ pub(crate) fn test_running_pty(
             output_drained: Box::new(move |end| route.finish_output(&finish, end)),
         })
         .unwrap();
-    (endpoint, pty, worker)
+    pane
 }
 
 #[cfg(unix)]

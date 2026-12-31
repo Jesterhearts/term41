@@ -67,7 +67,8 @@ impl WindowHost {
         let views = self.session.splits.panes_in_tab(tab_id);
         if !self.is_launch_presented() || self.session.close.quit_pending() || views.is_empty() {
             self.cancel_tab_closures(&marked_views);
-        } else if views.len() == self.session.tabs.len() && !self.session.close.recordings_pending()
+        } else if views.len() == self.input.endpoints.len()
+            && !self.session.close.recordings_pending()
         {
             if self.confirm_close_views(&views, None, CloseConfirmationScope::Tab) {
                 self.request_tab_recording_close(
@@ -91,7 +92,7 @@ impl WindowHost {
     ) {
         if !self.is_launch_presented()
             || self.session.close.quit_pending()
-            || !self.session.tabs.iter().any(|tab| tab.id == view_id)
+            || !self.input.endpoints.contains_key(&view_id)
         {
             self.cancel_tab_closures(&[view_id]);
         } else if !self.session.splits.is_pane_split(view_id) {
@@ -189,7 +190,7 @@ impl WindowHost {
         }
         if self.confirm_close_sessions(confirmed) {
             self.session.close.waiting_for_recordings = true;
-            let tabs = self.session.tabs.iter().map(|tab| tab.id).collect();
+            let tabs = self.ordered_pane_ids();
             super::recording::finalize_recordings_before_close(self, tabs);
         }
     }
@@ -198,7 +199,7 @@ impl WindowHost {
         &mut self,
         confirmed: Option<&[ViewId]>,
     ) -> bool {
-        let all_views: Vec<_> = self.session.tabs.iter().map(|tab| tab.id).collect();
+        let all_views = self.ordered_pane_ids();
         self.confirm_close_views(&all_views, confirmed, CloseConfirmationScope::Window)
     }
 
@@ -208,12 +209,15 @@ impl WindowHost {
         confirmed: Option<&[ViewId]>,
         scope: CloseConfirmationScope,
     ) -> bool {
-        let live_tabs: Vec<_> = self
-            .session
-            .tabs
+        let live_tabs: Vec<_> = views
             .iter()
-            .filter(|tab| views.contains(&tab.id) && !tab.route.exited.load(Ordering::Acquire))
-            .map(|tab| tab.id)
+            .copied()
+            .filter(|id| {
+                self.input
+                    .endpoints
+                    .get(id)
+                    .is_some_and(|pane| !pane.route.exited.load(Ordering::Acquire))
+            })
             .collect();
         let needs_confirmation = window_close_needs_confirmation(&live_tabs, confirmed);
         self.session.close.waiting_for_confirmation = needs_confirmation;
@@ -292,12 +296,13 @@ impl WindowHost {
             self.mark_should_exit();
             return;
         }
-        let has_later_tabs = self.session.tabs.iter().any(|tab| !tabs.contains(&tab.id));
-        for idx in (0..self.session.tabs.len()).rev() {
-            let id = self.session.tabs[idx].id;
-            if tabs.contains(&id) {
-                self.take_tab(idx, true);
-            }
+        let has_later_tabs = self
+            .input
+            .endpoints
+            .keys()
+            .any(|pane_id| !tabs.contains(pane_id));
+        for &id in tabs.iter().rev() {
+            self.take_pane(id);
         }
         if has_later_tabs {
             self.sync_after_tabs_removed(0, PaneRemoval::NotFound);
@@ -323,9 +328,7 @@ impl WindowHost {
         id: ViewId,
     ) {
         self.session.close.waiting_for_recordings = false;
-        if let Some(idx) = self.session.tabs.iter().position(|tab| tab.id == id) {
-            self.close_tab_at(idx);
-        }
+        self.close_pane_id(id);
         self.continue_quit_window();
         self.resume_after_close_review();
     }
@@ -342,14 +345,11 @@ impl WindowHost {
             .collect();
         // The targets were fixed before draining. The preferred tab can exit
         // while we wait, and newly attached tabs are outside those targets.
-        for idx in (0..self.session.tabs.len()).rev() {
-            let id = self.session.tabs[idx].id;
-            if closing_views.contains(&id) {
-                self.take_tab(idx, true);
-            }
+        for pane_id in closing_views.into_iter().rev() {
+            self.take_pane(pane_id);
         }
         if let Some(keep_view) = self.session.splits.focused_pane_of_tab(keep)
-            && self.session.tabs.iter().any(|tab| tab.id == keep_view)
+            && self.input.endpoints.contains_key(&keep_view)
         {
             self.session.active_tab_id = keep_view;
         }
@@ -384,7 +384,7 @@ impl WindowHost {
         self.session.close.closing_last_tab = None;
         if self.confirm_close_sessions(confirmed) {
             self.session.close.quit = Some(QuitReview::Recordings);
-            let tabs = self.session.tabs.iter().map(|tab| tab.id).collect();
+            let tabs = self.ordered_pane_ids();
             super::recording::review_quit_recordings(self, tabs);
         }
     }
@@ -430,7 +430,7 @@ impl WindowHost {
         if self.session.close.quit == Some(QuitReview::Approved) {
             self.session.close.quit = Some(QuitReview::Committed);
             self.session.close.waiting_for_recordings = true;
-            let tabs = self.session.tabs.iter().map(|tab| tab.id).collect();
+            let tabs = self.ordered_pane_ids();
             super::recording::finalize_quit_recordings(self, tabs);
         }
     }
@@ -456,7 +456,6 @@ mod tests {
     use crate::app_events::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecordingEnd;
-    use crate::renderer::test_support::tab_from_pty;
     use crate::window_host::RecordingModalState;
     use crate::window_host::confirm_recording_close;
     use crate::window_host::headless_host;
@@ -465,17 +464,11 @@ mod tests {
 
     fn window_with_tabs(ids: &[ViewId]) -> (WindowHost, mpsc::Receiver<AppEvent>) {
         let (mut window, messages) = headless_host();
-        let tabs = ids
+        let panes = ids
             .iter()
-            .map(|&id| {
-                let (endpoint, pty, worker) =
-                    test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
-                let tab = tab_from_pty(id, &endpoint, pty, worker);
-                window.input.endpoints.insert(id, endpoint);
-                tab
-            })
+            .map(|&id| test_running_pty(id, TestTerm::new_80x24().inner, "exec cat"))
             .collect();
-        window.install_test_tabs(tabs);
+        window.install_test_tabs(panes);
         messages.try_iter().for_each(drop);
         (window, messages)
     }
@@ -516,7 +509,7 @@ mod tests {
         assert!(matches!(result.end, RecordingEnd::Complete));
         settle_close_recording(&mut window, &result, &result.summary_message());
 
-        assert_eq!(window.session.tabs.len(), 2);
+        assert_eq!(window.input.endpoints.len(), 2);
         assert!(matches!(
             window.modals.confirmation,
             Some(crate::window_host::state::Confirmation::CloseWindow(ref tabs))
@@ -582,12 +575,8 @@ mod tests {
         let [pane_a, pane_b] = [ViewId(1), ViewId(2)];
         let (mut window, _messages) = headless_host();
         let tab_id = TabId(10);
-        let (e1, p1, w1) = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
-        let (e2, p2, w2) = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
-        let t1 = tab_from_pty(pane_a, &e1, p1, w1);
-        let mut t2 = tab_from_pty(pane_b, &e2, p2, w2);
-        window.input.endpoints.insert(pane_a, e1);
-        window.input.endpoints.insert(pane_b, e2);
+        let t1 = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
+        let mut t2 = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
         window.install_test_tabs_with_ids(vec![(tab_id, t1)]);
         assert!(window.session.splits.split_pane(
             pane_a,
@@ -595,7 +584,7 @@ mod tests {
             pane_b
         ));
         t2.bind_presentation_owner();
-        window.session.tabs.push(t2);
+        window.input.endpoints.insert(pane_b, t2);
         window.sync_input_state();
         window.sync_active_input_tab();
 
@@ -641,12 +630,8 @@ mod tests {
         let [pane_a, pane_b] = [ViewId(1), ViewId(2)];
         let (mut window, _messages) = headless_host();
         let tab_id = TabId(10);
-        let (e1, p1, w1) = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
-        let (e2, p2, w2) = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
-        let t1 = tab_from_pty(pane_a, &e1, p1, w1);
-        let mut t2 = tab_from_pty(pane_b, &e2, p2, w2);
-        window.input.endpoints.insert(pane_a, e1);
-        window.input.endpoints.insert(pane_b, e2);
+        let t1 = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
+        let mut t2 = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
         window.install_test_tabs_with_ids(vec![(tab_id, t1)]);
         assert!(window.session.splits.split_pane(
             pane_a,
@@ -654,7 +639,7 @@ mod tests {
             pane_b
         ));
         t2.bind_presentation_owner();
-        window.session.tabs.push(t2);
+        window.input.endpoints.insert(pane_b, t2);
         window.sync_input_state();
         window.sync_active_input_tab();
 
@@ -693,12 +678,8 @@ mod tests {
         let (mut window, _messages) = headless_host();
         window.session.tab_launches.pause_spawns = true;
         let tab_id = TabId(10);
-        let (e1, p1, w1) = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
-        let (e2, p2, w2) = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
-        let t1 = tab_from_pty(pane_a, &e1, p1, w1);
-        let mut t2 = tab_from_pty(pane_b, &e2, p2, w2);
-        window.input.endpoints.insert(pane_a, e1);
-        window.input.endpoints.insert(pane_b, e2);
+        let t1 = test_running_pty(pane_a, TestTerm::new_80x24().inner, "exec cat");
+        let mut t2 = test_running_pty(pane_b, TestTerm::new_80x24().inner, "exec cat");
         window.install_test_tabs_with_ids(vec![(tab_id, t1)]);
         assert!(window.session.splits.split_pane(
             pane_a,
@@ -706,7 +687,7 @@ mod tests {
             pane_b
         ));
         t2.bind_presentation_owner();
-        window.session.tabs.push(t2);
+        window.input.endpoints.insert(pane_b, t2);
         window.sync_input_state();
         window.sync_active_input_tab();
 

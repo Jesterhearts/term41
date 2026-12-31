@@ -212,7 +212,7 @@ mod tests {
     fn hidden_tabs_are_unfocused_even_before_the_focus_event() {
         use terminal41::Occasion;
         let tab = ViewId(1);
-        let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
+        let (mut host, _events, _reader) = super::super::test_support::echo_editor_pty(tab);
         let input = &mut host.input;
         input.active_tab = Some(tab);
         input.window_hidden = false;
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn inactive_tabs_only_notify_in_an_unfocused_window() {
         let tab = ViewId(1);
-        let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
+        let (mut host, _events, _reader) = super::super::test_support::echo_editor_pty(tab);
         let input = &mut host.input;
         input.active_tab = Some(ViewId(2));
         let message = |input: &InputRuntime, focus, enabled| {
@@ -261,7 +261,7 @@ mod tests {
         use winit::event::WindowEvent;
 
         let tab = ViewId(1);
-        let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
+        let (mut host, _events, _reader) = super::super::test_support::echo_editor_pty(tab);
         let now = Instant::now();
         let mut watch = JobWatch::default();
         assert!(watch.sample_due(now));
@@ -272,9 +272,9 @@ mod tests {
         host.handle_window_event(WindowEvent::Focused(false), false);
         assert!(host.input.reset_job_watches);
 
-        let endpoint = host.take_input_endpoint(tab, None).unwrap();
+        let mut endpoint = host.take_input_endpoint(tab, None).unwrap();
         assert!(host.input.reset_job_watches);
-        let mut watch = endpoint.job_watch.unwrap();
+        let mut watch = endpoint.job_watch.take().unwrap();
         assert!(watch.sample_due(now));
         assert_eq!(watch.observe(Some(false)), None);
     }
@@ -342,7 +342,7 @@ mod tests {
         use super::super::test_support::ready_bash_pty;
 
         let root = tempfile::tempdir().unwrap();
-        let (mut endpoint, _pty, mut reader) =
+        let (mut endpoint, mut reader) =
             ready_bash_pty(ViewId(1), TestTerm::new_80x24().inner, root.path(), "C");
         let timeout = Duration::from_secs(5);
         endpoint

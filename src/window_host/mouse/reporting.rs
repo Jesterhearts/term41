@@ -9,10 +9,10 @@ use winit::event::MouseButton;
 
 use super::MouseHandling;
 use crate::session::PresentedTerminalScene;
-use crate::window_host::InputEndpoint;
 use crate::window_host::KeyboardRuntime;
 use crate::window_host::MouseDelivery;
 use crate::window_host::MouseReportPosition;
+use crate::window_host::PaneSession;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::geometry::LayoutMetrics;
@@ -186,7 +186,7 @@ pub(super) struct MouseReportOutcome {
 }
 
 pub(super) fn send_reported_mouse_button(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     terminal: &mut terminal41::Terminal,
     input: HostMouse,
     delivery: Option<&MouseDelivery>,
@@ -241,7 +241,7 @@ pub(super) fn send_reported_mouse_button(
     };
     let wrote_bytes = sent.is_ok();
     if wrote_bytes {
-        target.terminal_thread.notify();
+        target.wake_terminal();
     }
     MouseReportOutcome {
         delivery: sent.map(|input| Some(MouseDelivery { locator, input })),
@@ -323,7 +323,7 @@ pub(super) fn app_mouse_report_position_in_rect(
 }
 
 pub(super) fn mouse_report_position_on_live_scene(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
     scene: Option<&PresentedTerminalScene>,
     layout: LayoutMetrics,
@@ -365,7 +365,7 @@ impl MouseReportScene {
 }
 
 pub(super) fn mouse_report_scene_at(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
     mirror: &terminal41::InputMirror,
     scene: Option<&PresentedTerminalScene>,
@@ -449,7 +449,7 @@ pub(crate) fn app_mouse_report_position_for_terminal(
 }
 
 pub(super) fn app_mouse_motion_at(
-    target: &InputEndpoint,
+    target: &PaneSession,
     terminal: &terminal41::Terminal,
     scene: Option<&PresentedTerminalScene>,
     pointer: crate::window_host::selection::SelectionPointer<'_>,

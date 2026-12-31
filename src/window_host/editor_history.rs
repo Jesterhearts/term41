@@ -12,7 +12,7 @@ use shellhist41::ReportedShellHistory;
 use terminal41::ShellHistoryFile;
 
 use super::CommandEditorContext;
-use super::InputEndpoint;
+use super::PaneSession;
 use super::TabMessage;
 use super::ViewId;
 use super::WindowHost;
@@ -272,7 +272,7 @@ pub(crate) fn command_editor_history_entries(
     host.command.merged_history.publish(shell, persistent)
 }
 
-fn update_shell_history_provider(endpoint: &mut InputEndpoint) {
+fn update_shell_history_provider(endpoint: &mut PaneSession) {
     let terminal = endpoint.terminal.lock();
     let reported = terminal.shell_prompt_history_file();
     let directory = terminal
@@ -516,7 +516,7 @@ fn reported_shell_history<'a>(
     }
 }
 pub(super) fn finish_shell_history_load(
-    endpoint: &mut InputEndpoint,
+    endpoint: &mut PaneSession,
     config: &CommandEditorConfig,
     limit: usize,
     provider: ShellHistoryProvider,
@@ -687,10 +687,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                Path::new(session.endpoint.foreground.executable()).file_name(),
+                Path::new(session.pane.foreground.executable()).file_name(),
                 Some(std::ffi::OsStr::new("bash"))
             );
-            host.input.endpoints.insert(tab_id, session.endpoint);
+            host.input.endpoints.insert(tab_id, session.pane);
             host.input.active_tab = Some(tab_id);
             assert!(
                 test_history_entries(&mut host, tab_id, &config.command_editor, None).is_empty()
@@ -741,7 +741,7 @@ mod tests {
             .as_bytes(),
         );
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_editor.shell = Some(hooks41::Shell::PowerShell);
         endpoint.launch.environment = Some(
@@ -856,7 +856,7 @@ mod tests {
         )
             .as_bytes(),
         );
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_editor.shell = Some(hooks41::Shell::PowerShell);
         endpoint.launch.environment = Some(Arc::default());
@@ -960,8 +960,7 @@ mod tests {
         let id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test"));
-        let (endpoint, _pty, _reader) =
-            super::super::test_support::test_pty(id, term.inner, "exec cat");
+        let (endpoint, _reader) = super::super::test_support::test_pty(id, term.inner, "exec cat");
         let terminal = endpoint.terminal.clone();
         host.input.endpoints.insert(id, endpoint);
 
@@ -1109,7 +1108,7 @@ mod tests {
             )
                 .as_bytes(),
             );
-            let (mut endpoint, _pty, _reader) =
+            let (mut endpoint, _reader) =
                 super::super::test_support::test_pty(id, term.inner, "exec cat");
             endpoint.launch.environment = Some(environment.clone());
             host.input.endpoints.insert(id, endpoint);
@@ -1166,7 +1165,7 @@ mod tests {
         use crate::app_events::AppEvent;
 
         let id = ViewId(1);
-        let (mut host, events, _pty, _reader) = super::super::test_support::echo_editor_pty(id);
+        let (mut host, events, _reader) = super::super::test_support::echo_editor_pty(id);
         let root = tempfile::tempdir().unwrap();
         let mut directories = ["first", "second", "active"].map(|name| root.path().join(name));
         for dir in &mut directories {

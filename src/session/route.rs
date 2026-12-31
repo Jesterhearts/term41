@@ -392,7 +392,7 @@ pub(crate) fn snapshot_for_tab_preview<'a>(
 #[cfg(all(test, unix))]
 #[test]
 fn tab_preview_uses_the_latest_synchronized_capture_before_presentation() {
-    let (tab, _, _reader) = crate::renderer::test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = crate::renderer::test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut terminal = terminal41::test_support::TestTerm::new_80x24();
     let snapshot = |terminal: &mut terminal41::Terminal| {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(terminal);

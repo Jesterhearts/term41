@@ -17,16 +17,14 @@ use super::test_support::ready_echo_pty;
 use crate::app_events::AppEvent;
 use crate::app_events::WindowLifecycleEvent;
 use crate::output_recording::PreparedRecording;
-use crate::renderer::test_support::tab_from_pty;
 use crate::renderer::test_support::test_tab_pty;
 
 #[test]
 fn host_resize_is_suppressed_and_restored_for_split_panes() {
     let (mut host, _) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
-    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
-    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
-    host.input.endpoints.insert(left, left_ep);
+    let (left_tab, _left_reader) = test_tab_pty(left, "exec cat");
+    let (right_tab, _right_reader) = test_tab_pty(right, "exec cat");
 
     let mut config = Config::default();
     config.feature_permissions.host_resize = true;
@@ -34,7 +32,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     host.install_test_tabs(vec![left_tab]);
     host.sync_pane_host_resize_permissions();
     assert!(
-        host.session.tabs[0]
+        host.input.endpoints[&left]
             .terminal
             .lock()
             .pane()
@@ -47,8 +45,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     let focus = host.begin_tab_focus();
     host.install_new_tab(
         crate::session::Session {
-            tab: right_tab,
-            endpoint: right_ep,
+            pane: right_tab,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
@@ -56,7 +53,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
         focus,
         super::TabLaunchTarget::SplitPane(left, SplitAxis::Horizontal),
     );
-    for tab in &host.session.tabs {
+    for tab in host.input.endpoints.values() {
         assert!(
             !tab.terminal
                 .lock()
@@ -71,7 +68,7 @@ fn host_resize_is_suppressed_and_restored_for_split_panes() {
     // tabs.
     let new_tab_id = crate::session::next_tab_id();
     host.break_pane_to_tab_sync(right, new_tab_id);
-    for tab in &host.session.tabs {
+    for tab in host.input.endpoints.values() {
         assert!(
             tab.terminal
                 .lock()
@@ -88,12 +85,13 @@ fn split_operations_update_layout_zoom_break_and_close_synchronously() {
     let (mut host, _) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(10);
-    let (left_tab, left_ep, _left_reader) = test_tab_pty(left, "exec cat");
-    let (right_tab, right_ep, _right_reader) = test_tab_pty(right, "exec cat");
-    host.input.endpoints.insert(left, left_ep);
-    host.input.endpoints.insert(right, right_ep);
+    let (mut left_tab, _left_reader) = test_tab_pty(left, "exec cat");
+    let (mut right_tab, _right_reader) = test_tab_pty(right, "exec cat");
+    left_tab.bind_presentation_owner();
+    right_tab.bind_presentation_owner();
+    host.input.endpoints.insert(left, left_tab);
+    host.input.endpoints.insert(right, right_tab);
     host.metrics.window_size = (800, 400);
-    host.session.tabs = vec![left_tab, right_tab];
     host.session.splits.add_single_tab(tab_id, left, None);
     assert!(
         host.session
@@ -136,8 +134,7 @@ fn split_operations_update_layout_zoom_break_and_close_synchronously() {
 fn initial_font_fit_waits_for_resize_or_timeout_and_is_canceled_by_font_reload() {
     let (mut host, _) = headless_host();
     let tab_id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(tab_id, "exec cat");
-    host.input.endpoints.insert(tab_id, ep);
+    let (tab, _reader) = test_tab_pty(tab_id, "exec cat");
     host.install_test_tabs(vec![tab]);
 
     // Waiting for a window resize suppresses font install until a new window
@@ -196,10 +193,9 @@ fn initial_font_fit_waits_for_resize_or_timeout_and_is_canceled_by_font_reload()
 fn config_reload_updates_detect_urls_shift_escape_and_preserves_startup_render_settings() {
     let (mut host, _) = headless_host();
     let tab_id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(tab_id, "exec cat");
+    let (tab, _reader) = test_tab_pty(tab_id, "exec cat");
     TerminalProcessor::new().process_bytes(&mut tab.terminal.lock(), b"\x1b[?1000h\x1b[>1s");
     assert!(tab.terminal.lock().pane().modes.reports_shift_mouse());
-    host.input.endpoints.insert(tab_id, ep);
     host.install_test_tabs(vec![tab]);
 
     let initial_opacity = host.session.config.opacity;
@@ -218,7 +214,7 @@ fn config_reload_updates_detect_urls_shift_escape_and_preserves_startup_render_s
     assert!(host.render.input_state.lock().detect_urls_disabled);
     assert!(!host.session.config.allow_shift_escape);
     assert!(
-        !host.session.tabs[0]
+        !host.input.endpoints[&tab_id]
             .terminal
             .lock()
             .pane()
@@ -241,44 +237,56 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
     for i in 0..30 {
         term.process(format!("scrollback line {i:02}\r\n").as_bytes());
     }
-    let (ep, pty, _reader) = ready_echo_pty(tab_id, term.inner);
-    let tab = tab_from_pty(tab_id, &ep, pty, Default::default());
-    host.input.endpoints.insert(tab_id, ep);
+    let (tab, _reader) = ready_echo_pty(tab_id, term.inner);
     host.install_test_tabs(vec![tab]);
-    assert!(host.session.tabs[0].terminal.lock().scroll_viewport_up(1) > 0);
-    host.session.tabs[0].terminal.lock().set_viewport_offset(0);
+    assert!(
+        host.input.endpoints[&tab_id]
+            .terminal
+            .lock()
+            .scroll_viewport_up(1)
+            > 0
+    );
+    host.input.endpoints[&tab_id]
+        .terminal
+        .lock()
+        .set_viewport_offset(0);
 
     let mut next = host.session.config.clone();
     next.gutter = !next.gutter;
     next.font_size = 12.0;
     host.apply_config(next, false);
-    assert!(host.session.tabs[0].terminal.lock().scroll_viewport_up(1) > 0);
+    assert!(
+        host.input.endpoints[&tab_id]
+            .terminal
+            .lock()
+            .scroll_viewport_up(1)
+            > 0
+    );
 }
 
 #[test]
 fn synchronized_output_publishes_title_metadata_and_wakes_host_before_grid_changes() {
     let (mut host, _) = headless_host();
     let tab_id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(tab_id, "exec cat");
+    let (tab, _reader) = test_tab_pty(tab_id, "exec cat");
     let wake = host.session.host_wake.clone();
     tab.route.view.lock().host_wake = wake.clone();
-    host.input.endpoints.insert(tab_id, ep);
     host.install_test_tabs(vec![tab]);
     wake.take_request();
 
     let (mut publisher, snapshots) =
-        terminal41::terminal_snapshot_buffer(&mut host.session.tabs[0].terminal.lock());
-    *host.session.tabs[0].snapshot_output.lock() = snapshots;
+        terminal41::terminal_snapshot_buffer(&mut host.input.endpoints[&tab_id].terminal.lock());
+    *host.input.endpoints[&tab_id].snapshot_output.lock() = snapshots;
 
     let mut processor = TerminalProcessor::new();
     {
-        let mut terminal = host.session.tabs[0].terminal.lock();
+        let mut terminal = host.input.endpoints[&tab_id].terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b]2;synced-title\x07hidden");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
     }
-    host.session.tabs[0]
+    host.input.endpoints[&tab_id]
         .route
-        .notify_published_snapshot(&host.session.tabs[0].snapshot_output);
+        .notify_published_snapshot(&host.input.endpoints[&tab_id].snapshot_output);
     assert!(wake.take_redraw());
 
     host.sync_active_script_and_title();
@@ -305,10 +313,8 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
 fn close_confirmation_and_recordings_block_gpu_startup_until_canceled() {
     let (mut host, _) = headless_host();
     let [first, second] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
-    host.input.endpoints.insert(first, e1);
-    host.input.endpoints.insert(second, e2);
+    let (t1, _r1) = test_tab_pty(first, "exec cat");
+    let (t2, _r2) = test_tab_pty(second, "exec cat");
     host.install_test_tabs(vec![t1, t2]);
 
     assert!(!host.session.close.blocks_gpu_startup());
@@ -323,57 +329,55 @@ fn close_confirmation_and_recordings_block_gpu_startup_until_canceled() {
 fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     let (mut host, _) = headless_host();
     let [first, second] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
+    let (t1, _r1) = test_tab_pty(first, "exec cat");
+    let (t2, _r2) = test_tab_pty(second, "exec cat");
     let wake = host.session.host_wake.clone();
     t1.route.view.lock().host_wake = wake.clone();
     t2.route.view.lock().host_wake = wake.clone();
-    host.input.endpoints.insert(first, e1);
-    host.input.endpoints.insert(second, e2);
     host.install_test_tabs(vec![t1, t2]);
     let (mut bg_pub, bg_snap) =
-        terminal41::terminal_snapshot_buffer(&mut host.session.tabs[1].terminal.lock());
-    *host.session.tabs[1].snapshot_output.lock() = bg_snap;
-    host.session.tabs[1]
+        terminal41::terminal_snapshot_buffer(&mut host.input.endpoints[&second].terminal.lock());
+    *host.input.endpoints[&second].snapshot_output.lock() = bg_snap;
+    host.input.endpoints[&second]
         .route
-        .set_snapshot_foreground(false, &host.session.tabs[1].snapshot_output);
+        .set_snapshot_foreground(false, &host.input.endpoints[&second].snapshot_output);
     wake.take_request();
 
     // Plain output on a background tab does not wake the host.
     let mut processor = TerminalProcessor::new();
     {
-        let mut terminal = host.session.tabs[1].terminal.lock();
+        let mut terminal = host.input.endpoints[&second].terminal.lock();
         processor.process_bytes(&mut terminal, b"plain output");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut bg_pub);
     }
-    host.session.tabs[1]
+    host.input.endpoints[&second]
         .route
-        .notify_published_snapshot(&host.session.tabs[1].snapshot_output);
+        .notify_published_snapshot(&host.input.endpoints[&second].snapshot_output);
     assert!(!wake.take_redraw());
 
     // A tab title change on the background tab DOES wake the host.
     {
-        let mut terminal = host.session.tabs[1].terminal.lock();
+        let mut terminal = host.input.endpoints[&second].terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b]2;bg-title\x07");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut bg_pub);
     }
-    host.session.tabs[1]
+    host.input.endpoints[&second]
         .route
-        .notify_published_snapshot(&host.session.tabs[1].snapshot_output);
+        .notify_published_snapshot(&host.input.endpoints[&second].snapshot_output);
     assert!(wake.take_redraw());
 
     // Switching back to the background tab restores foreground snapshot wakes.
-    host.session.tabs[1]
+    host.input.endpoints[&second]
         .route
-        .set_snapshot_foreground(true, &host.session.tabs[1].snapshot_output);
+        .set_snapshot_foreground(true, &host.input.endpoints[&second].snapshot_output);
     {
-        let mut terminal = host.session.tabs[1].terminal.lock();
+        let mut terminal = host.input.endpoints[&second].terminal.lock();
         processor.process_bytes(&mut terminal, b"active again");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut bg_pub);
     }
-    host.session.tabs[1]
+    host.input.endpoints[&second]
         .route
-        .notify_published_snapshot(&host.session.tabs[1].snapshot_output);
+        .notify_published_snapshot(&host.input.endpoints[&second].snapshot_output);
     assert!(wake.take_redraw());
 }
 
@@ -381,11 +385,10 @@ fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
 fn last_child_exit_waits_for_recording_drain_before_closing_window() {
     let (mut host, events) = headless_host();
     let id = ViewId(1);
-    let (ep, pty, worker) =
-        super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let pane = super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
     let (writer, gate) = crate::output_recording::test_support::blocked_flush();
     let (done, finished) = std::sync::mpsc::channel();
-    let recorder = ep.recorder.clone();
+    let recorder = pane.recorder.clone();
     recorder
         .start(
             PreparedRecording::with_test_writer("exit.rec".into(), writer).unwrap(),
@@ -394,20 +397,18 @@ fn last_child_exit_waits_for_recording_drain_before_closing_window() {
             },
         )
         .unwrap();
-    let tab = tab_from_pty(id, &ep, pty, worker);
-    host.input.endpoints.insert(id, ep);
-    host.install_test_tabs(vec![tab]);
+    host.install_test_tabs(vec![pane]);
 
     // Begin flushing the recording as the child exits.
     recorder.finish_session(terminal41::TerminalOutputEnd::Pty(
         pty_pipe41::PtyOutputEnd::Eof,
     ));
     gate.started.recv_timeout(Duration::from_secs(5)).unwrap();
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .exited
         .store(true, Ordering::Release);
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .output_end
         .set(terminal41::TerminalOutputEnd::Pty(
@@ -428,7 +429,7 @@ fn last_child_exit_waits_for_recording_drain_before_closing_window() {
     let result = finished.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(result.end.is_complete());
     super::settle_close_recording(&mut host, &result, &result.summary_message());
-    assert!(host.session.tabs.is_empty());
+    assert!(host.input.endpoints.is_empty());
     assert!(host.session.should_exit);
     assert!(events.try_iter().any(|event| matches!(
         event,
@@ -440,19 +441,16 @@ fn last_child_exit_waits_for_recording_drain_before_closing_window() {
 fn last_child_exit_is_deferred_during_pending_tab_launch_and_departure() {
     let (mut host, _events) = headless_host();
     let id = ViewId(1);
-    let (ep, pty, worker) =
-        super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
-    let tab = tab_from_pty(id, &ep, pty, worker);
-    host.input.endpoints.insert(id, ep);
-    host.install_test_tabs(vec![tab]);
+    let pane = super::test_support::test_running_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    host.install_test_tabs(vec![pane]);
 
     // Simulate an in-flight tab departure from this window.
     host.session.pending_departures = 1;
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .exited
         .store(true, Ordering::Release);
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .output_end
         .set(terminal41::TerminalOutputEnd::Pty(
@@ -462,9 +460,9 @@ fn last_child_exit_is_deferred_during_pending_tab_launch_and_departure() {
 
     host.drain_child_exit_notifications();
     assert!(!host.session.should_exit);
-    assert_eq!(host.session.tabs.len(), 1);
+    assert_eq!(host.input.endpoints.len(), 1);
     assert!(
-        !host.session.tabs[0]
+        !host.input.endpoints[&id]
             .route
             .reported_exit
             .load(Ordering::Acquire)
@@ -482,9 +480,9 @@ fn last_child_exit_is_deferred_during_pending_tab_launch_and_departure() {
     );
     host.finish_tab_departure();
     assert!(!host.session.should_exit);
-    assert_eq!(host.session.tabs.len(), 1);
+    assert_eq!(host.input.endpoints.len(), 1);
     assert!(
-        !host.session.tabs[0]
+        !host.input.endpoints[&id]
             .route
             .reported_exit
             .load(Ordering::Acquire)
@@ -494,13 +492,11 @@ fn last_child_exit_is_deferred_during_pending_tab_launch_and_departure() {
     // replacement stays open.
     let _queued = host.session.tab_launches.take_queued_launch().unwrap();
     let replacement = ViewId(2);
-    let (ep2, pty2, worker2) =
+    let tab2 =
         super::test_support::test_running_pty(replacement, TestTerm::new_80x24().inner, "exec cat");
-    let tab2 = tab_from_pty(replacement, &ep2, pty2, worker2);
     host.install_new_tab(
         crate::session::Session {
-            tab: tab2,
-            endpoint: ep2,
+            pane: tab2,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
@@ -509,18 +505,16 @@ fn last_child_exit_is_deferred_during_pending_tab_launch_and_departure() {
         super::TabLaunchTarget::NewTab(super::NewTabPlacement::End),
     );
     assert!(!host.session.should_exit);
-    assert_eq!(host.session.tabs.len(), 1);
-    assert_eq!(host.session.tabs[0].id, replacement);
+    assert_eq!(host.input.endpoints.len(), 1);
+    assert!(host.input.endpoints.contains_key(&replacement));
 }
 
 #[test]
 fn child_exit_is_deferred_during_close_confirmation_and_quit_review() {
     let (mut host, _events) = headless_host();
     let [first, second] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
-    host.input.endpoints.insert(first, e1);
-    host.input.endpoints.insert(second, e2);
+    let (t1, _r1) = test_tab_pty(first, "exec cat");
+    let (t2, _r2) = test_tab_pty(second, "exec cat");
     host.install_test_tabs(vec![t1, t2]);
 
     // Start close-window confirmation while both tabs are alive.
@@ -529,7 +523,7 @@ fn child_exit_is_deferred_during_close_confirmation_and_quit_review() {
 
     // Now both children exit while confirmation is open. The first closes, and
     // the last remaining tab's exit stays deferred until confirmation ends.
-    for tab in &host.session.tabs {
+    for tab in host.input.endpoints.values() {
         tab.route.exited.store(true, Ordering::Release);
         tab.route
             .output_end
@@ -540,13 +534,9 @@ fn child_exit_is_deferred_during_close_confirmation_and_quit_review() {
     }
     host.drain_child_exit_notifications();
     assert!(!host.session.should_exit);
-    assert_eq!(host.session.tabs.len(), 1);
-    assert!(
-        !host.session.tabs[0]
-            .route
-            .reported_exit
-            .load(Ordering::Acquire)
-    );
+    assert_eq!(host.input.endpoints.len(), 1);
+    let survivor = host.input.endpoints.values().next().unwrap();
+    assert!(!survivor.route.reported_exit.load(Ordering::Acquire));
 
     // Canceling the confirmation re-drains the deferred exit and closes the
     // window instead of stranding the exited shell.
@@ -585,10 +575,8 @@ fn canceling_last_split_tab_close_confirmation_restores_input_and_child_exit() {
     let (mut host, _events) = headless_host();
     let [pane_a, pane_b] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(10);
-    let (t1, e1, _r1) = test_tab_pty(pane_a, "exec cat");
-    let (mut t2, e2, _r2) = test_tab_pty(pane_b, "exec cat");
-    host.input.endpoints.insert(pane_a, e1);
-    host.input.endpoints.insert(pane_b, e2);
+    let (t1, _r1) = test_tab_pty(pane_a, "exec cat");
+    let (mut t2, _r2) = test_tab_pty(pane_b, "exec cat");
     host.install_test_tabs_with_ids(vec![(tab_id, t1)]);
     assert!(
         host.session
@@ -596,7 +584,7 @@ fn canceling_last_split_tab_close_confirmation_restores_input_and_child_exit() {
             .split_pane(pane_a, SplitAxis::Horizontal, pane_b)
     );
     t2.bind_presentation_owner();
-    host.session.tabs.push(t2);
+    host.input.endpoints.insert(pane_b, t2);
     host.sync_input_state();
     host.sync_active_input_tab();
 
@@ -613,7 +601,7 @@ fn canceling_last_split_tab_close_confirmation_restores_input_and_child_exit() {
     assert!(host.input.active_tab.is_some());
     assert!(!host.session.close.blocks_child_exit());
 
-    for tab in &host.session.tabs {
+    for tab in host.input.endpoints.values() {
         tab.route.exited.store(true, Ordering::Release);
         tab.route
             .output_end
@@ -631,15 +619,14 @@ fn ordinary_unpresented_window_still_consumes_child_exit() {
     let (mut host, _events) = headless_host();
     host.startup.launch_presented = false;
     let id = ViewId(1);
-    let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
-    host.input.endpoints.insert(id, endpoint);
+    let (tab, _reader) = test_tab_pty(id, "exec cat");
     host.install_test_tabs(vec![tab]);
 
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .exited
         .store(true, Ordering::Release);
-    host.session.tabs[0]
+    host.input.endpoints[&id]
         .route
         .output_end
         .set(terminal41::TerminalOutputEnd::Pty(
@@ -656,11 +643,10 @@ fn previous_presenter_cannot_commit_onto_moved_or_detached_pane() {
     let (mut target, _) = headless_host();
     let id = ViewId(1);
     let tab_id = TabId(20);
-    let (tab, endpoint, _reader) = test_tab_pty(id, "exec cat");
+    let (tab, _reader) = test_tab_pty(id, "exec cat");
     let route = tab.route.clone();
-    source.input.endpoints.insert(id, endpoint);
     source.install_test_tabs_with_ids(vec![(tab_id, tab)]);
-    let old_owner = source.session.tabs[0].presentation_owner;
+    let old_owner = source.input.endpoints[&id].presentation_owner;
 
     let mut term = TestTerm::new_80x24();
     let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -691,8 +677,8 @@ fn previous_presenter_cannot_commit_onto_moved_or_detached_pane() {
     assert_eq!(route.presented_scene().unwrap().snapshot.generation, 1);
 
     // Attaching to target mints a distinct presentation owner.
-    assert!(target.attach_moved_tab_sync(detached.group, detached.endpoints, None, None));
-    let target_owner = target.session.tabs[0].presentation_owner;
+    assert!(target.attach_moved_tab_sync(detached.group, None, None));
+    let target_owner = target.input.endpoints[&id].presentation_owner;
     assert_ne!(old_owner, target_owner);
     assert!(route.commit_presentation_if_owner(target_owner, scene_with_gen(3), None));
     assert_eq!(route.presented_scene().unwrap().snapshot.generation, 3);
@@ -708,8 +694,8 @@ fn previous_presenter_cannot_commit_onto_moved_or_detached_pane() {
     // Reattaching back to the original source window mints a new owner, so a
     // frame prepared by source before detachment is still rejected.
     let returned = target.detach_tab_for_move(tab_id).unwrap();
-    assert!(source.attach_moved_tab_sync(returned.group, returned.endpoints, None, None));
-    let reattached_owner = source.session.tabs[0].presentation_owner;
+    assert!(source.attach_moved_tab_sync(returned.group, None, None));
+    let reattached_owner = source.input.endpoints[&id].presentation_owner;
     assert_ne!(reattached_owner, old_owner);
     assert_ne!(reattached_owner, target_owner);
     assert!(!route.commit_presentation_if_owner(old_owner, scene_with_gen(5), None));
@@ -723,10 +709,8 @@ fn previous_presenter_cannot_commit_onto_moved_or_detached_pane() {
 fn gpu_scene_sync_never_bleeds_previous_pane_script_display() {
     let (mut host, _events) = headless_host();
     let [first, second] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(first, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(second, "exec cat");
-    host.input.endpoints.insert(first, e1);
-    host.input.endpoints.insert(second, e2);
+    let (t1, _r1) = test_tab_pty(first, "exec cat");
+    let (t2, _r2) = test_tab_pty(second, "exec cat");
     host.install_test_tabs(vec![t1, t2]);
 
     // Seed script display owned by `first`.
@@ -767,23 +751,22 @@ fn gpu_scene_sync_never_bleeds_previous_pane_script_display() {
 fn entering_gpu_view_refreshes_foreground_metadata_so_title_clear_wakes_host() {
     let (mut host, _events) = headless_host();
     let id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(id, "exec cat");
+    let (tab, _reader) = test_tab_pty(id, "exec cat");
     let route = tab.route.clone();
-    host.input.endpoints.insert(id, ep);
     host.install_test_tabs(vec![tab]);
 
     let (mut publisher, snap_output) =
-        terminal41::terminal_snapshot_buffer(&mut host.session.tabs[0].terminal.lock());
-    *host.session.tabs[0].snapshot_output.lock() = snap_output;
+        terminal41::terminal_snapshot_buffer(&mut host.input.endpoints[&id].terminal.lock());
+    *host.input.endpoints[&id].snapshot_output.lock() = snap_output;
     let mut processor = TerminalProcessor::new();
 
     // Terminal sets a title during software mode (gpu_wake == None).
     {
-        let mut terminal = host.session.tabs[0].terminal.lock();
+        let mut terminal = host.input.endpoints[&id].terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b]0;Startup Title\x07");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
     }
-    route.notify_published_snapshot(&host.session.tabs[0].snapshot_output);
+    route.notify_published_snapshot(&host.input.endpoints[&id].snapshot_output);
     host.session.host_wake.take_request();
 
     // Switching the route into GPU mode must seed ActiveMetadata from the
@@ -794,18 +777,18 @@ fn entering_gpu_view_refreshes_foreground_metadata_so_title_clear_wakes_host() {
             host_wake: host.session.host_wake.clone(),
             gpu_wake: Some(gpu_wake.clone()),
         },
-        &host.session.tabs[0].snapshot_output,
+        &host.input.endpoints[&id].snapshot_output,
     );
     host.session.host_wake.take_request();
 
     // Clearing the title back to empty immediately after GPU activation must
     // still wake host_wake so the native title updates.
     {
-        let mut terminal = host.session.tabs[0].terminal.lock();
+        let mut terminal = host.input.endpoints[&id].terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b]0;\x07");
         terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
     }
-    route.notify_published_snapshot(&host.session.tabs[0].snapshot_output);
+    route.notify_published_snapshot(&host.input.endpoints[&id].snapshot_output);
     assert!(host.session.host_wake.take_redraw());
     assert!(gpu_wake.take_redraw());
 }
@@ -814,8 +797,7 @@ fn entering_gpu_view_refreshes_foreground_metadata_so_title_clear_wakes_host() {
 fn queued_resizes_coalesce_to_latest_dimensions_on_flush() {
     let (mut host, _events) = headless_host();
     let id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(id, "exec cat");
-    host.input.endpoints.insert(id, ep);
+    let (tab, _reader) = test_tab_pty(id, "exec cat");
     host.install_test_tabs(vec![tab]);
     let epoch_before = host.session.window_resize_epoch;
 
@@ -828,8 +810,8 @@ fn queued_resizes_coalesce_to_latest_dimensions_on_flush() {
     assert_eq!(host.session.window_resize_epoch, epoch_before + 1);
     assert_eq!(host.metrics.window_size, (800, 480));
     let expected = host.current_window_grid_size().unwrap();
-    assert_eq!(host.session.tabs[0].synced_grid, Some(expected));
-    let geometry = crate::session::pty_geometry(&host.session.tabs[0].terminal.lock());
+    assert_eq!(host.input.endpoints[&id].synced_grid, Some(expected));
+    let geometry = crate::session::pty_geometry(&host.input.endpoints[&id].terminal.lock());
     assert_eq!((geometry.cols, geometry.rows), expected);
 }
 
@@ -837,21 +819,20 @@ fn queued_resizes_coalesce_to_latest_dimensions_on_flush() {
 fn host_resize_grid_is_preserved_across_unchanged_reconciles() {
     let (mut host, _events) = headless_host();
     let id = ViewId(1);
-    let (tab, ep, _reader) = test_tab_pty(id, "exec cat");
-    host.input.endpoints.insert(id, ep);
+    let (tab, _reader) = test_tab_pty(id, "exec cat");
     host.install_test_tabs(vec![tab]);
 
     // Simulate a terminal application requesting a new grid via host_resize
     // before the compositor acknowledges the outer window resize.
     let (old_w, old_h) = host.metrics.window_size;
-    host.session.tabs[0].terminal.lock().resize(132, 43);
+    host.input.endpoints[&id].terminal.lock().resize(132, 43);
 
     // Reconciling at the unchanged window epoch or receiving a duplicate
     // Resized event with the old dimensions must not clobber the requested
     // grid.
     host.reconcile_active_tab_grid();
     host.handle_resize(PhysicalSize::new(old_w, old_h));
-    let geometry = crate::session::pty_geometry(&host.session.tabs[0].terminal.lock());
+    let geometry = crate::session::pty_geometry(&host.input.endpoints[&id].terminal.lock());
     assert_eq!((geometry.cols, geometry.rows), (132, 43));
 }
 
@@ -859,11 +840,9 @@ fn host_resize_grid_is_preserved_across_unchanged_reconciles() {
 fn resize_does_not_lock_background_tab_terminals() {
     let (mut host, _events) = headless_host();
     let [active, background] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(active, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(background, "exec cat");
+    let (t1, _r1) = test_tab_pty(active, "exec cat");
+    let (t2, _r2) = test_tab_pty(background, "exec cat");
     let bg_terminal = t2.terminal.clone();
-    host.input.endpoints.insert(active, e1);
-    host.input.endpoints.insert(background, e2);
     host.install_test_tabs(vec![t1, t2]);
     host.activate_pane_sync(active);
 
@@ -879,17 +858,15 @@ fn divider_drag_coalesces_terminal_reconcile_until_flush() {
     let (mut host, _events) = headless_host();
     let [left, right] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(40);
-    let (t1, e1, _r1) = test_tab_pty(left, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(right, "exec cat");
+    let (t1, _r1) = test_tab_pty(left, "exec cat");
+    let (t2, _r2) = test_tab_pty(right, "exec cat");
     let left_term = t1.terminal.clone();
     let right_term = t2.terminal.clone();
-    host.input.endpoints.insert(left, e1);
     host.install_test_tabs_with_ids(vec![(tab_id, t1)]);
     let focus = host.begin_tab_focus();
     host.install_new_tab(
         crate::session::Session {
-            tab: t2,
-            endpoint: e2,
+            pane: t2,
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
@@ -988,11 +965,10 @@ fn detaching_unpresented_transfer_resumes_child_exits_for_surviving_tabs() {
     host.startup.launch_presented = false;
     let [moved_id, other_id] = [ViewId(1), ViewId(2)];
     let [moved_tab, other_tab] = [TabId(10), TabId(20)];
-    let (t1, e1, _r1) = test_tab_pty(moved_id, "exec cat");
-    let (mut t2, e2, _r2) = test_tab_pty(other_id, "exec cat");
+    let (t1, _r1) = test_tab_pty(moved_id, "exec cat");
+    let (mut t2, _r2) = test_tab_pty(other_id, "exec cat");
     assert!(host.attach_moved_tab_sync(
         crate::session::TabGroup::single(moved_tab, t1),
-        vec![(moved_id, e1)],
         None,
         None,
     ));
@@ -1008,13 +984,12 @@ fn detaching_unpresented_transfer_resumes_child_exits_for_surviving_tabs() {
         ))
         .unwrap();
     t2.bind_presentation_owner();
-    host.session.tabs.push(t2);
     host.session
         .splits
         .add_single_tab(other_tab, other_id, None);
-    host.input.endpoints.insert(other_id, e2);
+    host.input.endpoints.insert(other_id, t2);
     host.drain_child_exit_notifications();
-    assert_eq!(host.session.tabs.len(), 2);
+    assert_eq!(host.input.endpoints.len(), 2);
 
     // Detaching the uncommitted transfer clears the transfer wait and drains
     // the surviving tab's pending exit.
@@ -1039,10 +1014,8 @@ fn closing_last_split_tab_with_pending_launch_still_confirms_and_keeps_launch() 
     host.session.tab_launches.pause_spawns = true;
     let [pane_a, pane_b] = [ViewId(1), ViewId(2)];
     let tab_id = TabId(10);
-    let (t1, e1, _r1) = test_tab_pty(pane_a, "exec cat");
-    let (mut t2, e2, _r2) = test_tab_pty(pane_b, "exec cat");
-    host.input.endpoints.insert(pane_a, e1);
-    host.input.endpoints.insert(pane_b, e2);
+    let (t1, _r1) = test_tab_pty(pane_a, "exec cat");
+    let (mut t2, _r2) = test_tab_pty(pane_b, "exec cat");
     host.install_test_tabs_with_ids(vec![(tab_id, t1)]);
     assert!(
         host.session
@@ -1050,7 +1023,7 @@ fn closing_last_split_tab_with_pending_launch_still_confirms_and_keeps_launch() 
             .split_pane(pane_a, SplitAxis::Horizontal, pane_b)
     );
     t2.bind_presentation_owner();
-    host.session.tabs.push(t2);
+    host.input.endpoints.insert(pane_b, t2);
     host.sync_input_state();
     host.sync_active_input_tab();
 
@@ -1063,7 +1036,7 @@ fn closing_last_split_tab_with_pending_launch_still_confirms_and_keeps_launch() 
     super::events::request_close_tab(&mut host, tab_id);
     assert!(host.session.close.blocks_child_exit());
     assert!(!host.can_advance_tab_launches());
-    assert_eq!(host.session.tabs.len(), 2);
+    assert_eq!(host.input.endpoints.len(), 2);
     assert_eq!(
         host.render
             .input_state
@@ -1081,21 +1054,20 @@ fn closing_last_split_tab_with_pending_launch_still_confirms_and_keeps_launch() 
     // re-prompting or closing the new tab.
     let replacement = ViewId(3);
     let replacement_tab = TabId(20);
-    let (t3, e3, _r3) = test_tab_pty(replacement, "exec cat");
+    let (t3, _r3) = test_tab_pty(replacement, "exec cat");
     assert!(host.attach_moved_tab_sync(
         crate::session::TabGroup::single(replacement_tab, t3),
-        vec![(replacement, e3)],
         None,
         None,
     ));
-    assert_eq!(host.session.tabs.len(), 3);
+    assert_eq!(host.input.endpoints.len(), 3);
 
     host.confirm_window_close(&[pane_a, pane_b]);
     assert!(!host.session.close.blocks_child_exit());
     assert!(!host.session.should_exit);
     assert_eq!(host.session.splits.tab_ids(), vec![replacement_tab]);
-    assert_eq!(host.session.tabs.len(), 1);
-    assert_eq!(host.session.tabs[0].id, replacement);
+    assert_eq!(host.input.endpoints.len(), 1);
+    assert!(host.input.endpoints.contains_key(&replacement));
     assert!(host.session.tab_launches.has_pending());
 }
 
@@ -1103,18 +1075,14 @@ fn closing_last_split_tab_with_pending_launch_still_confirms_and_keeps_launch() 
 fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
     let (mut host, _events) = headless_host();
     let [t1_id, t2_id, t3_id, t4_id] = [ViewId(1), ViewId(2), ViewId(3), ViewId(4)];
-    let (t1, e1, _r1) = test_tab_pty(t1_id, "exec cat");
-    let (t2, e2, _r2) = test_tab_pty(t2_id, "exec cat");
-    let (t3, e3, _r3) = test_tab_pty(t3_id, "exec cat");
-    let (t4, e4, _r4) = test_tab_pty(t4_id, "exec cat");
+    let (t1, _r1) = test_tab_pty(t1_id, "exec cat");
+    let (t2, _r2) = test_tab_pty(t2_id, "exec cat");
+    let (t3, _r3) = test_tab_pty(t3_id, "exec cat");
+    let (t4, _r4) = test_tab_pty(t4_id, "exec cat");
     for tab in [&t1, &t2, &t3, &t4] {
         TerminalProcessor::new().process_bytes(&mut tab.terminal.lock(), b"\x1b[?1000h\x1b[>1s");
         assert!(tab.terminal.lock().pane().modes.reports_shift_mouse());
     }
-    host.input.endpoints.insert(t1_id, e1);
-    host.input.endpoints.insert(t2_id, e2);
-    host.input.endpoints.insert(t3_id, e3);
-    host.input.endpoints.insert(t4_id, e4);
     host.install_test_tabs(vec![t1, t2, t3, t4]);
 
     let mut next = host.session.config.clone();
@@ -1126,7 +1094,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
     // Permission revocations apply immediately to every tab (including
     // background tabs), while full terminal settings update the visible tab
     // immediately and batch background tabs.
-    for tab in &host.session.tabs {
+    for tab in host.input.endpoints.values() {
         assert_eq!(
             tab.terminal
                 .lock()
@@ -1138,7 +1106,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
         );
     }
     assert!(
-        !host.session.tabs[0]
+        !host.input.endpoints[&t1_id]
             .terminal
             .lock()
             .pane()
@@ -1146,7 +1114,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
             .reports_shift_mouse()
     );
     assert!(
-        host.session.tabs[1]
+        host.input.endpoints[&t2_id]
             .terminal
             .lock()
             .pane()
@@ -1162,7 +1130,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
     assert_eq!(host.session.pending_config_tabs.len(), 1);
     assert!(host.session.host_wake.redraw_requested());
     assert!(
-        !host.session.tabs[1]
+        !host.input.endpoints[&t2_id]
             .terminal
             .lock()
             .pane()
@@ -1170,7 +1138,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
             .reports_shift_mouse()
     );
     assert!(
-        !host.session.tabs[2]
+        !host.input.endpoints[&t3_id]
             .terminal
             .lock()
             .pane()
@@ -1178,7 +1146,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
             .reports_shift_mouse()
     );
     assert!(
-        host.session.tabs[3]
+        host.input.endpoints[&t4_id]
             .terminal
             .lock()
             .pane()
@@ -1190,7 +1158,7 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
     host.activate_pane_sync(t4_id);
     assert!(host.session.pending_config_tabs.is_empty());
     assert!(
-        !host.session.tabs[3]
+        !host.input.endpoints[&t4_id]
             .terminal
             .lock()
             .pane()
@@ -1203,15 +1171,12 @@ fn config_reload_applies_visible_tab_immediately_and_batches_background_tabs() {
 fn unapproved_scrollback_reduction_after_approved_reload_preserves_background_rows() {
     let (mut host, _events) = headless_host();
     let [active_id, bg_id] = [ViewId(1), ViewId(2)];
-    let (t1, e1, _r1) = test_tab_pty(active_id, "exec cat");
+    let (t1, _r1) = test_tab_pty(active_id, "exec cat");
     let mut bg_term = TestTerm::new(40, 10, 100, 16, 8);
     for i in 0..40 {
         bg_term.process(format!("scrollback line {i:02}\r\n").as_bytes());
     }
-    let (e2, p2, _r2) = ready_echo_pty(bg_id, bg_term.inner);
-    let t2 = tab_from_pty(bg_id, &e2, p2, Default::default());
-    host.input.endpoints.insert(active_id, e1);
-    host.input.endpoints.insert(bg_id, e2);
+    let (t2, _r2) = ready_echo_pty(bg_id, bg_term.inner);
     host.install_test_tabs(vec![t1, t2]);
 
     // First reload approves trimming scrollback down to 20 lines; background
@@ -1232,6 +1197,9 @@ fn unapproved_scrollback_reduction_after_approved_reload_preserves_background_ro
 
     // The background tab may trim to the previously approved 20 lines, but must
     // NOT discard scrollback down to the unapproved 5-line limit.
-    let scrolled = host.session.tabs[1].terminal.lock().scroll_viewport_up(100);
+    let scrolled = host.input.endpoints[&bg_id]
+        .terminal
+        .lock()
+        .scroll_viewport_up(100);
     assert_eq!(scrolled, 20);
 }

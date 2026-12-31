@@ -3,11 +3,11 @@ use font41::FontSystem;
 use terminal41::Terminal;
 use terminal41::settings::RuntimeSettings;
 
-use crate::session::Tab;
 use crate::session::pty_geometry;
+use crate::window_host::PaneSession;
 
 pub(crate) fn resize_tab_to_grid(
-    tab: &Tab,
+    tab: &PaneSession,
     cols: u32,
     rows: u32,
     fonts: &FontSystem,
@@ -18,7 +18,7 @@ pub(crate) fn resize_tab_to_grid(
 }
 
 pub(crate) fn update_terminal_cell_dimensions(
-    tab: &Tab,
+    tab: &PaneSession,
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
@@ -27,20 +27,20 @@ pub(crate) fn update_terminal_cell_dimensions(
 }
 
 fn finish_tab_resize(
-    tab: &Tab,
+    tab: &PaneSession,
     terminal: &mut Terminal,
 ) {
     if let Err(error) = tab.pty.resize_to(pty_geometry(terminal)) {
         warn!("could not resize PTY for tab {}: {error}", tab.id.0);
-        tab.terminal_thread.wake.notify_one();
+        tab.wake_terminal();
         return;
     }
     terminal.queue_resize_report();
-    tab.terminal_thread.wake.notify_one();
+    tab.wake_terminal();
 }
 
 pub(crate) fn retry_tab_pty_size(
-    tab: &Tab,
+    tab: &PaneSession,
     fonts: &FontSystem,
 ) {
     let mut terminal = tab.terminal.lock();
@@ -49,23 +49,23 @@ pub(crate) fn retry_tab_pty_size(
 }
 
 fn handle_sync_outcome(
-    tab: &Tab,
+    tab: &PaneSession,
     outcome: view41::ViewSyncOutcome,
 ) {
     match outcome {
         view41::ViewSyncOutcome::Unchanged => {}
         view41::ViewSyncOutcome::Resized => {
-            tab.terminal_thread.wake.notify_one();
+            tab.wake_terminal();
         }
         view41::ViewSyncOutcome::ResizeFailed(error) => {
             warn!("could not resize PTY for tab {}: {error}", tab.id.0);
-            tab.terminal_thread.wake.notify_one();
+            tab.wake_terminal();
         }
     }
 }
 
 pub(crate) fn apply_tab_settings(
-    tab: &Tab,
+    tab: &PaneSession,
     config: &Config,
     allow_scrollback_trim: bool,
 ) {
@@ -74,7 +74,7 @@ pub(crate) fn apply_tab_settings(
 }
 
 pub(crate) fn apply_tab_permissions(
-    tab: &Tab,
+    tab: &PaneSession,
     config: &Config,
     is_split: bool,
 ) {
@@ -84,7 +84,7 @@ pub(crate) fn apply_tab_permissions(
 }
 
 pub(crate) fn apply_tab_settings_for_pane(
-    tab: &Tab,
+    tab: &PaneSession,
     config: &Config,
     approved_trim_limit: Option<u32>,
     is_split: bool,
@@ -101,7 +101,7 @@ pub(crate) fn apply_tab_settings_for_pane(
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {
-        tab.terminal_thread.wake.notify_one();
+        tab.wake_terminal();
     }
 }
 
@@ -163,7 +163,7 @@ mod tests {
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
 
-    use super::Tab;
+    use super::PaneSession;
     use super::resize_tab_to_grid;
     use crate::window_host::ViewId;
 
@@ -171,7 +171,7 @@ mod tests {
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {
         let terminal_thread = Arc::new(TerminalThread::new());
         let id = ViewId(0);
-        let (pty, mut writer, reader) = Pty::spawn_with_options(
+        let (pty, writer, reader) = Pty::spawn_with_options(
             id,
             TEST_GEOMETRY,
             PtyLaunchOptions {
@@ -192,18 +192,21 @@ mod tests {
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, snapshot_output) = terminal_snapshot_buffer(&mut terminal);
-        let tab = Tab::new(
+        let mut tab = PaneSession::new(
             id,
             Arc::new(Mutex::new(terminal)),
             Arc::new(Mutex::new(snapshot_output)),
             terminal_thread,
             pty,
+            writer,
             None,
+            crate::output_recording::RecorderControl::new(),
+            Default::default(),
             Arc::new(crate::session::SessionRoute::new(Arc::default(), false)),
         );
         let (effects_tx, effects_rx) = mpsc::channel();
         let (output_tx, output_rx) = mpsc::channel();
-        tab.terminal_thread
+        tab.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "resize-test".into(),
                 terminal: tab.terminal.clone(),
@@ -257,7 +260,7 @@ mod tests {
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;29;100;522;900t"
         );
-        writer.write(b"\n").unwrap();
+        tab.writer.write(b"\n").unwrap();
         let mut output = Vec::new();
         while !output
             .windows(b"29 100\r\n".len())

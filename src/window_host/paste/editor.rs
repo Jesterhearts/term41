@@ -4,7 +4,7 @@ use winit::keyboard::ModifiersState;
 
 use super::PendingPasteInput;
 use super::show_paste_cancellation;
-use crate::window_host::InputEndpoint;
+use crate::window_host::PaneSession;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::EDITOR_PASTE_UNAVAILABLE;
@@ -68,7 +68,7 @@ pub(in crate::window_host) enum DeferredEditorAction {
 }
 
 pub(in crate::window_host) fn pending_editor_actions(
-    endpoint: &mut InputEndpoint
+    endpoint: &mut PaneSession
 ) -> Option<&mut Vec<DeferredEditorAction>> {
     let pending = endpoint.pending_local_paste.as_mut()?;
     match &mut pending.input {

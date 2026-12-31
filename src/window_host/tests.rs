@@ -180,11 +180,11 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     let (mut host, _messages) = headless_host();
     let first = crate::session::next_view_id();
     let second = crate::session::next_view_id();
-    let (first_tab, mut first_endpoint, _first_reader) = test_tab_pty(first, "exec cat");
-    let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
+    let (mut first_tab, _first_reader) = test_tab_pty(first, "exec cat");
+    let (second_tab, _second_reader) = test_tab_pty(second, "exec cat");
     let dir = tempfile::tempdir().unwrap();
-    first_endpoint.launch.directory = Some(dir.path().to_owned());
-    first_endpoint.launch.environment = Some(
+    first_tab.launch.directory = Some(dir.path().to_owned());
+    first_tab.launch.environment = Some(
         vec![
             ("SHELL".into(), "/bin/sh".into()),
             ("HOME".into(), dir.path().as_os_str().to_owned()),
@@ -192,7 +192,7 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         ]
         .into(),
     );
-    let recorder = second_endpoint.recorder.clone();
+    let recorder = second_tab.recorder.clone();
     let (finished, result) = mpsc::channel();
     let path = dir.path().join("recordings").join("second.rec");
     recorder
@@ -201,8 +201,6 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         })
         .unwrap();
     recorder.write_chunk(b"before the close request");
-    host.input.endpoints.insert(first, first_endpoint);
-    host.input.endpoints.insert(second, second_endpoint);
     host.install_test_tabs(vec![first_tab, second_tab]);
     host.handle_window_event(
         WindowEvent::Resized(winit::dpi::PhysicalSize::new(800, 600)),
@@ -342,7 +340,7 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     term.update_search(view::SearchAction::Open);
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
@@ -370,41 +368,21 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
 #[cfg(unix)]
 #[test]
 fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
-    use crate::renderer::test_support::tab_from_pty;
-
     let (mut host, _) = headless_host();
     let original = ViewId(1);
     let newly_attached = ViewId(2);
     let original_tab = TabId(10);
     let attached_tab = TabId(20);
     let term = || TestTerm::new_80x24().inner;
-    let (original_endpoint, original_pty, _original_reader) =
-        test_pty(original, term(), "exec cat");
-    let (attached_endpoint, attached_pty, _attached_reader) =
-        test_pty(newly_attached, term(), "exec cat");
-    let t1 = tab_from_pty(
-        original,
-        &original_endpoint,
-        original_pty,
-        Default::default(),
-    );
-    let t2 = tab_from_pty(
-        newly_attached,
-        &attached_endpoint,
-        attached_pty,
-        Default::default(),
-    );
-    host.input.endpoints.insert(original, original_endpoint);
-    host.input
-        .endpoints
-        .insert(newly_attached, attached_endpoint);
+    let (t1, _original_reader) = test_pty(original, term(), "exec cat");
+    let (t2, _attached_reader) = test_pty(newly_attached, term(), "exec cat");
     host.install_test_tabs_with_ids(vec![(original_tab, t1), (attached_tab, t2)]);
     host.activate_pane_sync(newly_attached);
     host.input.active_tab = Some(newly_attached);
     host.input.closing_tabs.insert(original);
     super::recording::finalize_recordings_before_close(&mut host, vec![original]);
-    assert_eq!(host.session.tabs.len(), 1);
-    assert_eq!(host.session.tabs[0].id, newly_attached);
+    assert_eq!(host.input.endpoints.len(), 1);
+    assert!(host.input.endpoints.contains_key(&newly_attached));
     assert_eq!(host.input.active_tab, Some(newly_attached));
     assert!(host.modals.confirmation.is_none());
 }
@@ -420,7 +398,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use crate::app_events::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecorderControl;
-    use crate::renderer::test_support::tab_from_pty;
 
     let timeout = Duration::from_secs(5);
     for (close_others, keeper_exits, late_arrives) in [
@@ -437,17 +414,16 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         let keep_tab = TabId(20);
         let late_tab = TabId(30);
         let worker = Arc::new(terminal41::TerminalThread::new());
-        let (mut endpoint, pty, mut output) = test_pty_with_wakeup(
+        let (mut closing_pane, mut output) = test_pty_with_worker(
             closing,
             TestTerm::new_80x24().inner,
             "stty -echo; printf tail; read line",
-            worker.wake.clone(),
+            worker.clone(),
         );
-        endpoint.terminal_worker = Arc::downgrade(&worker);
-        let terminal = endpoint.terminal.clone();
+        let terminal = closing_pane.terminal.clone();
         let (publisher, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal.lock());
-        endpoint.snapshot_output = Arc::new(snapshots.into());
-        let recorder = endpoint.recorder.clone();
+        closing_pane.snapshot_output = Arc::new(snapshots.into());
+        let recorder = closing_pane.recorder.clone();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recordings/closing.rec");
         let prepared = RecorderControl::prepare(path.clone()).unwrap();
@@ -459,7 +435,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             .unwrap();
 
         let keeper_terminal = TestTerm::new_80x24().inner;
-        let (keeper, keep_pty, mut keep_output) = if keeper_exits {
+        let (keeper, mut keep_output) = if keeper_exits {
             test_pty(
                 keep,
                 keeper_terminal,
@@ -477,14 +453,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 |_| {},
             )
             .unwrap();
-        let closing_session_tab = tab_from_pty(closing, &endpoint, pty, worker.clone());
-        let keep_session_tab = tab_from_pty(keep, &keeper, keep_pty, Default::default());
-        host.input.endpoints.insert(closing, endpoint);
-        host.input.endpoints.insert(keep, keeper);
-        host.install_test_tabs_with_ids(vec![
-            (closing_tab, closing_session_tab),
-            (keep_tab, keep_session_tab),
-        ]);
+        host.install_test_tabs_with_ids(vec![(closing_tab, closing_pane), (keep_tab, keeper)]);
         host.activate_pane_sync(keep);
         host.input.active_tab = Some(keep);
 
@@ -532,12 +501,9 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         }
 
         let late_output = if late_arrives {
-            let (attached, late_pty, late_output) =
-                ready_echo_pty(late, TestTerm::new_80x24().inner);
-            let late_session_tab = tab_from_pty(late, &attached, late_pty, Default::default());
+            let (attached, late_output) = ready_echo_pty(late, TestTerm::new_80x24().inner);
             host.attach_moved_tab_sync(
-                crate::session::TabGroup::single(late_tab, late_session_tab),
-                vec![(late, attached)],
+                crate::session::TabGroup::single(late_tab, attached),
                 None,
                 None,
             );
@@ -622,7 +588,7 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.pane().clipboard.set(ClipboardKind::Clipboard, "paste");
     term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
@@ -708,7 +674,7 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
         if mouse_reporting {
             term.process(b"\x1b[?1003h\x1b[?1006h");
         }
-        let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
@@ -749,7 +715,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
     term.process(b"\x1b]133;A\x07$ next");
     term.set_viewport_offset(u32::MAX);
-    let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     host.session.splits.add_single_tab(tab_bar_id, tab, None);
@@ -826,7 +792,7 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     let id = ViewId(1);
     let mut terminal = TestTerm::new_80x24();
     terminal.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(id, terminal.inner);
+    let (endpoint, mut reader) = ready_echo_pty(id, terminal.inner);
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
@@ -863,7 +829,7 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     let id = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
@@ -905,7 +871,7 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     term.pane()
         .clipboard
         .set(ClipboardKind::Primary, "primary text");
-    let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     host.session.splits.add_single_tab(TabId(1), tab, None);
@@ -1036,10 +1002,9 @@ fn recording_confirmation_cannot_start_on_the_replacement_tab() {
     let (mut host, _) = headless_host();
     let original = ViewId(1);
     let replacement = ViewId(2);
-    let (endpoint, _original_pty, _original_reader) =
-        test_pty(original, TestTerm::new_80x24().inner, "exec cat");
+    let (endpoint, _original_reader) = test_pty(original, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(original, endpoint);
-    let (endpoint, _pty, _reader) = test_pty(replacement, TestTerm::new_80x24().inner, "exec cat");
+    let (endpoint, _reader) = test_pty(replacement, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(replacement, endpoint);
     host.input.active_tab = Some(original);
     show_recording_start_popup(&mut host, original, "original.rec".into());
@@ -1083,10 +1048,10 @@ fn history_mutation_removes_selected_completions_from_every_tab() {
             .collect(),
         ..Default::default()
     };
-    let mut ptys = Vec::new();
+    let mut readers = Vec::new();
     for id in [ViewId(1), ViewId(2)] {
-        let (mut endpoint, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        ptys.push((pty, reader));
+        let (mut endpoint, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        readers.push(reader);
         let editor = &mut endpoint.shell_editor.editor;
         commands41::apply_input(editor, EditorInput::Insert("cargo".into()), &settings);
         commands41::apply_input(editor, EditorInput::HistoryNext, &settings);
@@ -1121,7 +1086,7 @@ fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    let (mut endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
     commands41::apply_input(
         &mut endpoint.shell_editor.editor,
         EditorInput::Insert("copy me".into()),
@@ -1207,14 +1172,14 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
         }
         term.process(b"\x1b[?1004h");
         assert_eq!(term.scroll_viewport_up(6), 6);
-        let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
+        let (endpoint, reader) = ready_echo_pty(id, term.inner);
         host.input.endpoints.insert(id, endpoint);
-        (pty, reader)
+        reader
     };
     let a = ViewId(1);
     let b = ViewId(2);
-    let (_pty_a, mut reader_a) = attach(&mut host, a);
-    let (_pty_b, mut reader_b) = attach(&mut host, b);
+    let mut reader_a = attach(&mut host, a);
+    let mut reader_b = attach(&mut host, b);
 
     let check = |host: &mut WindowHost, id, reader: &mut pty_pipe41::PtyReader, expected: &[u8]| {
         let endpoint = host.input.endpoints.get_mut(&id).unwrap();
@@ -1252,10 +1217,8 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
 fn canceling_recording_close_resumes_pending_permissions() {
     let (mut host, _) = headless_host();
     let id = ViewId(1);
-    let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-    let tab = crate::renderer::test_support::tab_from_pty(id, &endpoint, pty, Default::default());
-    host.input.endpoints.insert(id, endpoint);
-    host.install_test_tabs(vec![tab]);
+    let (pane, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    host.install_test_tabs(vec![pane]);
     host.input.active_tab = Some(id);
     recording::set_test_recording_close_prompt(&mut host, vec![id]);
     request_permission(
@@ -1294,10 +1257,8 @@ fn unpresented_window_drops_user_input_and_preserves_window_state() {
     let mut term = TestTerm::new_80x24();
     // Enable mouse, focus, and DEC modifier reporting before first frame.
     term.process(b"\x1b[?1049;1000;1003;1004;1006h\x1b[>1;32u");
-    let (endpoint, pty, mut reader) = ready_echo_pty(id, term.inner);
-    let tab = crate::renderer::test_support::tab_from_pty(id, &endpoint, pty, Default::default());
-    host.input.endpoints.insert(id, endpoint);
-    host.install_test_tabs(vec![tab]);
+    let (pane, mut reader) = ready_echo_pty(id, term.inner);
+    host.install_test_tabs(vec![pane]);
 
     let device_id = DeviceId::dummy();
     host.handle_window_event(WindowEvent::Focused(true), false);
@@ -1680,8 +1641,7 @@ fn ctrl_hover_motion_only_requests_redraw_when_hovered_cell_changes() {
     let mut main_terminal = TestTerm::new_80x24();
     main_terminal.process(b"https://hover.example");
     let main_snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut main_terminal.inner));
-    let (main_endpoint, _main_pty, _main_reader) =
-        test_pty(ViewId(2), main_terminal.inner, "exec cat");
+    let (main_endpoint, _main_reader) = test_pty(ViewId(2), main_terminal.inner, "exec cat");
     fx.host.input.active_tab = Some(ViewId(2));
     fx.host.input.endpoints.insert(ViewId(2), main_endpoint);
     fx.commit_presented_snapshot(ViewId(2), main_snap, std::sync::Arc::new([]));

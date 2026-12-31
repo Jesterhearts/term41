@@ -1020,7 +1020,7 @@ fn resolve_hovered_link_for_pane(
 #[cfg(all(test, unix))]
 #[test]
 fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
-    let (tab, _, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut snapshot = terminal41::test_support::empty_snapshot(80, 24);
     let mut prompt = renderer41::local_status_line_row("prompt", 80, 0, 1, &snapshot.palette);
     prompt.sticky_prompt = true;
@@ -1053,7 +1053,7 @@ fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
 fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_text() {
     use terminal41::StatusDisplayKind;
 
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
     let mut publish = |bytes: &[u8], cols| {
         let mut terminal = tab.terminal.lock();
@@ -1118,7 +1118,7 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
 #[cfg(all(test, unix))]
 #[test]
 fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
-    let (tab, _endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = terminal41::TerminalProcessor::new();
     let mut publish = |bytes: &[u8]| {
         let mut terminal = tab.terminal.lock();
@@ -1218,10 +1218,10 @@ pub(super) fn empty_window_snapshot(
 #[cfg(all(test, unix))]
 #[test]
 fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_urls() {
-    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
     let snapshot = {
-        let mut terminal = endpoint.terminal.lock();
+        let mut terminal = tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1049hSee https://hover.example now");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
@@ -1230,7 +1230,7 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         ..Default::default()
     });
     let make_frame = |input: &Mutex<SharedPresentation>, snap: &Arc<terminal41::TermSnapshot>| {
-        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
         let output = Mutex::new(output);
         let pane_sources = [PaneFrameSource {
             source: WindowFrameSource {
@@ -1293,7 +1293,7 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
 
     // Under mouse tracking, Ctrl alone does not underline; Ctrl+Shift does.
     let tracked_snapshot = {
-        let mut terminal = endpoint.terminal.lock();
+        let mut terminal = tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1000h");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
@@ -1318,7 +1318,7 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
     // When the terminal lock is contended while mouse tracking is active,
     // fallback hover suppresses the underline rather than guessing whether
     // XTSHIFTESCAPE claimed Shift.
-    let _busy = endpoint.terminal.lock();
+    let _busy = tab.terminal.lock();
     let contended_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: tab.id,
@@ -1355,10 +1355,10 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
 #[cfg(all(test, unix))]
 #[test]
 fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking() {
-    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
     let scrolled_snapshot = {
-        let mut terminal = endpoint.terminal.lock();
+        let mut terminal = tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"https://scrollback.example\r\n");
         for i in 0..22 {
             processor.process_bytes(&mut terminal, format!("line {i}\r\n").as_bytes());
@@ -1379,7 +1379,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
             },
             ..Default::default()
         });
-        let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
         let output = Mutex::new(output);
         let pane_sources = [PaneFrameSource {
             source: WindowFrameSource {
@@ -1446,10 +1446,9 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     // On the live viewport with mouse tracking enabled, a pinned OSC 133
     // sticky prompt on row 0 is not reported to the application and still
     // underlines on Ctrl-hover.
-    let (sticky_tab, sticky_endpoint, _sticky_reader) =
-        test_support::test_tab_pty(ViewId(2), "exec cat");
+    let (sticky_tab, _sticky_reader) = test_support::test_tab_pty(ViewId(2), "exec cat");
     let sticky_snapshot = {
-        let mut terminal = sticky_endpoint.terminal.lock();
+        let mut terminal = sticky_tab.terminal.lock();
         processor.process_bytes(
             &mut terminal,
             b"\x1b]133;A\x07https://sticky.example\x1b]133;B\x07\r\n\x1b]133;C\x07",
@@ -1468,8 +1467,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         },
         ..Default::default()
     });
-    let (_, sticky_output) =
-        terminal41::terminal_snapshot_buffer(&mut sticky_endpoint.terminal.lock());
+    let (_, sticky_output) = terminal41::terminal_snapshot_buffer(&mut sticky_tab.terminal.lock());
     let sticky_output = Mutex::new(sticky_output);
     let sticky_sources = [PaneFrameSource {
         source: WindowFrameSource {
@@ -1520,12 +1518,11 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         .route
         .commit_presentation(sticky_frame.panes[0].terminal.scene.clone());
     let home_snapshot = {
-        let mut terminal = sticky_endpoint.terminal.lock();
+        let mut terminal = sticky_tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[3J\x1b[2J\x1b[H");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
-    let (_, home_output) =
-        terminal41::terminal_snapshot_buffer(&mut sticky_endpoint.terminal.lock());
+    let (_, home_output) = terminal41::terminal_snapshot_buffer(&mut sticky_tab.terminal.lock());
     let home_output = Mutex::new(home_output);
     let frozen_sources = [PaneFrameSource {
         source: WindowFrameSource {
@@ -1571,21 +1568,21 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
 #[cfg(all(test, unix))]
 #[test]
 fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
-    let (left_tab, left_ep, _left_reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
-    let (right_tab, right_ep, _right_reader) = test_support::test_tab_pty(ViewId(2), "exec cat");
+    let (left_tab, _left_reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (right_tab, _right_reader) = test_support::test_tab_pty(ViewId(2), "exec cat");
     let mut processor = TerminalProcessor::new();
     let left_snap = {
-        let mut terminal = left_ep.terminal.lock();
+        let mut terminal = left_tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1049hleft");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
     let right_snap = {
-        let mut terminal = right_ep.terminal.lock();
+        let mut terminal = right_tab.terminal.lock();
         processor.process_bytes(&mut terminal, b"\x1b[?1049hhttps://right.example");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
-    let (_, left_out) = terminal41::terminal_snapshot_buffer(&mut left_ep.terminal.lock());
-    let (_, right_out) = terminal41::terminal_snapshot_buffer(&mut right_ep.terminal.lock());
+    let (_, left_out) = terminal41::terminal_snapshot_buffer(&mut left_tab.terminal.lock());
+    let (_, right_out) = terminal41::terminal_snapshot_buffer(&mut right_tab.terminal.lock());
     let left_out = Mutex::new(left_out);
     let right_out = Mutex::new(right_out);
 
@@ -1676,10 +1673,9 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
 
     // Unfocused split panes never paint completion popups, so stale completion
     // candidates stored on an unfocused pane must not suppress URL hover there.
-    let (unfocused_tab, unfocused_ep, _unfocused_reader) =
-        test_support::test_tab_pty(ViewId(3), "exec cat");
+    let (unfocused_tab, _unfocused_reader) = test_support::test_tab_pty(ViewId(3), "exec cat");
     let unfocused_snap = {
-        let mut terminal = unfocused_ep.terminal.lock();
+        let mut terminal = unfocused_tab.terminal.lock();
         terminal.resize(40, 6);
         processor.process_bytes(
             &mut terminal,
@@ -1688,7 +1684,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
     let (_, unfocused_out) =
-        terminal41::terminal_snapshot_buffer(&mut unfocused_ep.terminal.lock());
+        terminal41::terminal_snapshot_buffer(&mut unfocused_tab.terminal.lock());
     let unfocused_out = Mutex::new(unfocused_out);
     let unfocused_input = Mutex::new({
         let mut state = SharedPresentation {
@@ -1770,10 +1766,10 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
 #[cfg(all(test, unix))]
 #[test]
 fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output() {
-    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
     let frozen_snapshot = {
-        let mut terminal = endpoint.terminal.lock();
+        let mut terminal = tab.terminal.lock();
         processor.process_bytes(
             &mut terminal,
             b"\x1b[?1000hhttps://sync.example\r\nline2\r\nline3",
@@ -1784,7 +1780,7 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
         processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[2J\x1b[H");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
-    let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+    let (_, output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
     let output = Mutex::new(output);
     let frozen_scene = frozen_snapshot
         .synchronized_scene
@@ -1801,8 +1797,7 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
             .is_some()
     );
     assert!(
-        endpoint
-            .terminal
+        tab.terminal
             .lock()
             .host_mouse_row_at_viewport_row(url_viewport_row)
             .is_none()

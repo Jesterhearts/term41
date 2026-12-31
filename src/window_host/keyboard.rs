@@ -21,8 +21,8 @@ use winit::keyboard::PhysicalKey;
 
 use super::ForwardedKey;
 use super::ForwardedKeyEncoding;
-use super::InputEndpoint;
 use super::KeyboardRuntime;
+use super::PaneSession;
 use super::ViewId;
 use super::WindowHost;
 use super::paste::submit_guard::cancel_rejected_paste_submit;
@@ -123,7 +123,7 @@ pub(super) struct TerminalKeySnapshot {
 
 impl TerminalKeySnapshot {
     pub(super) fn capture(
-        target: &InputEndpoint,
+        target: &PaneSession,
         editor_enabled: bool,
         key: Option<(&Key, ModifiersState)>,
     ) -> Self {
@@ -229,7 +229,7 @@ pub(super) fn forward_key_press(
 }
 
 fn deliver_press(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
     tab_id: ViewId,
     physical: PhysicalKey,
@@ -278,7 +278,7 @@ fn return_to_live_view(
 }
 
 fn write_key_press(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     devices: (&mut KeyboardRuntime, &mut MouseRuntime),
     tab_id: ViewId,
     bytes: &[u8],
@@ -799,12 +799,12 @@ mod tests {
             host.render.event_proxy.event_sender(),
         )
         .unwrap();
-        let snapshots = session.endpoint.snapshot_output.clone();
+        let snapshots = session.pane.snapshot_output.clone();
         assert_eq!(
             snapshots.lock().read().rows[0].cells.concat().trim_end(),
             r#"/bin/sh -c "stty raw -echo && printf R && exec cat""#
         );
-        host.input.endpoints.insert(id, session.endpoint);
+        host.input.endpoints.insert(id, session.pane);
         host.input.active_tab = Some(id);
         session.start_terminal.start().unwrap();
         let wait_for_cell = |col: usize, expected: &str| {
@@ -941,7 +941,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
 
             let physical = PhysicalKey::Code(KeyCode::KeyA);
@@ -975,7 +975,7 @@ mod tests {
 
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let control = |host: &mut WindowHost, state| {
             sync_modifier_key_from_keyboard_event(
                 &mut host.keyboard,
@@ -1019,7 +1019,7 @@ mod tests {
         };
         term.apply_settings((&config).into());
         term.process(b"\x1bP1;1|17/55444B\x1b\\\x1b[0;3*}");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
 
         for (function, code, modifier, modifier_code) in [
             (
@@ -1100,7 +1100,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(query);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
 
             let physical = PhysicalKey::Code(KeyCode::KeyA);
@@ -1142,7 +1142,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
             let physical = PhysicalKey::Code(KeyCode::KeyA);
             let press = |host: &mut WindowHost, repeat, text: &str| {
@@ -1217,7 +1217,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>3u");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let key = Key::Named(NamedKey::Backspace);
@@ -1249,7 +1249,7 @@ mod tests {
             term.process(b"line\r\n");
         }
         term.process(b"\x1b[>11u");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let held = PhysicalKey::Code(KeyCode::KeyA);
@@ -1286,7 +1286,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b=");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let press = |host: &mut WindowHost, key: Key, code, location| {
@@ -1376,7 +1376,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let press = |host: &mut WindowHost, key, code, location| {
@@ -1442,7 +1442,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>11u");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let physical = PhysicalKey::Code(KeyCode::KeyA);
@@ -1484,7 +1484,7 @@ mod tests {
         };
         term.apply_settings((&config).into());
         term.process(b"\x1b[>11u\x1b[1;2+r\x1b[4;2+r");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
@@ -1552,7 +1552,7 @@ mod tests {
             let tab = ViewId(1);
             let mut term = TestTerm::new_80x24();
             term.process(b"\x1b[>11u");
-            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
 
             let physical = PhysicalKey::Code(KeyCode::KeyA);
@@ -1614,7 +1614,7 @@ mod tests {
     fn a_forwarded_key_stops_repeating_when_find_takes_input() {
         let (mut host, _) = headless_host();
         let tab = ViewId(1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
@@ -1636,7 +1636,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[2h");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         terminal41::TerminalProcessor::new()
             .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[2l");
@@ -1655,7 +1655,7 @@ mod tests {
         let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[20h");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
         let press = |host: &mut WindowHost, repeat| {

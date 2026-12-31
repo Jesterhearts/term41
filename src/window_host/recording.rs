@@ -204,7 +204,7 @@ pub(super) fn toggle_output_recording(
     } else if endpoint.recording_start == RecordingStart::Preparing {
         show_toast(host, "Preparing output recording");
     } else if let Some(recording) = endpoint.recorder.begin_finish() {
-        recording.drain(endpoint.terminal_worker.upgrade().as_deref());
+        recording.drain(Some(&endpoint.terminal_worker));
         show_toast(host, "Finishing output recording");
     } else if recording_output_has_ended(endpoint) {
         show_toast(host, "Terminal output has closed");
@@ -329,7 +329,7 @@ pub(crate) fn finish_recording_start(
     crate::window_host::interaction::show_toast(host, failure);
 }
 
-fn recording_output_has_ended(endpoint: &super::InputEndpoint) -> bool {
+fn recording_output_has_ended(endpoint: &super::PaneSession) -> bool {
     endpoint.route.exited.load(Ordering::Acquire) || endpoint.route.output_end.get().is_some()
 }
 
@@ -579,9 +579,8 @@ fn finalize_recordings(
         .collect();
     for endpoint in tabs.iter().filter_map(|id| host.input.endpoints.get(id)) {
         let closing = endpoint.recorder.recordings_to_close();
-        let worker = endpoint.terminal_worker.upgrade();
         for recording in &closing {
-            recording.drain(worker.as_deref());
+            recording.drain(Some(&endpoint.terminal_worker));
         }
         recordings.extend(closing);
     }
@@ -765,8 +764,6 @@ impl RecordingCloseSession {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
     #[test]
     fn quit_recording_review_keeps_preparation_pending_until_commit() {
@@ -774,16 +771,13 @@ mod tests {
 
         use crate::app_events::AppEvent;
         use crate::app_events::WindowLifecycleEvent;
-        use crate::renderer::test_support::tab_from_pty;
 
         let (mut host, events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, pty, _reader) =
+        let (mut pane, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        endpoint.recording_start = RecordingStart::Preparing;
-        let tab = tab_from_pty(id, &endpoint, pty, Default::default());
-        host.input.endpoints.insert(id, endpoint);
-        host.install_test_tabs(vec![tab]);
+        pane.recording_start = RecordingStart::Preparing;
+        host.install_test_tabs(vec![pane]);
 
         host.review_quit_window();
         assert!(matches!(
@@ -801,7 +795,7 @@ mod tests {
 
         host.commit_quit_window();
         assert!(host.session.should_exit);
-        assert!(host.session.tabs.is_empty());
+        assert!(host.input.endpoints.is_empty());
     }
 
     #[test]
@@ -814,29 +808,24 @@ mod tests {
 
         use crate::app_events::AppEvent;
         use crate::app_events::WindowLifecycleEvent;
-        use crate::renderer::test_support::tab_from_pty;
 
         for delivered_before_commit in [true, false] {
             let (mut host, events) = super::super::test_support::headless_host();
             host.set_test_cell_metrics(8, 16, 0);
             let [recording, remaining] = [ViewId(1), ViewId(2)];
-            let (mut endpoint, rec_pty, _rec_reader) = super::super::test_support::test_pty(
+            let (mut rec_pane, _rec_reader) = super::super::test_support::test_pty(
                 recording,
                 TestTerm::new_80x24().inner,
                 "exec cat",
             );
-            let (rem_ep, rem_pty, _rem_reader) = super::super::test_support::test_pty(
+            let (rem_pane, _rem_reader) = super::super::test_support::test_pty(
                 remaining,
                 TestTerm::new_80x24().inner,
                 "exec cat",
             );
-            endpoint.recording_start = RecordingStart::Preparing;
-            let recorder = endpoint.recorder.clone();
-            let rec_tab = tab_from_pty(recording, &endpoint, rec_pty, Default::default());
-            let rem_tab = tab_from_pty(remaining, &rem_ep, rem_pty, Default::default());
-            host.input.endpoints.insert(recording, endpoint);
-            host.input.endpoints.insert(remaining, rem_ep);
-            host.install_test_tabs(vec![rec_tab, rem_tab]);
+            rec_pane.recording_start = RecordingStart::Preparing;
+            let recorder = rec_pane.recorder.clone();
+            host.install_test_tabs(vec![rec_pane, rem_pane]);
             finish_recording_start(
                 &mut host,
                 recording,
@@ -862,7 +851,7 @@ mod tests {
             else {
                 panic!("expected the recording to finish");
             };
-            host.close_tab_at(0);
+            host.close_pane_id(recording);
             let mut result = Some(result);
             if delivered_before_commit {
                 let result = result.take().unwrap();
@@ -891,7 +880,7 @@ mod tests {
             acknowledge_recording_prompt(&host);
             assert!(handle_recording_popup_key(&mut host, &enter));
             assert!(host.session.should_exit);
-            assert!(host.session.tabs.is_empty());
+            assert!(host.input.endpoints.is_empty());
         }
     }
 
@@ -906,7 +895,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("session.rec");
             let id = ViewId(1);
-            let (mut endpoint, _pty, _worker) = super::super::test_support::test_running_pty(
+            let mut endpoint = super::super::test_support::test_running_pty(
                 id,
                 TestTerm::new_80x24().inner,
                 "exec cat",
@@ -932,12 +921,38 @@ mod tests {
                 assert!(matches!(result.end, RecordingEnd::Complete));
                 settle_close_recording(&mut host, &result, &result.summary_message());
             } else {
-                finalize_recordings_before_close(&mut host, vec![id]);
+                let other = ViewId(2);
+                let mut other_ep = super::super::test_support::test_running_pty(
+                    other,
+                    TestTerm::new_80x24().inner,
+                    "exec cat",
+                );
+                other_ep.recording_start = RecordingStart::Preparing;
+                host.input.endpoints.insert(other, other_ep);
+                let (writer, gate) = crate::output_recording::test_support::blocked_flush();
+                finish_recording_start(
+                    &mut host,
+                    other,
+                    PreparedRecording::with_test_writer(dir.path().join("other.rec"), writer),
+                );
+                finalize_recordings_before_close(&mut host, vec![id, other]);
                 assert!(host.input.endpoints[&id].recording_start == RecordingStart::Preparing);
                 confirm_recording_close(&mut host);
+                gate.started
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
                 assert!(host.input.endpoints[&id].recording_start == RecordingStart::Canceled);
                 finish_recording_start(&mut host, id, prepared);
+                assert!(host.input.endpoints[&id].recording_start == RecordingStart::Idle);
                 assert!(!host.input.endpoints[&id].recorder.is_busy());
+                gate.release.send(Ok(())).unwrap();
+                let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) = events
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                else {
+                    panic!("expected the sibling recording to finish");
+                };
+                settle_close_recording(&mut host, &result, &result.summary_message());
             }
             assert!(host.render.input_state.lock().modals.recording.is_none());
         }
@@ -953,12 +968,11 @@ mod tests {
 
         let (mut host, events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         // Leave the worker unstarted so the manual stop remains in its drain
         // phase.
-        let worker = Arc::new(terminal41::TerminalThread::new());
-        endpoint.terminal_worker = Arc::downgrade(&worker);
+        let worker = endpoint.terminal_worker.clone();
         endpoint.recording_start = RecordingStart::Preparing;
         let recorder = endpoint.recorder.clone();
         host.input.endpoints.insert(id, endpoint);
@@ -1014,7 +1028,7 @@ mod tests {
 
         let (mut host, events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
         let recorder = endpoint.recorder.clone();
@@ -1059,7 +1073,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
         let (mut host, events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
         host.input.endpoints.insert(id, endpoint);
@@ -1106,7 +1120,7 @@ mod tests {
         let (mut host, events) = super::super::test_support::headless_host();
         host.set_test_cell_metrics(8, 16, 0);
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         endpoint.recording_start = RecordingStart::Preparing;
         let recorder = endpoint.recorder.clone();
@@ -1159,7 +1173,7 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         host.set_test_cell_metrics(8, 16, 0);
         let id = ViewId(1);
-        let (endpoint, _pty, _reader) =
+        let (endpoint, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
@@ -1178,12 +1192,9 @@ mod tests {
             &Key::Named(NamedKey::Enter)
         ));
         assert!(host.session.should_exit);
+        assert!(host.input.endpoints.is_empty());
         assert!(host.render.input_state.lock().modals.permission.is_none());
         assert!(host.modals.permissions.active().is_none());
-        assert_eq!(host.modals.permissions.queued().len(), 1);
-
-        host.take_input_endpoint(id, None);
-        assert!(host.render.input_state.lock().modals.permission.is_none());
         assert!(host.modals.permissions.queued().is_empty());
     }
 
@@ -1194,7 +1205,6 @@ mod tests {
         use terminal41::test_support::TestTerm;
 
         use crate::app_events::AppEvent;
-        use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::PermissionRequest;
 
         let (mut host, events) = super::super::test_support::headless_host();
@@ -1207,11 +1217,9 @@ mod tests {
             (closing_tab, closing),
             (survivor_tab, survivor),
         ] {
-            let (endpoint, pty, reader) =
+            let (pane, reader) =
                 super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-            let tab = tab_from_pty(id, &endpoint, pty, Default::default());
-            host.input.endpoints.insert(id, endpoint);
-            session_tabs.push((tab_id, tab));
+            session_tabs.push((tab_id, pane));
             readers.push(reader);
         }
         host.install_test_tabs_with_ids(session_tabs);
@@ -1286,18 +1294,15 @@ mod tests {
 
         use crate::app_events::AppEvent;
         use crate::app_events::WindowLifecycleEvent;
-        use crate::renderer::test_support::tab_from_pty;
 
         for quitting in [false, true] {
             let (mut host, events) = super::super::test_support::headless_host();
             host.set_test_cell_metrics(8, 16, 0);
             let id = ViewId(1);
-            let (mut endpoint, pty, _reader) =
+            let (mut pane, _reader) =
                 super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-            endpoint.recording_start = RecordingStart::Preparing;
-            let tab = tab_from_pty(id, &endpoint, pty, Default::default());
-            host.input.endpoints.insert(id, endpoint);
-            host.install_test_tabs(vec![tab]);
+            pane.recording_start = RecordingStart::Preparing;
+            host.install_test_tabs(vec![pane]);
             if quitting {
                 host.review_quit_window();
             } else {
@@ -1352,7 +1357,7 @@ mod tests {
         let sessions: Vec<_> = tabs
             .iter()
             .map(|&id| {
-                let (mut endpoint, pty, reader) = super::super::test_support::test_pty(
+                let (mut endpoint, reader) = super::super::test_support::test_pty(
                     id,
                     TestTerm::new_80x24().inner,
                     "exec cat",
@@ -1367,7 +1372,7 @@ mod tests {
                         Vec::new(),
                     ),
                 );
-                (pty, reader)
+                reader
             })
             .collect();
         let settle_next = |host: &mut WindowHost| {
@@ -1401,6 +1406,9 @@ mod tests {
         assert_eq!(title(&host), "Recordings failed: 2");
 
         confirm_recording_close(&mut host);
+        host.input.endpoints[&tabs[2]]
+            .recorder
+            .finish_session(TerminalOutputEnd::Closed);
         settle_next(&mut host);
         assert_eq!(title(&host), "Recordings failed: 3");
         assert!(!host.session.should_exit);
@@ -1421,8 +1429,8 @@ mod tests {
         let pending = ViewId(2);
         let spawn =
             |id| super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-        let (active_endpoint, _active_pty, _active_reader) = spawn(active);
-        let (pending_endpoint, _pending_pty, _pending_reader) = spawn(pending);
+        let (active_endpoint, _active_reader) = spawn(active);
+        let (pending_endpoint, _pending_reader) = spawn(pending);
         host.input.endpoints.insert(active, active_endpoint);
         host.input.endpoints.insert(pending, pending_endpoint);
         for endpoint in host.input.endpoints.values_mut() {
@@ -1452,13 +1460,11 @@ mod tests {
         use winit::keyboard::Key;
         use winit::keyboard::NamedKey;
 
-        use crate::renderer::test_support::tab_from_pty;
-
         for close_tab in [false, true] {
             let (mut host, _) = super::super::test_support::headless_host();
             let tab_id = TabId(10);
             let id = ViewId(1);
-            let (endpoint, pty, worker) = super::super::test_support::test_running_pty(
+            let pane = super::super::test_support::test_running_pty(
                 id,
                 TestTerm::new_80x24().inner,
                 "exec cat",
@@ -1467,16 +1473,14 @@ mod tests {
             let path = dir.path().join("session.rec");
             let (finish, finished) = mpsc::channel();
             let file = std::fs::File::create(&path).unwrap();
-            let recorder = endpoint.recorder.clone();
+            let recorder = pane.recorder.clone();
             recorder
                 .start(
                     PreparedRecording::with_test_writer(path.clone(), file).unwrap(),
                     move |result| finish.send(result).unwrap(),
                 )
                 .unwrap();
-            let tab = tab_from_pty(id, &endpoint, pty, worker);
-            host.input.endpoints.insert(id, endpoint);
-            host.install_test_tabs_with_ids(vec![(tab_id, tab)]);
+            host.install_test_tabs_with_ids(vec![(tab_id, pane)]);
             let request_close = |host: &mut WindowHost| {
                 host.session.close.set_waiting_for_recordings_for_test(true);
                 if close_tab {
@@ -1539,7 +1543,7 @@ mod tests {
             assert!(matches!(result.end, RecordingEnd::Complete));
             assert_eq!(std::fs::read(path).unwrap(), b"before during after");
             settle_close_recording(&mut host, &result, &result.summary_message());
-            assert!(host.session.tabs.is_empty());
+            assert!(host.input.endpoints.is_empty());
             assert!(host.session.should_exit);
         }
     }

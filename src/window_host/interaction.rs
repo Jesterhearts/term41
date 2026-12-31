@@ -141,7 +141,7 @@ fn redraw_interaction(
     snapshot_tab: Option<ViewId>,
 ) {
     if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
-        target.terminal_thread.notify();
+        target.wake_terminal();
     }
     #[cfg(feature = "hardware-accelerated")]
     if gpu.notify() {

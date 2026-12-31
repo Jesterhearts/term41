@@ -100,7 +100,6 @@ use state::ForwardedKeyEncoding;
 use state::HistoryConfirmation;
 use state::HistoryConfirmationView;
 pub(crate) use state::ImeOwner;
-pub(crate) use state::InputEndpoint;
 use state::InputOverlay;
 use state::InputRuntime;
 use state::KeyboardRuntime;
@@ -111,6 +110,7 @@ use state::MouseDelivery;
 use state::MouseReportPosition;
 use state::NewTabEvent;
 use state::NewTabInput;
+pub(crate) use state::PaneSession;
 use state::PhysicalModifierState;
 use state::PopupRerunPasteTarget;
 #[cfg(test)]
@@ -163,6 +163,6 @@ pub(crate) use test_support::read_pty_until;
 #[cfg(all(test, unix))]
 pub(crate) use test_support::test_pty;
 #[cfg(all(test, unix))]
-pub(crate) use test_support::test_pty_with_wakeup;
+pub(crate) use test_support::test_pty_with_worker;
 #[cfg(all(test, unix))]
 pub(crate) use test_support::test_running_pty;

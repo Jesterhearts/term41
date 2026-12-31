@@ -888,7 +888,6 @@ impl AppHost {
         let Some(tab_move::PreparedMove {
             origin,
             group: tab,
-            endpoints,
             pending_messages,
             prepared,
         }) = self.moves.resolve_move_preparation(
@@ -908,7 +907,6 @@ impl AppHost {
                     id,
                     origin,
                     tab,
-                    endpoints,
                     pending_messages,
                     target,
                     None,
@@ -917,14 +915,8 @@ impl AppHost {
             }
             Err(error) => {
                 warn!("failed to open window for moved tab: {error}");
-                self.moves.restore_tab(
-                    &mut self.window_table,
-                    origin,
-                    tab,
-                    endpoints,
-                    pending_messages,
-                    None,
-                );
+                self.moves
+                    .restore_tab(&mut self.window_table, origin, tab, pending_messages, None);
             }
         }
     }
@@ -1727,11 +1719,11 @@ mod tests {
         let keeper_id = ViewId(2);
         let closing_tab = crate::window_host::TabId(10);
         let keeper_tab = crate::window_host::TabId(20);
-        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(closing_id, "exec cat");
-        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(keeper_id, "exec cat");
+        let (t1, _r1) = crate::renderer::test_support::test_tab_pty(closing_id, "exec cat");
+        let (t2, _r2) = crate::renderer::test_support::test_tab_pty(keeper_id, "exec cat");
         let (writer, gate) = crate::output_recording::test_support::blocked_flush();
         let (done, finished) = mpsc::channel();
-        let recorder = e1.recorder.clone();
+        let recorder = t1.recorder.clone();
         recorder
             .start(
                 crate::output_recording::PreparedRecording::with_test_writer(
@@ -1744,8 +1736,6 @@ mod tests {
                 },
             )
             .unwrap();
-        host.input.endpoints.insert(closing_id, e1);
-        host.input.endpoints.insert(keeper_id, e2);
         host.install_test_tabs_with_ids(vec![(closing_tab, t1), (keeper_tab, t2)]);
         recorder.stop();
         gate.started

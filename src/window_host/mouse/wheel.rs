@@ -554,7 +554,6 @@ mod destination_tests {
     #[test]
     fn fractional_wheel_wakes_only_after_either_axis_accumulates_a_line() {
         use std::future::Future;
-        use std::sync::Arc;
         use std::task::Context;
         use std::task::Waker;
 
@@ -562,9 +561,8 @@ mod destination_tests {
 
         let mut host = wheel_host();
         let tab = ViewId(1);
-        let (mut endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
-        let snapshot_wake = Arc::new(tokio::sync::Notify::new());
-        endpoint.terminal_thread = snapshot_wake.clone().into();
+        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        let snapshot_wake = endpoint.terminal_worker.wake.clone();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let took_snapshot_wake = || {
@@ -599,7 +597,7 @@ mod destination_tests {
 
         let mut host = wheel_host();
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let device_id = DeviceId::dummy();
@@ -639,7 +637,7 @@ mod destination_tests {
             let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let (mut endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
             let _reservations = reserve_remaining_input(&mut endpoint.writer);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -674,8 +672,8 @@ mod destination_tests {
             if !live_tracking {
                 term.process(tracking_on);
             }
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-            let present = |endpoint: &crate::window_host::InputEndpoint| {
+            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
+            let present = |endpoint: &crate::window_host::PaneSession| {
                 let (_, snapshots) =
                     terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
                 endpoint.route.commit_presentation(PresentedTerminalScene {
@@ -751,7 +749,7 @@ mod destination_tests {
         assert!(presented_snap.rows[0].sticky_prompt);
         assert!(presented_snap.host_mouse_row_at_viewport_row(0).is_some());
 
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         endpoint.route.commit_presentation(PresentedTerminalScene {
             snapshot: Arc::new(presented_snap),
             images: Default::default(),
@@ -818,7 +816,7 @@ mod destination_tests {
             let tab = ViewId(1);
             let mut term = scrollback();
             term.process(shown_modes);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
             endpoint.route.commit_presentation(PresentedTerminalScene {
                 snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
                 images: Default::default(),
@@ -866,7 +864,7 @@ mod destination_tests {
             let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let tab_bar = renderer41::layout::tab_bar_height(16);
@@ -899,7 +897,7 @@ mod destination_tests {
             let tab = ViewId(1);
             let mut term = scrollback();
             term.process(modes);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let tab_bar = renderer41::layout::tab_bar_height(16);
@@ -926,7 +924,7 @@ mod destination_tests {
     fn fractional_wheel_input_starts_fresh_at_each_modal_destination() {
         let mut host = wheel_host();
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, scrollback().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 8.0, true);
@@ -1002,24 +1000,8 @@ mod destination_tests {
         let second_tab = crate::window_host::TabId(20);
         let first = ViewId(1);
         let second = ViewId(2);
-        let (first_endpoint, first_pty, _first_reader) =
-            test_pty(first, scrollback().inner, "exec cat");
-        let (second_endpoint, second_pty, _second_reader) =
-            test_pty(second, scrollback().inner, "exec cat");
-        let t1 = crate::renderer::test_support::tab_from_pty(
-            first,
-            &first_endpoint,
-            first_pty,
-            Default::default(),
-        );
-        let t2 = crate::renderer::test_support::tab_from_pty(
-            second,
-            &second_endpoint,
-            second_pty,
-            Default::default(),
-        );
-        host.input.endpoints.insert(first, first_endpoint);
-        host.input.endpoints.insert(second, second_endpoint);
+        let (t1, _first_reader) = test_pty(first, scrollback().inner, "exec cat");
+        let (t2, _second_reader) = test_pty(second, scrollback().inner, "exec cat");
         host.session.config.gutter = false;
         let cw = host.session.font_system.cell_width();
         let ch = host.session.font_system.cell_height();

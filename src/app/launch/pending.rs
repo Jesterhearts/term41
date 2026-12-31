@@ -579,7 +579,7 @@ pub(super) fn start_shell_worker(
             };
             let prepared = prepared.window;
             crate::renderer::grid::resize_tab_to_grid(
-                &session.tab,
+                &session.pane,
                 grid.0,
                 grid.1,
                 &prepared.font_system,

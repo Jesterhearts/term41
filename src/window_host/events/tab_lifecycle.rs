@@ -137,7 +137,7 @@ impl WindowHost {
         let modifiers = self.keyboard.modifiers;
         let lock_keys = self.keyboard.lock_keys;
         let physical_modifiers = self.keyboard.physical_modifiers;
-        let had_tabs_before = !self.session.tabs.is_empty();
+        let had_tabs_before = !self.input.endpoints.is_empty();
         let exiting_before = self.session.should_exit;
         let mut remaining_opens = events.iter().filter(|event| event.opens_tab()).count();
         self.session.pending_replay_opens += remaining_opens;
@@ -276,7 +276,7 @@ impl WindowHost {
         &mut self,
         tab_id: ViewId,
         closed_tab: Option<TabId>,
-    ) -> Option<crate::window_host::InputEndpoint> {
+    ) -> Option<crate::window_host::PaneSession> {
         crate::window_host::input::release_tab_keys(self, tab_id);
         crate::window_host::mouse::release_tab_mouse_buttons(self, tab_id);
         crate::window_host::paste::cancel_raw_paste_on_detach(self, tab_id);
@@ -747,7 +747,7 @@ pub(in crate::window_host) fn sync_all_tab_visibilities(host: &mut WindowHost) {
     for (&pane_id, endpoint) in &host.input.endpoints {
         let hidden = !visible.contains(&pane_id);
         if endpoint.terminal.lock().set_view_hidden(hidden) {
-            endpoint.terminal_thread.notify();
+            endpoint.wake_terminal();
         }
     }
 }

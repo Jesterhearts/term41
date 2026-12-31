@@ -578,8 +578,7 @@ mod tests {
         term.inner.set_shell_prompt_token(Some("test-token"));
         term.process(format!("\x1b]7;file://remote{}\x07", cwd.display()).as_bytes());
         term.process(b"\x1b]133;A\x07\x1b]133;B;term41=test-token\x07");
-        let (endpoint, _pty, _reader) =
-            super::super::test_support::test_pty(id, term.inner, "exec cat");
+        let (endpoint, _reader) = super::super::test_support::test_pty(id, term.inner, "exec cat");
         let terminal = endpoint.terminal.clone();
         host.input.endpoints.insert(id, endpoint);
         open_clear_directory_history_confirmation(&mut host, id);
@@ -649,7 +648,7 @@ mod tests {
                 )
                 .as_bytes(),
             );
-            let (endpoint, _pty, _reader) =
+            let (endpoint, _reader) =
                 super::super::test_support::test_pty(id, term.inner, "exec cat");
             host.input.endpoints.insert(id, endpoint);
             open_clear_directory_history_confirmation(&mut host, id);

@@ -892,7 +892,7 @@ fn a_blocked_session_worker_does_not_hold_input_in_another_window() {
 
     let (mut open_window, _) = headless_host();
     let id = crate::window_host::ViewId(1);
-    let (endpoint, _pty, mut reader) = test_pty(
+    let (endpoint, mut reader) = test_pty(
         id,
         terminal41::test_support::TestTerm::new_80x24().inner,
         "stty raw -echo; printf ready; exec cat",
@@ -1197,7 +1197,7 @@ fn shell_runs_before_window_settles_and_receives_the_final_grid() {
         panic!("expected a shell session");
     };
     assert!(address == setup.address);
-    let tab = spawned.session.unwrap().tab;
+    let tab = spawned.session.unwrap().pane;
     let terminal = tab.terminal.lock();
     let viewport = terminal.viewport();
     assert_eq!(viewport.cols, 103);
@@ -1256,7 +1256,7 @@ fn shell_starts_on_the_settled_grid_when_it_is_already_available() {
         panic!("expected a shell session");
     };
     assert!(address == setup.address);
-    let tab = spawned.session.unwrap().tab;
+    let tab = spawned.session.unwrap().pane;
     // The first snapshot records the grid at spawn.
     let snapshots = tab.snapshot_output.lock();
     let initial = snapshots.output_buffer();
@@ -1318,12 +1318,12 @@ fn spawn_test_command(script: &str) -> (session::Session, mpsc::Receiver<AppEven
 #[test]
 fn explicit_command_completion_survives_exit_before_endpoint_registration() {
     let (session, events) = spawn_test_command("exit 7");
-    let id = session.tab.id;
-    wait_for_child_exit(&session.tab.route);
+    let id = session.pane.id;
+    wait_for_child_exit(&session.pane.route);
     assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
     let (mut host, _) = crate::window_host::headless_host();
-    host.input.endpoints.insert(id, session.endpoint);
+    host.input.endpoints.insert(id, session.pane);
     session.start_terminal.start().unwrap();
 
     assert!(matches!(
@@ -1338,9 +1338,10 @@ fn explicit_command_completion_survives_exit_before_endpoint_registration() {
 #[test]
 fn explicit_command_completion_reports_signal_after_endpoint_registration() {
     let (session, events) = spawn_test_command("read -r line; kill -TERM \"$$\"");
-    let id = session.tab.id;
+    let id = session.pane.id;
+    let route = session.pane.route.clone();
     let (mut host, _) = crate::window_host::headless_host();
-    host.input.endpoints.insert(id, session.endpoint);
+    host.input.endpoints.insert(id, session.pane);
     session.start_terminal.start().unwrap();
     host.input
         .endpoints
@@ -1349,7 +1350,7 @@ fn explicit_command_completion_reports_signal_after_endpoint_registration() {
         .writer
         .write(b"\n")
         .unwrap();
-    wait_for_child_exit(&session.tab.route);
+    wait_for_child_exit(&route);
 
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1400,10 +1401,10 @@ fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
             .unwrap()
             .session
             .unwrap();
-        wait_for_child_exit(&session.tab.route);
+        wait_for_child_exit(&session.pane.route);
         let (mut host, requests) = crate::window_host::headless_host();
-        let id = session.tab.id;
-        host.input.endpoints.insert(id, session.endpoint);
+        let id = session.pane.id;
+        host.input.endpoints.insert(id, session.pane);
         host.input.active_tab = Some(id);
         assert!(crate::window_host::run_local_action(
             &mut host,
@@ -1435,7 +1436,7 @@ fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
             .unwrap()
             .session
             .unwrap();
-        wait_for_child_exit(&follow_up.tab.route);
+        wait_for_child_exit(&follow_up.pane.route);
         for path in [forwarded_path, follow_up_path] {
             assert_eq!(
                 std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -1570,7 +1571,7 @@ fn both_window_startup_paths_use_reloaded_child_settings() {
     let settled = spawn_test_session(settled, (80, 24), wallpaper_test_events()).unwrap();
     wait_for_features(&settled_dir);
     for session in [early.session.unwrap(), settled.session.unwrap()] {
-        assert!(session.tab.pty.shell_prompt_token().is_some());
-        assert!(session.tab.terminal.lock().macro_feature_enabled());
+        assert!(session.pane.pty.shell_prompt_token().is_some());
+        assert!(session.pane.terminal.lock().macro_feature_enabled());
     }
 }

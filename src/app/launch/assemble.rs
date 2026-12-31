@@ -38,7 +38,7 @@ fn reconcile_open_window_config(
     surface.reconcile_wallpaper(&prepared.config);
     if let Some(session) = &spawned.session {
         crate::renderer::grid::apply_tab_settings(
-            &session.tab,
+            &session.pane,
             &prepared.config,
             snapshot.allows_scrollback_trim(),
         );
@@ -103,17 +103,17 @@ pub(in crate::app) fn assemble_window(
     let host_wake = Arc::new(term41::RenderWake::with_notifier(Arc::new(move || {
         wake_proxy.send_event(WindowMessage::HostWake);
     })));
-    let active_tab = session.as_ref().map(|session| session.tab.id);
+    let active_tab = session.as_ref().map(|session| session.pane.id);
     let mut splits = crate::split_state::TabSplits::default();
-    let (tabs, endpoints, start_terminal) = match session {
+    let (endpoints, start_terminal) = match session {
         Some(session) => {
             // Re-route the session's wake handle to this window's coalesced UI
             // wake before starting the terminal worker, carrying forward any
             // child exit that fired during window setup.
             let had_wake = {
-                let mut view = session.tab.route.view.lock();
+                let mut view = session.pane.route.view.lock();
                 let had = view.host_wake.take_redraw()
-                    || session.tab.route.exited.load(Ordering::Acquire);
+                    || session.pane.route.exited.load(Ordering::Acquire);
                 *view = SessionView {
                     host_wake: host_wake.clone(),
                     gpu_wake: None,
@@ -125,12 +125,11 @@ pub(in crate::app) fn assemble_window(
             }
             splits.add_single_tab(tab_id, view_id, None);
             (
-                vec![session.tab],
-                HashMap::from([(view_id, session.endpoint)]),
+                HashMap::from([(view_id, session.pane)]),
                 Some(session.start_terminal),
             )
         }
-        None => (Vec::new(), HashMap::new(), None),
+        None => (HashMap::new(), None),
     };
 
     let input_state = Arc::new(Mutex::new(SharedPresentation {
@@ -155,7 +154,6 @@ pub(in crate::app) fn assemble_window(
             app_started,
         },
         session: WindowSessionInit {
-            tabs,
             splits,
             active_tab_id: view_id,
             config: Arc::unwrap_or_clone(config),

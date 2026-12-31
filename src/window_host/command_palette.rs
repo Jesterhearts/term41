@@ -642,7 +642,7 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         let (mut host, events) = headless_host();
         let tab = ViewId(1);
-        let (mut endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+        let (mut endpoint, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         endpoint.launch.environment =
             Some(vec![("HOME".into(), home.path().as_os_str().to_owned())].into());
         host.input.endpoints.insert(tab, endpoint);

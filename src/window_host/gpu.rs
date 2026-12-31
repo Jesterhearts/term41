@@ -220,14 +220,14 @@ impl WindowHost {
 
         let gpu_wake = Arc::new(term41::RenderWake::default());
         let commands = Arc::new(GpuCommandQueue::new());
-        for tab in &mut self.session.tabs {
-            tab.bind_presentation_owner();
-            tab.route.set_view(
+        for pane in self.input.endpoints.values_mut() {
+            pane.bind_presentation_owner();
+            pane.route.set_view(
                 crate::session::SessionView {
                     host_wake: self.session.host_wake.clone(),
                     gpu_wake: Some(gpu_wake.clone()),
                 },
-                &tab.snapshot_output,
+                &pane.snapshot_output,
             );
         }
         let script = self
@@ -236,8 +236,9 @@ impl WindowHost {
             .display_for_tab(self.session.active_tab_id)
             .cloned()
             .unwrap_or_default();
+        let ordered = self.ordered_pane_ids();
         let scene = GpuSceneState::from_parts(
-            &self.session.tabs,
+            ordered.iter().filter_map(|id| self.input.endpoints.get(id)),
             &self.session.splits,
             self.session.active_tab_id,
             &self.session.config,
@@ -329,14 +330,14 @@ impl WindowHost {
     }
 
     fn restore_software_presenter(&mut self) -> Result<(), &'static str> {
-        for tab in &mut self.session.tabs {
-            tab.bind_presentation_owner();
-            tab.route.set_view(
+        for pane in self.input.endpoints.values_mut() {
+            pane.bind_presentation_owner();
+            pane.route.set_view(
                 crate::session::SessionView {
                     host_wake: self.session.host_wake.clone(),
                     gpu_wake: None,
                 },
-                &tab.snapshot_output,
+                &pane.snapshot_output,
             );
         }
         if let Some(window) = self.window.clone() {

@@ -308,7 +308,7 @@ mod tests {
         use crate::window_host::test_support::echo_editor_pty;
         assert!(std::env::var_os("TERM41_MOCK_NOTIFICATIONS").is_some());
         let tab = ViewId(1);
-        let (mut host, events, _pty, mut reader) = echo_editor_pty(tab);
+        let (mut host, events, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         endpoint.terminal.lock().with_pane_mut(|pane| {
             pane.protocol.feature_permissions.notifications = true;

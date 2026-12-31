@@ -44,6 +44,13 @@ impl SplitTab {
         self.tree.views()
     }
 
+    pub(crate) fn collect_panes(
+        &self,
+        out: &mut Vec<ViewId>,
+    ) {
+        self.tree.collect_views(out);
+    }
+
     pub(crate) fn visible_panes(&self) -> Vec<ViewId> {
         if self.tree.is_zoomed() {
             vec![self.focused_pane()]

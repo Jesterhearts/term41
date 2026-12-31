@@ -11,7 +11,7 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
-use crate::window_host::InputEndpoint;
+use crate::window_host::PaneSession;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_editor_input;
@@ -40,7 +40,7 @@ pub(in crate::window_host) enum EditorInputOrigin {
 }
 
 pub(in crate::window_host) fn editor_owns_input_for_mirror(
-    target: &InputEndpoint,
+    target: &PaneSession,
     mirror: &terminal41::InputMirror,
     enabled: bool,
 ) -> bool {
@@ -256,7 +256,7 @@ enum AppliedEditorKey {
     Forward,
 }
 
-fn editor_has_copy_selection(target: &InputEndpoint) -> bool {
+fn editor_has_copy_selection(target: &PaneSession) -> bool {
     target.input_mirror().has_selection
         || target
             .route
@@ -266,7 +266,7 @@ fn editor_has_copy_selection(target: &InputEndpoint) -> bool {
 }
 
 fn defer_editor_key(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     event: &EditorKey<'_>,
 ) -> bool {
     // Even a key the editor does not recognize could submit to the shell.
@@ -286,7 +286,7 @@ fn defer_editor_key(
 }
 
 fn apply_editor_key(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     devices: (
         &mut super::KeyboardRuntime,
         &mut crate::window_host::state::MouseRuntime,
@@ -322,7 +322,7 @@ fn apply_editor_key(
             let result = shell_editing::interrupt_shell_editor(target, edit.prompt, event.expected);
             discard_unforwarded_input(devices, tab_id);
             if result.is_ok() {
-                target.terminal_thread.notify();
+                target.wake_terminal();
             }
             Some(result)
         }
@@ -363,7 +363,7 @@ fn apply_editor_key(
 }
 
 fn editor_input_falls_through(
-    target: &InputEndpoint,
+    target: &PaneSession,
     event: &EditorKey<'_>,
     edit: &EditorEdit,
     editor_was_empty: bool,
@@ -455,7 +455,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)

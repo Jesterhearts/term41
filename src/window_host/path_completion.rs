@@ -378,7 +378,7 @@ mod tests {
         let context = command_editor_view_context(&term.inner).unwrap();
         let (mut host, _events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
         commands41::apply_input(
@@ -445,7 +445,7 @@ mod tests {
 
         let (mut host, events) = super::super::test_support::headless_host();
         let id = ViewId(1);
-        let (mut endpoint, _pty, _reader) =
+        let (mut endpoint, _reader) =
             super::super::test_support::test_pty(id, term.inner, "exec cat");
         endpoint.launch.environment = Some(vec![("PATH".into(), "bin".into())].into());
         host.command.history_writer =
@@ -789,7 +789,7 @@ mod tests {
         );
         let (mut host, _events) = headless_host();
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.active_tab = Some(tab);
         host.input.endpoints.insert(tab, endpoint);
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)

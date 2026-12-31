@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use super::InputEndpoint;
+use super::PaneSession;
 use super::PermissionDecision;
 use super::TabMessage;
 use super::ViewId;
@@ -72,7 +72,7 @@ impl PendingKittyFileReplies {
 }
 
 pub(super) fn kitty_file_reply_queue_with_room(
-    target: &mut InputEndpoint,
+    target: &mut PaneSession,
     tab_id: ViewId,
 ) -> Option<&mut PendingKittyFileReplies> {
     let pending = &mut target.pending_kitty_file_replies;
@@ -312,7 +312,7 @@ fn flush_kitty_file_denials(
             }
         }
     }
-    target.terminal_thread.notify();
+    target.wake_terminal();
     if let Some(error) = error {
         host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
@@ -334,7 +334,7 @@ fn apply_kitty_file_reply(
         let effects = terminal41::Terminal::apply_prepared_kitty_file_shared(&mut terminal, file);
         terminal.queue_host_reply(&effects.host_bytes)
     };
-    target.terminal_thread.notify();
+    target.wake_terminal();
     if let Err(error) = queued {
         host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
@@ -403,7 +403,7 @@ mod tests {
         let approved = file_query(&mut terminal, 7);
         let denied = file_query(&mut terminal, 8);
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -438,7 +438,7 @@ mod tests {
     fn check_reply_limit() {
         let (mut host, events) = headless_host();
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let mut terminal = TestTerm::new_80x24();
@@ -498,7 +498,7 @@ mod tests {
     fn check_fifo_across_overflows() {
         let (mut host, events) = headless_host();
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let mut terminal = TestTerm::new_80x24();
@@ -638,7 +638,7 @@ mod tests {
         let first = file_query(&mut terminal, 7);
         let second = file_query(&mut terminal, 8);
         let tab = ViewId(1);
-        let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
+        let (endpoint, _reader) = test_pty(tab, terminal.inner, "exec cat");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
@@ -678,7 +678,7 @@ mod tests {
 
     fn file_job(
         host: &WindowHost,
-        endpoint: &InputEndpoint,
+        endpoint: &PaneSession,
         tab_id: ViewId,
         request: KittyFileRequest,
     ) -> KittyFileJob {
@@ -708,10 +708,8 @@ mod tests {
         let second_request = second_terminal.effects.kitty_file_requests.pop().unwrap();
         let first = ViewId(1);
         let second = ViewId(2);
-        let (first_endpoint, _first_pty, _first_reader) =
-            test_pty(first, first_terminal.inner, "exec cat");
-        let (second_endpoint, _second_pty, _second_reader) =
-            test_pty(second, second_terminal.inner, "exec cat");
+        let (first_endpoint, _first_reader) = test_pty(first, first_terminal.inner, "exec cat");
+        let (second_endpoint, _second_reader) = test_pty(second, second_terminal.inner, "exec cat");
         let stall = first_endpoint.terminal.lock();
         queue
             .submit(file_job(
