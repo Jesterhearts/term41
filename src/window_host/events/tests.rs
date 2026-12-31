@@ -18,24 +18,22 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
 
     use crate::window_host::LocalKeyOwner;
     use crate::window_host::recording::RecordingModalState;
-    use crate::window_host::test_pty;
+    use crate::window_host::test_support::HostFixture;
 
-    let (mut host, _) = crate::window_host::headless_host();
-    let tab = ViewId(1);
-    let other = ViewId(2);
     let mut term = TestTerm::new_80x24();
     term.process(b"echo draft");
     let selection = start_document_selection(term.active(), 0, 0, SelectionMode::Line).unwrap();
     term.set_selection(Some(selection));
-    let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    host.handle_window_event(
-        WindowEvent::Ime(Ime::Preedit("unfinished".into(), None)),
-        false,
+    let mut fx = HostFixture::cat(term.inner);
+    let tab = fx.tab;
+    let other = ViewId(2);
+    fx.ime_preedit("unfinished", None);
+    crate::window_host::recording::show_recording_start_popup(
+        &mut fx.host,
+        tab,
+        "recording".into(),
     );
-    crate::window_host::recording::show_recording_start_popup(&mut host, tab, "recording".into());
-    host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
+    fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
         view_id: tab,
         text: Default::default(),
         anchor_x: 0.0,
@@ -56,7 +54,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
         action: Action::NextTab,
         tab: None,
     };
-    host.keyboard.local_keys.extend([
+    fx.host.keyboard.local_keys.extend([
         (terminal, LocalKeyOwner::Terminal(tab)),
         (editor, LocalKeyOwner::Editor(tab)),
         (find, LocalKeyOwner::Find(tab)),
@@ -72,31 +70,30 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     ]);
 
     assert!(
-        matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab: owner, .. }) if owner == tab)
+        matches!(fx.host.keyboard.ime_owner, Some(ImeOwner::Tab { tab: owner, .. }) if owner == tab)
     );
     assert!(matches!(
-        host.modals.recording,
+        fx.host.modals.recording,
         RecordingModalState::PendingStart { .. }
     ));
-    assert!(host.render.input_state.lock().preedit.is_some());
+    assert!(fx.host.render.input_state.lock().preedit.is_some());
 
-    host.take_input_endpoint(ViewId(3), None);
-    assert!(host.render.input_state.lock().gutter_popup.is_some());
-    assert!(host.render.input_state.lock().preedit.is_some());
-    assert!(host.render.input_state.lock().modals.recording.is_some());
-    assert!(host.input.endpoints[&tab].terminal.lock().has_selection());
+    fx.host.take_input_endpoint(ViewId(3), None);
+    assert!(fx.host.render.input_state.lock().gutter_popup.is_some());
+    assert!(fx.host.render.input_state.lock().preedit.is_some());
+    assert!(fx.host.render.input_state.lock().modals.recording.is_some());
+    assert!(fx.terminal().lock().has_selection());
 
-    let endpoint = host.take_input_endpoint(tab, None).unwrap();
+    let endpoint = fx.host.take_input_endpoint(tab, None).unwrap();
 
     assert!(!endpoint.terminal.lock().has_selection());
-    assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
-    assert!(host.render.input_state.lock().modals.recording.is_none());
-    let state = host.render.input_state.lock();
+    assert_eq!(fx.host.keyboard.ime_owner, Some(ImeOwner::Canceled));
+    let state = fx.host.render.input_state.lock();
     assert!(state.gutter_popup.is_none());
     assert!(state.preedit.is_none());
     assert!(state.modals.recording.is_none());
     assert_eq!(
-        host.keyboard.local_keys,
+        fx.host.keyboard.local_keys,
         [
             (other_key, LocalKeyOwner::Terminal(other)),
             (window_key, window_shortcut)
@@ -215,21 +212,38 @@ mod ime_tests {
 
     use super::*;
     use crate::window_host::LocalKeyOwner;
+    use crate::window_host::NewTabPlacement;
+    use crate::window_host::TabLaunchTarget;
     use crate::window_host::command_palette::close_command_palette;
     use crate::window_host::command_palette::open_command_palette;
     use crate::window_host::headless_host;
     use crate::window_host::history_deletion_view;
-    use crate::window_host::input::handle_key_press;
-    use crate::window_host::test_support::attach_echo_pty;
+    use crate::window_host::test_support::HostFixture;
     use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::read_pty_until;
     use crate::window_host::test_support::ready_echo_pty;
 
+    fn install_ready_tab(
+        host: &mut WindowHost,
+        pane: crate::window_host::PaneSession,
+        focus_request: u64,
+        target: TabLaunchTarget,
+    ) {
+        host.install_new_tab(
+            crate::session::Session {
+                pane,
+                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                    crate::session::TestTerminalStart::Ready,
+                ),
+            },
+            focus_request,
+            target,
+        );
+    }
+
     #[test]
     fn close_confirmation_cancels_queued_input_but_keeps_tab_launches() {
         use crate::renderer::test_support::test_tab_pty;
-        use crate::window_host::NewTabPlacement;
-        use crate::window_host::TabLaunchTarget;
         use crate::window_host::test_support::press_test_key;
 
         let (mut host, _) = headless_host();
@@ -274,16 +288,7 @@ mod ime_tests {
         }
 
         let (pane, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
-        host.install_new_tab(
-            crate::session::Session {
-                pane,
-                start_terminal: crate::session::PendingTerminalWorker::for_test(
-                    crate::session::TestTerminalStart::Ready,
-                ),
-            },
-            first_focus_request,
-            first_target,
-        );
+        install_ready_tab(&mut host, pane, first_focus_request, first_target);
         let (_, next_focus_request, _) = host
             .session
             .tab_launches
@@ -328,10 +333,6 @@ mod ime_tests {
             false,
         );
         assert!(host.session.should_exit);
-        let _ = (
-            NewTabPlacement::End,
-            TabLaunchTarget::NewTab(NewTabPlacement::End),
-        );
     }
 
     #[test]
@@ -339,9 +340,6 @@ mod ime_tests {
         use winit::dpi::PhysicalPosition;
         use winit::event::DeviceId;
         use winit::event::MouseButton;
-
-        use crate::window_host::NewTabPlacement;
-        use crate::window_host::TabLaunchTarget;
 
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
@@ -391,13 +389,9 @@ mod ime_tests {
             Some(original_tab)
         );
 
-        host.install_new_tab(
-            crate::session::Session {
-                pane: t2,
-                start_terminal: crate::session::PendingTerminalWorker::for_test(
-                    crate::session::TestTerminalStart::Ready,
-                ),
-            },
+        install_ready_tab(
+            &mut host,
+            t2,
             focus_request,
             TabLaunchTarget::NewTab(NewTabPlacement::End),
         );
@@ -417,116 +411,81 @@ mod ime_tests {
 
     #[test]
     fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo_default();
 
-        open_command_palette(&mut host);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
-        close_command_palette(&mut host);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh|".into())), false);
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"fresh|");
+        open_command_palette(&mut fx.host);
+        fx.ime_preedit("old", None);
+        close_command_palette(&mut fx.host);
+        fx.ime_commit("late");
+        fx.ime_commit("fresh|");
+        assert_eq!(fx.read_pty_until(b"|"), b"fresh|");
     }
 
     #[test]
     fn ime_composition_waits_for_editor_paste_and_does_not_cross_prompts() {
-        use crate::app_events::AppEvent;
         use crate::window_host::paste::request_editor_paste;
 
-        let (mut host, replies) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("paste-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-        term.pane()
-            .clipboard
-            .set(ClipboardKind::Clipboard, "paste ");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = HostFixture::echo(term.inner)
+            .with_in_memory_clipboard()
+            .with_command_editor();
+        fx.set_clipboard(ClipboardKind::Clipboard, "paste ");
+        let tab = fx.tab;
 
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
-        let timeout = Duration::from_secs(5);
-        let preedit = |host: &mut WindowHost, text: &str| {
-            host.handle_window_event(WindowEvent::Ime(Ime::Preedit(text.into(), None)), false);
-        };
-        let commit = |host: &mut WindowHost, text: &str| {
-            host.handle_window_event(WindowEvent::Ime(Ime::Commit(text.into())), false);
-        };
-        let deliver_paste_reply = |host: &mut WindowHost| loop {
-            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                replies.recv_timeout(timeout).unwrap()
-            {
-                host.handle_tab_message(id, reply);
-                break;
-            }
-        };
-        let mut capture_input = |host: &mut WindowHost| {
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            capture_pty_input(writer, &mut reader, timeout)
-        };
-
-        preedit(&mut host, "composing");
+        fx.ime_preedit("composing", None);
         assert!(request_editor_paste(
-            &mut host,
+            &mut fx.host,
             tab,
             ClipboardKind::Clipboard
         ));
-        handle_key_press(
-            &mut host,
+        fx.press_key_text(
             Key::Character("c".into()),
-            winit::keyboard::KeyLocation::Standard,
-            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyC),
+            KeyCode::KeyC,
             false,
             Key::Character("c".into()),
-            Some("c".into()),
+            Some("c"),
         );
-        commit(&mut host, "composed");
-        assert_eq!(capture_input(&mut host), b"|");
-        deliver_paste_reply(&mut host);
-        assert_eq!(capture_input(&mut host), b"paste composed|");
+        fx.ime_commit("composed");
+        assert_eq!(fx.capture_pty(), b"|");
+        fx.deliver_local_paste_reply();
+        assert_eq!(fx.capture_pty(), b"paste composed|");
 
         assert!(request_editor_paste(
-            &mut host,
+            &mut fx.host,
             tab,
             ClipboardKind::Clipboard
         ));
-        preedit(&mut host, "old prompt");
-        terminal41::TerminalProcessor::new().process_bytes(
-            &mut host.input.endpoints[&tab].terminal.lock(),
+        fx.ime_preedit("old prompt", None);
+        fx.process_terminal_bytes(
             b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07",
         );
-        deliver_paste_reply(&mut host);
-        commit(&mut host, "stale");
-        preedit(&mut host, "new prompt");
-        commit(&mut host, "fresh");
-        assert_eq!(capture_input(&mut host), b"fresh|");
+        fx.deliver_local_paste_reply();
+        fx.ime_commit("stale");
+        fx.ime_preedit("new prompt", None);
+        fx.ime_commit("fresh");
+        assert_eq!(fx.capture_pty(), b"fresh|");
     }
 
     #[test]
     fn ime_commits_only_to_the_active_modal_query() {
         use renderer41::Dialog;
         use renderer41::PreeditField;
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.update_search(view::SearchAction::Open);
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
 
-        host.modals
+        let mut fx = HostFixture::echo_default();
+        fx.terminal().lock().update_search(view::SearchAction::Open);
+
+        fx.host
+            .modals
             .history_deletion
             .open(history_deletion_view(Vec::new()));
-        crate::window_host::history_actions::publish_history_deletion(&mut host);
+        crate::window_host::history_actions::publish_history_deletion(&mut fx.host);
 
-        let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
-        let commit = || WindowEvent::Ime(Ime::Commit("界".into()));
-        open_command_palette(&mut host);
-        host.handle_window_event(preedit(), false);
+        open_command_palette(&mut fx.host);
+        fx.ime_preedit("界", Some((3, 3)));
         {
-            let state = host.render.input_state.lock();
+            let state = fx.host.render.input_state.lock();
             let overlays = state.overlays();
             assert_eq!(
                 overlays.preedit.unwrap().field,
@@ -538,9 +497,10 @@ mod ime_tests {
             ));
             assert!(state.modals.history_deletion.is_some());
         }
-        host.handle_window_event(commit(), false);
+        fx.ime_commit("界");
         assert_eq!(
-            host.render
+            fx.host
+                .render
                 .input_state
                 .lock()
                 .modals
@@ -549,97 +509,93 @@ mod ime_tests {
                 .query,
             "界"
         );
-        close_command_palette(&mut host);
+        close_command_palette(&mut fx.host);
 
-        host.handle_window_event(preedit(), false);
+        fx.ime_preedit("界", Some((3, 3)));
         {
-            let overlays = host.render.input_state.lock().overlays();
+            let overlays = fx.host.render.input_state.lock().overlays();
             assert_eq!(overlays.preedit.unwrap().field, PreeditField::HistoryFilter);
             assert!(matches!(
                 overlays.dialog,
                 Some(Dialog::HistoryDeletion(view)) if view.query().is_empty()
             ));
         }
-        host.modals.confirmation = Some(crate::window_host::state::Confirmation::CloseWindow(
+        fx.host.modals.confirmation = Some(crate::window_host::state::Confirmation::CloseWindow(
             Vec::new(),
         ));
-        host.set_history_confirmation_view(Some(renderer41::HistoryConfirmationModal::new(
-            "Review".into(),
-            "Confirm".into(),
-        )));
-        assert!(host.render.input_state.lock().overlays().preedit.is_none());
-        host.handle_window_event(commit(), false);
-        host.modals.confirmation = None;
-        host.set_history_confirmation_view(None);
+        fx.host
+            .set_history_confirmation_view(Some(renderer41::HistoryConfirmationModal::new(
+                "Review".into(),
+                "Confirm".into(),
+            )));
         assert!(
-            host.modals
+            fx.host
+                .render
+                .input_state
+                .lock()
+                .overlays()
+                .preedit
+                .is_none()
+        );
+        fx.ime_commit("界");
+        fx.host.modals.confirmation = None;
+        fx.host.set_history_confirmation_view(None);
+        assert!(
+            fx.host
+                .modals
                 .history_deletion
                 .state()
                 .unwrap()
                 .query()
                 .is_empty()
         );
-        host.handle_window_event(preedit(), false);
-        host.handle_window_event(commit(), false);
-        let overlays = host.render.input_state.lock().overlays();
+        fx.ime_preedit("界", Some((3, 3)));
+        fx.ime_commit("界");
+        let overlays = fx.host.render.input_state.lock().overlays();
         assert!(overlays.preedit.is_none());
         assert!(matches!(
             overlays.dialog,
             Some(Dialog::HistoryDeletion(view)) if view.query() == "界"
         ));
-        assert!(
-            host.input.endpoints[&tab]
-                .terminal
-                .lock()
-                .search()
-                .query()
-                .is_empty()
-        );
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+        assert!(fx.terminal().lock().search().query().is_empty());
+        assert_eq!(fx.capture_pty(), b"|");
     }
 
     #[test]
     fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.update_search(view::SearchAction::Open);
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo_default();
+        fx.terminal().lock().update_search(view::SearchAction::Open);
 
-        host.handle_window_event(
-            WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3)))),
-            false,
-        );
-        let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
+        fx.ime_preedit("界", Some((3, 3)));
+        let preedit = fx
+            .host
+            .render
+            .input_state
+            .lock()
+            .overlays()
+            .preedit
+            .unwrap();
         assert_eq!(preedit.field, renderer41::PreeditField::Find);
         assert_eq!(preedit.text, "界");
         assert_eq!(preedit.cursor, Some((3, 3)));
-        assert!(
-            host.input.endpoints[&tab]
-                .terminal
-                .lock()
-                .search()
-                .query()
-                .is_empty()
-        );
+        assert!(fx.terminal().lock().search().query().is_empty());
 
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
-        assert!(host.render.input_state.lock().overlays().preedit.is_none());
-        assert_eq!(
-            host.input.endpoints[&tab].terminal.lock().search().query(),
-            "界"
+        fx.ime_commit("界");
+        assert!(
+            fx.host
+                .render
+                .input_state
+                .lock()
+                .overlays()
+                .preedit
+                .is_none()
         );
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+        assert_eq!(fx.terminal().lock().search().query(), "界");
+        assert_eq!(fx.capture_pty(), b"|");
     }
 
     #[test]
     fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
-        use crate::window_host::NewTabPlacement;
-        use crate::window_host::TabLaunchTarget;
-
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let original = ViewId(1);
@@ -672,16 +628,7 @@ mod ime_tests {
         );
 
         let (t2, mut new_reader) = spawn(new);
-        host.install_new_tab(
-            crate::session::Session {
-                pane: t2,
-                start_terminal: crate::session::PendingTerminalWorker::for_test(
-                    crate::session::TestTerminalStart::Ready,
-                ),
-            },
-            focus_request,
-            target,
-        );
+        install_ready_tab(&mut host, t2, focus_request, target);
         assert_eq!(host.input.active_tab, Some(new));
         assert_eq!(
             read_pty_until(&mut new_reader, b"queued", timeout),
@@ -707,17 +654,10 @@ mod ime_tests {
             let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
             assert_eq!(capture_pty_input(writer, reader, timeout), b"|");
         }
-        let _ = (
-            NewTabPlacement::End,
-            TabLaunchTarget::NewTab(NewTabPlacement::End),
-        );
     }
 
     #[test]
     fn pending_tab_overflow_discards_preedit_and_its_late_commit() {
-        use crate::window_host::NewTabPlacement;
-        use crate::window_host::TabLaunchTarget;
-
         let (mut host, _) = headless_host();
         host.session.tab_launches.pause_spawns = true;
         let [first, second] = [ViewId(1), ViewId(2)];
@@ -747,13 +687,9 @@ mod ime_tests {
 
         for pane in [first_pane, second_pane] {
             let focus_request = host.input.pending_tab_focus.unwrap();
-            host.install_new_tab(
-                crate::session::Session {
-                    pane,
-                    start_terminal: crate::session::PendingTerminalWorker::for_test(
-                        crate::session::TestTerminalStart::Ready,
-                    ),
-                },
+            install_ready_tab(
+                &mut host,
+                pane,
                 focus_request,
                 TabLaunchTarget::NewTab(NewTabPlacement::End),
             );
@@ -973,100 +909,73 @@ mod ime_tests {
     #[test]
     fn focus_loss_cancels_active_tab_composition_without_ime_disabled() {
         for delayed_commit in [false, true] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+            let mut fx = HostFixture::echo_default();
 
-            host.handle_window_event(WindowEvent::Focused(true), false);
-            host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
-            assert!(host.render.input_state.lock().preedit.is_some());
+            fx.focused(true);
+            fx.ime_preedit("stale", None);
+            assert!(fx.host.render.input_state.lock().preedit.is_some());
 
-            host.handle_window_event(WindowEvent::Focused(false), false);
-            assert!(host.render.input_state.lock().preedit.is_none());
-            host.handle_window_event(WindowEvent::Focused(true), false);
+            fx.focused(false);
+            assert!(fx.host.render.input_state.lock().preedit.is_none());
+            fx.focused(true);
             if delayed_commit {
-                host.handle_window_event(
-                    WindowEvent::Ime(Ime::Preedit(String::new(), None)),
-                    false,
-                );
-                host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+                fx.ime_preedit("", None);
+                fx.ime_commit("stale");
             }
-            host.handle_window_event(WindowEvent::Ime(Ime::Preedit("fresh".into(), None)), false);
-            assert!(host.render.input_state.lock().preedit.is_some());
-            host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
-
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(
-                capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-                b"fresh|"
-            );
+            fx.ime_preedit("fresh", None);
+            assert!(fx.host.render.input_state.lock().preedit.is_some());
+            fx.ime_commit("fresh");
+            assert_eq!(fx.capture_pty(), b"fresh|");
         }
     }
 
     #[test]
     fn focus_loss_cancels_composition_while_a_tab_is_opening() {
-        use crate::window_host::NewTabPlacement;
-        use crate::window_host::TabLaunchTarget;
+        let mut fx = HostFixture::new();
+        fx.host.session.tab_launches.pause_spawns = true;
+        let (pane, reader) = ready_echo_pty(fx.tab, TestTerm::new_80x24().inner);
+        fx.reader = Some(reader);
 
-        let (mut host, _) = headless_host();
-        host.session.tab_launches.pause_spawns = true;
-        let tab_id = ViewId(1);
-        let (pane, mut reader) = ready_echo_pty(tab_id, TestTerm::new_80x24().inner);
-
-        host.handle_window_event(WindowEvent::Focused(true), false);
-        open_input_tab(&mut host);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
-        host.handle_window_event(WindowEvent::Focused(false), false);
-        let focus_request = host.input.pending_tab_focus.unwrap();
-        host.install_new_tab(
-            crate::session::Session {
-                pane,
-                start_terminal: crate::session::PendingTerminalWorker::for_test(
-                    crate::session::TestTerminalStart::Ready,
-                ),
-            },
+        fx.focused(true);
+        open_input_tab(&mut fx.host);
+        fx.ime_preedit("stale", None);
+        fx.focused(false);
+        let focus_request = fx.host.input.pending_tab_focus.unwrap();
+        install_ready_tab(
+            &mut fx.host,
+            pane,
             focus_request,
             TabLaunchTarget::NewTab(NewTabPlacement::End),
         );
-        host.handle_window_event(WindowEvent::Focused(true), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("fresh".into(), None)), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
-
-        let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"fresh|"
-        );
+        fx.focused(true);
+        fx.ime_preedit("", None);
+        fx.ime_commit("stale");
+        fx.ime_preedit("fresh", None);
+        fx.ime_commit("fresh");
+        assert_eq!(fx.capture_pty(), b"fresh|");
     }
 
     #[test]
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
-        let (mut host, _) = headless_host();
-        host.session.tab_launches.pause_spawns = true;
-        let original = ViewId(1);
+        let mut fx = HostFixture::new();
+        fx.host.session.tab_launches.pause_spawns = true;
         let original_tab = crate::window_host::TabId(10);
-        let (t1, mut reader) = ready_echo_pty(original, TestTerm::new_80x24().inner);
-        host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
-        host.input.active_tab = Some(original);
-        let timeout = Duration::from_secs(5);
+        let (t1, reader) = ready_echo_pty(fx.tab, TestTerm::new_80x24().inner);
+        fx.reader = Some(reader);
+        fx.host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
+        fx.host.input.active_tab = Some(fx.tab);
 
-        open_input_tab(&mut host);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
-        select_input_tab(&mut host, original_tab);
-        assert!(
-            host.render
-                .input_state
-                .lock()
-                .toast
-                .as_ref()
-                .is_some_and(|toast| toast.text == "Queued actions canceled when switching tabs")
+        open_input_tab(&mut fx.host);
+        fx.ime_commit("queued");
+        fx.ime_preedit("stale", None);
+        select_input_tab(&mut fx.host, original_tab);
+        assert_eq!(
+            fx.toast_text().as_deref(),
+            Some("Queued actions canceled when switching tabs")
         );
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
-        assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
+        fx.ime_commit("stale");
+        fx.ime_commit("fresh");
+        assert_eq!(fx.read_pty_until(b"fresh"), b"fresh");
     }
 }
 

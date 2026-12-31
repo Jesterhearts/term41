@@ -79,6 +79,10 @@ impl HostFixture {
         fixture
     }
 
+    pub(crate) fn cat_default() -> Self {
+        Self::cat(terminal41::test_support::TestTerm::new_80x24().inner)
+    }
+
     pub(crate) fn with_in_memory_clipboard(self) -> Self {
         self.terminal()
             .lock()
@@ -211,6 +215,61 @@ impl HostFixture {
         self.events
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("expected app event")
+    }
+
+    pub(crate) fn deliver_local_paste_reply(&mut self) {
+        loop {
+            if let crate::app_events::AppEvent::Tab(
+                id,
+                reply @ super::TabMessage::LocalPasteReady { .. },
+            ) = self.next_event()
+            {
+                assert_eq!(id, self.tab);
+                self.host.handle_tab_message(id, reply);
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn begin_paste(
+        &mut self,
+        text: &str,
+        destination: super::paste::LocalPasteDestination,
+    ) {
+        self.set_clipboard(clip41::ClipboardKind::Clipboard, text);
+        super::paste::request_local_paste(
+            &mut self.host,
+            self.tab,
+            clip41::ClipboardKind::Clipboard,
+            destination,
+        );
+    }
+
+    pub(crate) fn press_ctrl_c(&mut self) {
+        press_ctrl_c(&mut self.host);
+    }
+
+    pub(crate) fn focused(
+        &mut self,
+        focused: bool,
+    ) {
+        self.host
+            .handle_window_event(winit::event::WindowEvent::Focused(focused), false);
+    }
+
+    pub(crate) fn route_key(
+        &mut self,
+        key: Key,
+    ) {
+        assert_eq!(
+            super::input::route_local_input(
+                &mut self.host,
+                &key,
+                super::input::InputSource::Keyboard,
+                None,
+            ),
+            None
+        );
     }
 
     pub(crate) fn configure_grid(
