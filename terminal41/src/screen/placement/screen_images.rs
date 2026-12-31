@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
+use image41::kitty::KittyAnimationSnapshot;
 use image41::kitty::KittyImageStore;
 use image41::kitty::KittyPlacementIndex;
 use image41::kitty::KittyPresentation;
@@ -27,6 +29,224 @@ use crate::Viewport;
 use crate::VisibleImage;
 use crate::screen;
 
+#[derive(Clone)]
+enum KittyPlaybackIdentity {
+    Physical {
+        image_id: u32,
+        placement_id: u64,
+    },
+    Virtual {
+        image_id: u32,
+        placement_generation: u64,
+        placement_id: u32,
+    },
+}
+
+impl KittyPlaybackIdentity {
+    fn image_id(&self) -> u32 {
+        match *self {
+            Self::Physical { image_id, .. } | Self::Virtual { image_id, .. } => image_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ImagePlayback {
+    Static,
+    Inline {
+        placed_at: Instant,
+    },
+    Kitty {
+        animation: Arc<KittyAnimationSnapshot>,
+        identity: KittyPlaybackIdentity,
+    },
+}
+
+struct SnapshotImageEntry {
+    image: VisibleImage,
+    screen_row: i64,
+    screen_col: i64,
+    bottom_row: usize,
+    placeholder_row: Option<u32>,
+    playback: ImagePlayback,
+}
+
+/// Self-contained snapshot image data so renderers can advance inline/Kitty
+/// animations and apply pitch-dependent visibility checks without locking
+/// [`crate::Terminal`].
+pub(crate) struct SnapshotImageSampler {
+    nominal_pitch: f32,
+    cell_width: u32,
+    viewport_cols: u32,
+    has_animations: bool,
+    has_pitch_sensitive_entries: bool,
+    entries: Vec<SnapshotImageEntry>,
+}
+
+impl SnapshotImageSampler {
+    pub(crate) fn needs_resample(
+        &self,
+        row_pitch: f32,
+    ) -> bool {
+        self.has_animations || (self.nominal_pitch != row_pitch && self.has_pitch_sensitive_entries)
+    }
+
+    pub(crate) fn sample(
+        &self,
+        row_pitch: f32,
+        now: Instant,
+    ) -> Arc<[VisibleImage]> {
+        let viewport_width = self.viewport_cols as f32 * self.cell_width as f32;
+        let cell_width_f = self.cell_width as f32;
+        let mut kitty_samples: HashMap<u32, KittyPresentation<'_>> = HashMap::new();
+        let mut visible = Vec::with_capacity(self.entries.len());
+
+        for entry in &self.entries {
+            if entry.placeholder_row.is_none()
+                && !visible_image_reaches_viewport(
+                    &entry.image,
+                    (entry.screen_row, entry.screen_col),
+                    self.cell_width,
+                    row_pitch,
+                    (viewport_width, entry.bottom_row as f32 * row_pitch),
+                )
+            {
+                continue;
+            }
+            let mut image = entry.image.clone();
+            match &entry.playback {
+                ImagePlayback::Static => {}
+                ImagePlayback::Inline { placed_at } => {
+                    let elapsed = now.saturating_duration_since(*placed_at);
+                    let (frame_index, next_frame_in) = image.image.frame_timing(elapsed);
+                    image.frame_index = frame_index;
+                    image.next_frame_in = next_frame_in;
+                }
+                ImagePlayback::Kitty {
+                    animation,
+                    identity,
+                } => {
+                    let image_id = identity.image_id();
+                    let presentation = kitty_samples
+                        .entry(image_id)
+                        .or_insert_with(|| animation.presentation(now));
+                    image.image = presentation.image.clone();
+                    image.kitty_pixel_revision = Some(presentation.revision);
+                    image.next_frame_in = presentation.next_frame_in;
+                    image.id = match *identity {
+                        KittyPlaybackIdentity::Physical {
+                            image_id,
+                            placement_id,
+                        } => {
+                            physical_visible_image_id(image_id, presentation.revision, placement_id)
+                        }
+                        KittyPlaybackIdentity::Virtual {
+                            image_id,
+                            placement_generation,
+                            placement_id,
+                        } => virtual_visible_image_id(
+                            image_id,
+                            presentation.revision,
+                            placement_generation,
+                            placement_id,
+                        ),
+                    };
+                }
+            }
+            if let Some(cell_row) = entry.placeholder_row
+                && let Some((_, col)) = image.clip_cell
+                && image.next_frame_in.is_some()
+            {
+                let [_, _, width, height] = image.source_bounds();
+                let animated_rect = image
+                    .cell_fit
+                    .and_then(|fit| fit.kitty_rect((width, height), (cell_width_f, row_pitch)));
+                if !placeholder_cell_intersects_rect(
+                    animated_rect,
+                    col,
+                    cell_row,
+                    image.screen_col,
+                    cell_width_f,
+                    row_pitch,
+                ) {
+                    image.next_frame_in = None;
+                }
+            }
+            visible.push(image);
+        }
+        visible.into()
+    }
+}
+
+pub(crate) fn capture_snapshot_images(
+    screen: &Screen,
+    viewport: &Viewport,
+    offset: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
+    min_render_pitch: f32,
+    kitty_images: &KittyImageStore,
+    now: Instant,
+    layout: Option<screen::RenderedLayout>,
+) -> (Arc<[VisibleImage]>, Option<Arc<SnapshotImageSampler>>) {
+    let entries = collect_image_entries(
+        screen,
+        viewport,
+        offset,
+        cell_size,
+        row_pitch,
+        Some(min_render_pitch),
+        kitty_images,
+        now,
+        layout,
+    );
+    if entries.is_empty() {
+        return (Arc::default(), None);
+    }
+
+    let viewport_width = viewport.cols as f32 * cell_size.0 as f32;
+    let mut visible = Vec::with_capacity(entries.len());
+    let mut has_animations = false;
+    let mut has_pitch_sensitive_entries = false;
+    for entry in &entries {
+        let animated = !matches!(entry.playback, ImagePlayback::Static);
+        let reaches_nominal = entry.placeholder_row.is_some()
+            || visible_image_reaches_viewport(
+                &entry.image,
+                (entry.screen_row, entry.screen_col),
+                cell_size.0,
+                row_pitch,
+                (viewport_width, entry.bottom_row as f32 * row_pitch),
+            );
+        if reaches_nominal {
+            has_animations |= entry.image.next_frame_in.is_some();
+        }
+        if !reaches_nominal
+            || (entry.placeholder_row.is_none()
+                && (entry.screen_row < 0
+                    || entry.image.cell_fit.is_some()
+                    || entry.image.cell_y_offset != 0))
+            || (entry.placeholder_row.is_some() && animated)
+        {
+            has_pitch_sensitive_entries = true;
+        }
+        if reaches_nominal {
+            visible.push(entry.image.clone());
+        }
+    }
+    let sampler = (has_animations || has_pitch_sensitive_entries).then(|| {
+        Arc::new(SnapshotImageSampler {
+            nominal_pitch: row_pitch,
+            cell_width: cell_size.0,
+            viewport_cols: viewport.cols,
+            has_animations,
+            has_pitch_sensitive_entries,
+            entries,
+        })
+    });
+    (visible.into(), sampler)
+}
+
 pub(crate) fn visible_images(
     screen: &Screen,
     viewport: &Viewport,
@@ -37,6 +257,31 @@ pub(crate) fn visible_images(
     now: Instant,
     layout: Option<screen::RenderedLayout>,
 ) -> impl Iterator<Item = VisibleImage> {
+    let entries = collect_image_entries(
+        screen,
+        viewport,
+        offset,
+        cell_size,
+        row_pitch,
+        None,
+        kitty_images,
+        now,
+        layout,
+    );
+    entries.into_iter().map(|entry| entry.image)
+}
+
+fn collect_image_entries(
+    screen: &Screen,
+    viewport: &Viewport,
+    offset: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
+    min_render_pitch: Option<f32>,
+    kitty_images: &KittyImageStore,
+    now: Instant,
+    layout: Option<screen::RenderedLayout>,
+) -> Vec<SnapshotImageEntry> {
     let index = kitty_images.placement_index();
     let virtual_anchors =
         std::cell::LazyCell::new(|| virtual_placement_anchors(screen, viewport.cols, &index));
@@ -62,20 +307,23 @@ pub(crate) fn visible_images(
     let mut presentations = KittyPresentations {
         store: kitty_images,
         now,
+        capture_playback: min_render_pitch.is_some(),
         by_image: HashMap::new(),
+        animations: HashMap::new(),
     };
-    let mut visible = visible_physical_images(
+    let mut entries = capture_physical_image_entries(
         screen,
         cell_size,
         row_pitch,
+        min_render_pitch,
         bounds,
         viewport.cols,
         &mut presentations,
         &index,
         || Some(&virtual_anchors),
     );
-    append_unicode_placeholder_images(
-        &mut visible,
+    append_unicode_placeholder_entries(
+        &mut entries,
         screen,
         viewport.cols,
         bounds,
@@ -84,8 +332,8 @@ pub(crate) fn visible_images(
         &mut presentations,
         &index,
     );
-    visible.sort_by_key(visible_image_draw_order);
-    visible.into_iter()
+    entries.sort_by_key(|entry| visible_image_draw_order(&entry.image));
+    entries
 }
 
 pub(crate) fn referenced_kitty_image_ids(
@@ -117,7 +365,9 @@ pub(crate) fn placed_kitty_image_ids(screen: &Screen) -> impl Iterator<Item = u3
 struct KittyPresentations<'a> {
     store: &'a KittyImageStore,
     now: Instant,
+    capture_playback: bool,
     by_image: HashMap<u32, Option<KittyPresentation<'a>>>,
+    animations: HashMap<u32, Option<Arc<KittyAnimationSnapshot>>>,
 }
 
 impl KittyPresentations<'_> {
@@ -131,6 +381,19 @@ impl KittyPresentations<'_> {
             .entry(image_id)
             .or_insert_with(|| self.store.presentation(image_id, self.now))
             .as_ref()
+    }
+
+    fn animation(
+        &mut self,
+        image_id: u32,
+    ) -> Option<Arc<KittyAnimationSnapshot>> {
+        if !self.capture_playback {
+            return None;
+        }
+        self.animations
+            .entry(image_id)
+            .or_insert_with(|| self.store.animation_snapshot(image_id, self.now))
+            .clone()
     }
 }
 
@@ -146,17 +409,18 @@ fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
     )
 }
 
-fn visible_physical_images<'a>(
+fn capture_physical_image_entries<'a>(
     screen: &Screen,
     cell_size: (u32, u32),
     row_pitch: f32,
+    min_render_pitch: Option<f32>,
     (viewport_top, viewport_bottom): (usize, usize),
     viewport_cols: u32,
     presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
     virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
-) -> Vec<VisibleImage> {
-    let mut visible = Vec::new();
+) -> Vec<SnapshotImageEntry> {
+    let mut entries = Vec::new();
     let viewport_width = viewport_cols as f32 * cell_size.0 as f32;
     let active_base = image_active_rendered_base(screen);
     let archived = (active_base != 0)
@@ -209,18 +473,31 @@ fn visible_physical_images<'a>(
             Some(block) => image_screen_column(&block.grid.rows, row, col),
             None => active_image_screen_column(screen, rendered_base, row, col),
         };
+        let bottom_row = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom) - viewport_top;
         let cell_fit = protocol.render_fit(cell_size);
-        let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
-        if !physical_image_reaches_viewport(
-            img,
-            (screen_row, col),
-            cell_size.0,
-            row_pitch,
-            (viewport_width, (bottom - viewport_top) as f32 * row_pitch),
-        ) {
+        let reaches = if let Some(min_pitch) = min_render_pitch {
+            physical_image_may_reach_viewport(
+                img,
+                cell_fit,
+                (screen_row, col),
+                cell_size,
+                row_pitch,
+                min_pitch,
+                viewport_width,
+            )
+        } else {
+            physical_image_reaches_viewport(
+                img,
+                (screen_row, col),
+                cell_size.0,
+                row_pitch,
+                (viewport_width, bottom_row as f32 * row_pitch),
+            )
+        };
+        if !reaches {
             continue;
         }
-        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
+        let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in, playback) =
             match protocol {
                 PlacementKind::KittyShared {
                     image_id,
@@ -232,13 +509,30 @@ fn visible_physical_images<'a>(
                     };
                     let id =
                         physical_visible_image_id(image_id.get(), presentation.revision, img.id);
+                    let decoded = presentation.image.clone();
+                    let revision = presentation.revision;
+                    let next = presentation.next_frame_in;
+                    let playback = if next.is_some()
+                        && let Some(animation) = presentations.animation(image_id.get())
+                    {
+                        ImagePlayback::Kitty {
+                            animation,
+                            identity: KittyPlaybackIdentity::Physical {
+                                image_id: image_id.get(),
+                                placement_id: img.id,
+                            },
+                        }
+                    } else {
+                        ImagePlayback::Static
+                    };
                     (
-                        presentation.image.clone(),
+                        decoded,
                         Some(*source_rect),
                         id,
-                        Some(presentation.revision),
+                        Some(revision),
                         0,
-                        presentation.next_frame_in,
+                        next,
+                        playback,
                     )
                 }
                 inline => {
@@ -254,6 +548,13 @@ fn visible_physical_images<'a>(
                         }
                         _ => None,
                     };
+                    let playback = if next_frame_in.is_some() {
+                        ImagePlayback::Inline {
+                            placed_at: img.placed_at,
+                        }
+                    } else {
+                        ImagePlayback::Static
+                    };
                     (
                         image.clone(),
                         source_rect,
@@ -261,33 +562,41 @@ fn visible_physical_images<'a>(
                         None,
                         frame_index,
                         next_frame_in,
+                        playback,
                     )
                 }
             };
-        visible.push(VisibleImage {
-            image,
-            source_rect,
-            name: img.name.clone(),
-            id,
-            placement_order: img.id,
-            kitty_image_id: img.shared_kitty_image_id(),
-            kitty_pixel_revision,
-            screen_row: screen_row as i32,
-            screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-            clip_cell: None,
-            clip_bottom_row: clip_bottom.map(|row| (row - viewport_top) as u32),
-            cell_fit,
-            cell_x_offset: img.cell_x_offset,
-            cell_y_offset: img.cell_y_offset,
-            clipped_top_px: protocol.clipped_top_px(),
-            display_width: img.display_width,
-            display_height: img.display_height,
-            frame_index,
-            next_frame_in,
-            z_index: img.z_index,
+        entries.push(SnapshotImageEntry {
+            image: VisibleImage {
+                image,
+                source_rect,
+                name: img.name.clone(),
+                id,
+                placement_order: img.id,
+                kitty_image_id: img.shared_kitty_image_id(),
+                kitty_pixel_revision,
+                screen_row: screen_row as i32,
+                screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                clip_cell: None,
+                clip_bottom_row: clip_bottom.map(|row| (row - viewport_top) as u32),
+                cell_fit,
+                cell_x_offset: img.cell_x_offset,
+                cell_y_offset: img.cell_y_offset,
+                clipped_top_px: protocol.clipped_top_px(),
+                display_width: img.display_width,
+                display_height: img.display_height,
+                frame_index,
+                next_frame_in,
+                z_index: img.z_index,
+            },
+            screen_row,
+            screen_col: col,
+            bottom_row,
+            placeholder_row: None,
+            playback,
         });
     }
-    visible
+    entries
 }
 
 pub(crate) fn active_image_screen_column(
@@ -315,19 +624,159 @@ pub(crate) fn active_image_screen_column(
         })
 }
 
-fn physical_image_reaches_viewport(
-    image: &PlacedImage,
+fn visible_image_pixel_rect(
+    image: &VisibleImage,
+    cell_width: u32,
+    row_pitch: f32,
+) -> (f32, f32, f32, f32) {
+    let fitted = match image.cell_fit {
+        Some(crate::ImageCellFit::Iterm(fit)) => {
+            let [_, _, source_w, source_h] = image.source_bounds();
+            fit.resized_rect(
+                (source_w, source_h),
+                (image.cell_y_offset, image.display_height),
+                (cell_width as f32, row_pitch),
+            )
+            .map(|(x, y, width, height, crop)| (x, y, width, height - crop))
+        }
+        Some(fit @ crate::ImageCellFit::Kitty { .. }) => {
+            let [_, _, source_w, source_h] = image.source_bounds();
+            fit.kitty_rect((source_w, source_h), (cell_width as f32, row_pitch))
+        }
+        None => None,
+    };
+    fitted.unwrap_or((
+        image.cell_x_offset as f32,
+        image.cell_y_offset as f32,
+        image.display_width as f32,
+        image.display_height as f32,
+    ))
+}
+
+fn rect_reaches_viewport(
+    (x, y, width, height): (f32, f32, f32, f32),
     (screen_row, screen_col): (i64, i64),
     cell_width: u32,
     row_pitch: f32,
     (viewport_width, viewport_bottom): (f32, f32),
 ) -> bool {
-    let (x, y, width, height) = image.pixel_rect(cell_width, row_pitch);
     let left = screen_col as f32 * cell_width as f32 + x;
     let anchor_y = screen_row as f32 * row_pitch;
     // A trimmed fit can extend above its anchor, but that portion is cropped.
     left.max(0.0) < (left + width).min(viewport_width)
         && (anchor_y + y.max(0.0)).max(0.0) < (anchor_y + y + height).min(viewport_bottom)
+}
+
+fn visible_image_reaches_viewport(
+    image: &VisibleImage,
+    pos: (i64, i64),
+    cell_width: u32,
+    row_pitch: f32,
+    viewport: (f32, f32),
+) -> bool {
+    rect_reaches_viewport(
+        visible_image_pixel_rect(image, cell_width, row_pitch),
+        pos,
+        cell_width,
+        row_pitch,
+        viewport,
+    )
+}
+
+/// Conservative reachability check across `[min_pitch, +inf)` so offscreen
+/// scrollback images are discarded at capture time while placements visible at
+/// any supported render pitch (including undersized panes with Find open) are
+/// kept.
+fn physical_image_may_reach_viewport(
+    img: &PlacedImage,
+    cell_fit: Option<crate::ImageCellFit>,
+    (screen_row, screen_col): (i64, i64),
+    cell_size: (u32, u32),
+    _row_pitch: f32,
+    min_pitch: f32,
+    viewport_width: f32,
+) -> bool {
+    let cell_w = cell_size.0 as f32;
+    match cell_fit {
+        Some(crate::ImageCellFit::Kitty {
+            columns,
+            rows,
+            x_offset,
+            trimmed_rows,
+            ..
+        }) => {
+            if columns > 0 {
+                let left = screen_col as f32 * cell_w + x_offset as f32;
+                let right = screen_col as f32 * cell_w + columns as f32 * cell_w;
+                if left.max(0.0) >= right.min(viewport_width) {
+                    return false;
+                }
+            }
+            if screen_row >= 0 {
+                return true;
+            }
+            if rows > 0 {
+                screen_row + i64::from(rows.saturating_sub(trimmed_rows)) > 0
+            } else {
+                let (_, y, _, height) = img.pixel_rect(cell_size.0, min_pitch);
+                y + height > (-screen_row) as f32 * min_pitch
+            }
+        }
+        Some(crate::ImageCellFit::Iterm(fit)) => {
+            if screen_row >= 0 {
+                return true;
+            }
+            let (_, y, _, height) = img.pixel_rect(cell_size.0, cell_size.1.max(1) as f32);
+            let reaches_by_pixels = y + height > (-screen_row) as f32 * min_pitch;
+            fit.rows
+                .is_some_and(|rows| screen_row + i64::from(rows) > 0)
+                || reaches_by_pixels
+        }
+        None => {
+            let left = screen_col as f32 * cell_w + img.cell_x_offset as f32;
+            let right = left + img.display_width as f32;
+            if left.max(0.0) >= right.min(viewport_width) {
+                return false;
+            }
+            if screen_row >= 0 {
+                return true;
+            }
+            (img.cell_y_offset as f32 + img.display_height as f32)
+                > (-screen_row) as f32 * min_pitch
+        }
+    }
+}
+
+fn physical_image_reaches_viewport(
+    image: &PlacedImage,
+    pos: (i64, i64),
+    cell_width: u32,
+    row_pitch: f32,
+    viewport: (f32, f32),
+) -> bool {
+    rect_reaches_viewport(
+        image.pixel_rect(cell_width, row_pitch),
+        pos,
+        cell_width,
+        row_pitch,
+        viewport,
+    )
+}
+
+fn placeholder_cell_intersects_rect(
+    animated_rect: Option<(f32, f32, f32, f32)>,
+    col: u32,
+    cell_row: u32,
+    image_screen_col: i32,
+    cell_width: f32,
+    row_pitch: f32,
+) -> bool {
+    animated_rect.is_some_and(|(x, y, width, height)| {
+        let left = (col as i64 - i64::from(image_screen_col)) as f32 * cell_width;
+        let top = cell_row as f32 * row_pitch;
+        x.max(left) < (x + width).min(left + cell_width)
+            && y.max(top) < (y + height).min(top + row_pitch)
+    })
 }
 
 fn append_placeholder_references(
@@ -394,8 +843,8 @@ fn for_each_identity(
     }
 }
 
-fn append_unicode_placeholder_images(
-    visible: &mut Vec<VisibleImage>,
+fn append_unicode_placeholder_entries(
+    entries: &mut Vec<SnapshotImageEntry>,
     screen: &Screen,
     cols: u32,
     (viewport_top, viewport_bottom): (usize, usize),
@@ -414,8 +863,8 @@ fn append_unicode_placeholder_images(
         if start >= end {
             return;
         }
-        append_unicode_placeholder_images_from_rows(
-            visible,
+        append_unicode_placeholder_entries_from_rows(
+            entries,
             screen,
             &mut placements,
             rows.iter()
@@ -443,6 +892,120 @@ fn append_unicode_placeholder_images(
         }
     }
     append_rows(rendered_base, &screen.grid.rows);
+}
+
+fn append_unicode_placeholder_entries_from_rows<'a>(
+    entries: &mut Vec<SnapshotImageEntry>,
+    screen: &Screen,
+    placements: &mut HashMap<(u32, u32), Option<VirtualImage>>,
+    rows: impl Iterator<Item = (usize, &'a Row)>,
+    viewport_top: usize,
+    viewport_cols: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
+    presentations: &mut KittyPresentations<'_>,
+    index: &KittyPlacementIndex,
+) {
+    let mut resolved = PlaceholderLookup::default();
+    for (row_index, row) in rows {
+        if !row.may_have_kitty_placeholder() {
+            continue;
+        }
+        let column_scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+        visit_resolved_placeholders(
+            screen,
+            row,
+            row.line_attr.display_cols(viewport_cols),
+            index,
+            &mut resolved,
+            |col, cell, placement| {
+                let image_id = placement.image_id;
+                let entry = placements
+                    .entry((image_id, placement.placement_id))
+                    .or_insert_with(|| virtual_image(presentations, placement, cell_size));
+                let Some(image) = entry else {
+                    return;
+                };
+                let screen_row = (row_index - viewport_top) as i32;
+                let clip_col = col as u32 * column_scale;
+                let piece = VisibleImage {
+                    image: image.source.clone(),
+                    source_rect: Some(image.source_rect),
+                    name: None,
+                    id: image.id,
+                    placement_order: placement.identity,
+                    kitty_image_id: Some(image_id),
+                    kitty_pixel_revision: Some(image.pixel_revision),
+                    screen_row: screen_row - cell.row as i32,
+                    screen_col: (col as i32 - cell.col as i32) * column_scale as i32,
+                    clip_cell: None,
+                    clip_bottom_row: None,
+                    cell_fit: Some(crate::ImageCellFit::Kitty {
+                        columns: placement.columns,
+                        rows: placement.rows,
+                        x_offset: placement.cell_x_offset,
+                        y_offset: placement.cell_y_offset,
+                        trimmed_rows: 0,
+                        crop: 0.0,
+                        column_scale,
+                    }),
+                    cell_x_offset: image.layout.x.saturating_mul(column_scale),
+                    cell_y_offset: image.layout.y,
+                    clipped_top_px: 0,
+                    display_width: image.layout.width.saturating_mul(column_scale),
+                    display_height: image.layout.height,
+                    frame_index: 0,
+                    next_frame_in: image.next_frame_in,
+                    z_index: placement.z_index,
+                };
+                let playback = if let Some(animation) = &image.animation {
+                    ImagePlayback::Kitty {
+                        animation: Arc::clone(animation),
+                        identity: KittyPlaybackIdentity::Virtual {
+                            image_id,
+                            placement_generation: placement.generation,
+                            placement_id: placement.placement_id,
+                        },
+                    }
+                } else {
+                    ImagePlayback::Static
+                };
+                let cell_width = cell_size.0 as f32;
+                let animated_rect = piece.next_frame_in.and_then(|_| {
+                    let [_, _, width, height] = piece.source_bounds();
+                    piece
+                        .cell_fit?
+                        .kitty_rect((width, height), (cell_width, row_pitch))
+                });
+                for col in clip_col..(clip_col + column_scale).min(viewport_cols) {
+                    let next_frame_in = piece.next_frame_in.filter(|_| {
+                        placeholder_cell_intersects_rect(
+                            animated_rect,
+                            col,
+                            cell.row,
+                            piece.screen_col,
+                            cell_width,
+                            row_pitch,
+                        )
+                    });
+                    let piece_row = i64::from(piece.screen_row);
+                    let piece_col = i64::from(piece.screen_col);
+                    entries.push(SnapshotImageEntry {
+                        image: VisibleImage {
+                            clip_cell: Some((screen_row as u32, col)),
+                            next_frame_in,
+                            ..piece.clone()
+                        },
+                        screen_row: piece_row,
+                        screen_col: piece_col,
+                        bottom_row: 0,
+                        placeholder_row: Some(cell.row),
+                        playback: playback.clone(),
+                    });
+                }
+            },
+        );
+    }
 }
 
 fn command_blocks_rendered_for_images(screen: &Screen) -> bool {
@@ -702,101 +1265,6 @@ fn merge_anchor(
         .or_insert((top, left));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_unicode_placeholder_images_from_rows<'a>(
-    visible: &mut Vec<VisibleImage>,
-    screen: &Screen,
-    placements: &mut HashMap<(u32, u32), Option<VirtualImage>>,
-    rows: impl Iterator<Item = (usize, &'a Row)>,
-    viewport_top: usize,
-    viewport_cols: u32,
-    cell_size: (u32, u32),
-    row_pitch: f32,
-    presentations: &mut KittyPresentations<'_>,
-    index: &KittyPlacementIndex,
-) {
-    let mut resolved = PlaceholderLookup::default();
-    for (row_index, row) in rows {
-        if !row.may_have_kitty_placeholder() {
-            continue;
-        }
-        let column_scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
-        visit_resolved_placeholders(
-            screen,
-            row,
-            row.line_attr.display_cols(viewport_cols),
-            index,
-            &mut resolved,
-            |col, cell, placement| {
-                let image_id = placement.image_id;
-                let entry = placements
-                    .entry((image_id, placement.placement_id))
-                    .or_insert_with(|| virtual_image(presentations, placement, cell_size));
-                let Some(image) = entry else {
-                    return;
-                };
-                let screen_row = (row_index - viewport_top) as i32;
-                let clip_col = col as u32 * column_scale;
-                let piece = VisibleImage {
-                    image: image.source.clone(),
-                    source_rect: Some(image.source_rect),
-                    name: None,
-                    id: image.id,
-                    placement_order: placement.identity,
-                    kitty_image_id: Some(image_id),
-                    kitty_pixel_revision: Some(image.pixel_revision),
-                    screen_row: screen_row - cell.row as i32,
-                    screen_col: (col as i32 - cell.col as i32) * column_scale as i32,
-                    clip_cell: None,
-                    clip_bottom_row: None,
-                    cell_fit: Some(crate::ImageCellFit::Kitty {
-                        columns: placement.columns,
-                        rows: placement.rows,
-                        x_offset: placement.cell_x_offset,
-                        y_offset: placement.cell_y_offset,
-                        trimmed_rows: 0,
-                        crop: 0.0,
-                        column_scale,
-                    }),
-                    cell_x_offset: image.layout.x.saturating_mul(column_scale),
-                    cell_y_offset: image.layout.y,
-                    clipped_top_px: 0,
-                    display_width: image.layout.width.saturating_mul(column_scale),
-                    display_height: image.layout.height,
-                    frame_index: 0,
-                    next_frame_in: image.next_frame_in,
-                    z_index: placement.z_index,
-                };
-                let cell_width = cell_size.0 as f32;
-                let animated_rect = piece.next_frame_in.and_then(|_| {
-                    let [_, _, width, height] = piece.source_bounds();
-                    piece
-                        .cell_fit?
-                        .kitty_rect((width, height), (cell_width, row_pitch))
-                });
-                // The renderer clips each piece to one physical terminal cell.
-                // A cell containing only letterboxing needs no animation timer.
-                for col in clip_col..(clip_col + column_scale).min(viewport_cols) {
-                    let next_frame_in = piece.next_frame_in.filter(|_| {
-                        let Some((x, y, width, height)) = animated_rect else {
-                            return false;
-                        };
-                        let left = (col as i64 - i64::from(piece.screen_col)) as f32 * cell_width;
-                        let top = cell.row as f32 * row_pitch;
-                        x.max(left) < (x + width).min(left + cell_width)
-                            && y.max(top) < (y + height).min(top + row_pitch)
-                    });
-                    visible.push(VisibleImage {
-                        clip_cell: Some((screen_row as u32, col)),
-                        next_frame_in,
-                        ..piece.clone()
-                    });
-                }
-            },
-        );
-    }
-}
-
 fn visit_resolved_placeholders<'a>(
     screen: &Screen,
     row: &Row,
@@ -973,6 +1441,7 @@ struct VirtualImage {
     pixel_revision: u64,
     layout: crate::graphics::layout::ImageLayout,
     next_frame_in: Option<std::time::Duration>,
+    animation: Option<Arc<KittyAnimationSnapshot>>,
 }
 
 fn virtual_image(
@@ -988,26 +1457,30 @@ fn virtual_image(
         placement.src_w,
         placement.src_h,
     ];
-    let image = presentation.image;
-    let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
+    let image = presentation.image.clone();
+    let revision = presentation.revision;
+    let next_frame_in = presentation.next_frame_in;
+    let [_, _, width, height] = image41::kitty::source_rect(&image, source_rect);
     let layout = crate::graphics::layout::kitty_image_layout(
         (width, height),
         (placement.columns, placement.rows),
         cell_size,
         (placement.cell_x_offset, placement.cell_y_offset),
     )?;
+    let animation = next_frame_in.and_then(|_| presentations.animation(image_id));
     Some(VirtualImage {
-        source: image.clone(),
+        source: image,
         source_rect,
         id: virtual_visible_image_id(
             image_id,
-            presentation.revision,
+            revision,
             placement.generation,
             placement.placement_id,
         ),
         layout,
-        pixel_revision: presentation.revision,
-        next_frame_in: presentation.next_frame_in,
+        pixel_revision: revision,
+        next_frame_in,
+        animation,
     })
 }
 

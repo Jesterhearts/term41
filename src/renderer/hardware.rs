@@ -27,7 +27,6 @@ use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::terminal_cursor_blinks;
 use smol_str::SmolStr;
 use terminal41::TermSnapshotOutput;
-use terminal41::Terminal;
 use terminal41::TerminalThread;
 use terminal41::VisibleImage;
 use view41::ViewMetrics;
@@ -69,13 +68,12 @@ use crate::window_host::headless_host;
 
 /// Render-only handle for a single terminal pane. The GPU presenter reads
 /// snapshots and route presentation state through this handle without touching
-/// PTY ownership, recording, or command-editor state. Holds a weak reference
-/// to `TerminalThread` so closing a tab stops the parser before dropping its
-/// PTY even if a scene sync has not been drained yet.
+/// terminal state, PTY ownership, recording, or command-editor state. Holds a
+/// weak reference to `TerminalThread` so closing a tab stops the parser before
+/// dropping its PTY even if a scene sync has not been drained yet.
 #[derive(Clone)]
 pub(crate) struct PaneRenderHandle {
     pub(crate) id: ViewId,
-    pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal_thread: Weak<TerminalThread>,
     pub(crate) route: Arc<SessionRoute>,
@@ -86,7 +84,6 @@ impl PaneRenderHandle {
     pub(crate) fn from_pane(pane: &PaneSession) -> Self {
         Self {
             id: pane.id,
-            terminal: pane.terminal.clone(),
             snapshot_output: pane.snapshot_output.clone(),
             terminal_thread: Arc::downgrade(&pane.terminal_worker),
             route: pane.route.clone(),
@@ -1108,7 +1105,6 @@ impl GpuPresenter {
                     source: WindowFrameSource {
                         id: pane.id,
                         route: &pane.route,
-                        terminal: &pane.terminal,
                         worker_failed: pane
                             .terminal_thread
                             .upgrade()
@@ -1670,7 +1666,6 @@ fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
         prepare_terminal_frame(
             &incoming,
             &tab.route,
-            &tab.terminal,
             false,
             FrameRowPitch::Fixed(16.0),
             None,
@@ -1757,7 +1752,6 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
                         terminal: prepare_terminal_frame(
                             &snapshot,
                             &tab.route,
-                            &tab.terminal,
                             false,
                             FrameRowPitch::Fixed(16.0),
                             None,

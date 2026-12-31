@@ -87,7 +87,6 @@ fn software_frame_source(
         id: tab_id,
         presentation_owner,
         route: &pane.route,
-        terminal: &pane.terminal,
         worker_failed: pane.terminal_worker.has_failed(),
     }
 }
@@ -101,7 +100,6 @@ fn prepare_software_terminal_frame(
     prepare_terminal_frame(
         snapshot,
         source.route,
-        source.terminal,
         source.worker_failed,
         FrameRowPitch::Fixed(16.0),
         None,

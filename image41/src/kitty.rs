@@ -22,6 +22,7 @@ mod decode;
 
 pub use action::*;
 pub use animation::KittyAnimationError;
+pub use animation::KittyAnimationSnapshot;
 pub use animation::KittyFrameEdit;
 pub use animation::KittyFrameIdentity;
 pub use animation::KittyPresentation;

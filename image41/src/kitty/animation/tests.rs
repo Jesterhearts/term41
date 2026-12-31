@@ -479,7 +479,7 @@ fn loading_can_expire_a_gap_that_predates_the_clock() {
     let mut store = store();
     append(&mut store, [255, 255, 255, 255], "z=-1", now);
     // Force underflow even on platforms that support instants before boot.
-    store.images.get_mut(&7).unwrap().frames[0].gap = Duration::MAX;
+    Arc::make_mut(&mut store.images.get_mut(&7).unwrap().frames)[0].gap = Duration::MAX;
     control(&mut store, "s=2,c=2", now);
     assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
 

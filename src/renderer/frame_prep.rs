@@ -51,7 +51,6 @@ pub(crate) struct PreparedTerminalFrame {
 pub(crate) struct WindowFrameSource<'a> {
     pub id: ViewId,
     pub route: &'a Arc<session::SessionRoute>,
-    pub terminal: &'a Mutex<terminal41::Terminal>,
     pub worker_failed: bool,
     pub presentation_owner: session::PresenterId,
 }
@@ -201,6 +200,7 @@ pub(crate) fn prepare_window_frame(
     fonts: Option<&mut font41::FontSystem>,
 ) -> PreparedWindowFrame {
     let mut panes = Vec::with_capacity(pane_sources.len());
+    let mut incoming_snapshots = Vec::with_capacity(pane_sources.len());
     for pane in pane_sources {
         let refreshed = pane
             .output
@@ -209,12 +209,11 @@ pub(crate) fn prepare_window_frame(
         let fallback = snapshots
             .snapshot_for(pane.source.id)
             .unwrap_or(&snapshots.active);
-        let incoming = refreshed.as_ref().unwrap_or(fallback);
+        let incoming = refreshed.unwrap_or_else(|| Arc::clone(fallback));
         let focused = pane.source.id == active_id;
         let terminal = prepare_terminal_frame(
-            incoming,
+            &incoming,
             pane.source.route,
-            pane.source.terminal,
             pane.source.worker_failed,
             FrameRowPitch::FitPane {
                 cell_height: view_metrics.cell_height,
@@ -222,6 +221,7 @@ pub(crate) fn prepare_window_frame(
             },
             focused.then_some(script_status).flatten(),
         );
+        incoming_snapshots.push(incoming);
         panes.push(PreparedPane {
             id: pane.source.id,
             rect: pane.rect,
@@ -301,21 +301,16 @@ pub(crate) fn prepare_window_frame(
             f64::from(ctx.pointer.1),
             term41::split::DIVIDER_HIT_SLOP,
         )
-        && let Some((pane, pane_source)) = panes
+        && let Some((pane, latest)) = panes
             .iter_mut()
-            .zip(pane_sources)
+            .zip(&incoming_snapshots)
             .find(|(pane, _)| pane.id == view_id)
     {
         let popup_rect = completion_popup
             .filter(|(popup_id, _)| *popup_id == pane.id)
             .map(|(_, rect)| rect);
-        pane.terminal.hovered_link = resolve_hovered_link_for_pane(
-            &ctx,
-            pane.rect,
-            &pane.terminal,
-            pane_source.source.terminal,
-            popup_rect,
-        );
+        pane.terminal.hovered_link =
+            resolve_hovered_link_for_pane(&ctx, pane.rect, &pane.terminal, latest, popup_rect);
     }
     let dividers = dividers
         .iter()
@@ -754,7 +749,6 @@ fn prepare_pending_terminal_frame(
 pub(crate) fn prepare_terminal_frame(
     incoming: &Arc<terminal41::TermSnapshot>,
     route: &session::SessionRoute,
-    terminal: &Mutex<terminal41::Terminal>,
     worker_failed: bool,
     row_pitch: FrameRowPitch,
     script_status: Option<(&StatusText, u64)>,
@@ -786,27 +780,7 @@ pub(crate) fn prepare_terminal_frame(
         }
         let sampled_at = Instant::now();
         let pitch = std::cell::LazyCell::new(|| row_pitch.resolve(incoming));
-        // Only resample animations or pitch-dependent clipping when the
-        // producer still has this grid. Never wait for or mix in newer rows.
-        let images = if incoming.visuals.needs_image_sample(|| *pitch)
-            && let Some(terminal) = terminal.try_lock()
-            && terminal.matches_render_snapshot(incoming)
-        {
-            terminal41::view::visible_image_sources_at_pitch(
-                terminal.active(),
-                terminal.viewport(),
-                terminal.viewport_offset(),
-                terminal.cell_height(),
-                terminal.cell_width(),
-                *pitch,
-                terminal.kitty_images(),
-                terminal.palette(),
-                sampled_at,
-            )
-            .collect()
-        } else {
-            incoming.visuals.images.clone()
-        };
+        let images = incoming.visuals.sample_images(|| *pitch, sampled_at);
         let mut snapshot = incoming.clone();
         if let Some(prompt) = &incoming.visuals.sticky_prompt
             && sticky_prompt_can_cover_top_row(&snapshot)
@@ -851,38 +825,36 @@ fn capture_url_hover(
 }
 
 fn hover_blocked_by_mouse_tracking(
-    snapshot: &terminal41::TermSnapshot,
-    terminal: &terminal41::Terminal,
+    displayed: &terminal41::TermSnapshot,
+    latest: &terminal41::TermSnapshot,
     modifiers: crate::window_host::UrlHoverModifiers,
     viewport_row: u32,
 ) -> bool {
-    if modifiers.shift && !terminal.pane().modes.reports_shift_mouse() {
+    if modifiers.shift && !latest.reports_shift_mouse {
         return false;
     }
-    let live_tracking =
-        terminal41::host::mouse_tracking_enabled(terminal.pane().modes.mouse_tracking);
-    let displayed_tracking = terminal41::host::mouse_tracking_enabled(snapshot.mouse_tracking);
-    let viewport = terminal.viewport();
-    let scene_matches = snapshot.on_alt_screen == terminal.on_alt_screen()
-        && snapshot.mouse_tracking == terminal.pane().modes.mouse_tracking
-        && snapshot.viewport_cols == viewport.cols
-        && snapshot.viewport_rows == viewport.rows
-        && snapshot.viewport_offset == terminal.viewport_offset()
-        && snapshot.total_rows == terminal41::view::total_rows(terminal.active(), viewport)
-        && snapshot.search_active == terminal.search().is_active();
+    let latest_tracking = terminal41::host::mouse_tracking_enabled(latest.mouse_tracking);
+    let displayed_tracking = terminal41::host::mouse_tracking_enabled(displayed.mouse_tracking);
+    let scene_matches = displayed.on_alt_screen == latest.on_alt_screen
+        && displayed.mouse_tracking == latest.mouse_tracking
+        && displayed.viewport_cols == latest.viewport_cols
+        && displayed.viewport_rows == latest.viewport_rows
+        && displayed.viewport_offset == latest.viewport_offset
+        && displayed.total_rows == latest.total_rows
+        && displayed.search_active == latest.search_active;
     if !scene_matches {
-        return live_tracking || displayed_tracking;
+        return latest_tracking || displayed_tracking;
     }
-    if !live_tracking {
+    if !latest_tracking {
         return false;
     }
     // Match `mouse_report_position_on_live_scene`: clicks on displayed pinned
     // prompts and scrollback rows have no application report position, so they
     // fall through to the terminal.
-    if renderer41::frame_state::sticky_prompt_covers_row(snapshot, viewport_row) {
+    if renderer41::frame_state::sticky_prompt_covers_row(displayed, viewport_row) {
         return false;
     }
-    snapshot
+    displayed
         .host_mouse_row_at_viewport_row(viewport_row)
         .is_some()
 }
@@ -969,7 +941,7 @@ fn resolve_hovered_link_for_pane(
     ctx: &UrlHoverContext,
     pane_rect: ViewRect,
     terminal_frame: &PreparedTerminalFrame,
-    terminal: &Mutex<terminal41::Terminal>,
+    latest: &terminal41::TermSnapshot,
     completion_popup: Option<(f32, f32, f32, f32)>,
 ) -> Option<Vec<terminal41::HoveredUrlRow>> {
     if terminal_frame.is_suspended_interaction() {
@@ -1002,14 +974,7 @@ fn resolve_hovered_link_for_pane(
             && renderer41::layout::snapshot_display_row(row.screen_row, snapshot, offset) == hit.row
     })?;
 
-    if let Some(guard) = terminal.try_lock() {
-        if hover_blocked_by_mouse_tracking(snapshot, &guard, ctx.modifiers, hit.row) {
-            return None;
-        }
-    } else if terminal41::host::mouse_tracking_enabled(snapshot.mouse_tracking) {
-        // Without locking the terminal we cannot verify whether XTSHIFTESCAPE
-        // claimed Shift, so suppress hover underlines while mouse tracking is
-        // active until the next frame can inspect the terminal modes.
+    if hover_blocked_by_mouse_tracking(snapshot, latest, ctx.modifiers, hit.row) {
         return None;
     }
     terminal41::url::plain_text_url_at_snapshot(snapshot, row.screen_row, hit.col)
@@ -1031,7 +996,6 @@ fn sticky_prompt_reuses_the_published_row_and_skips_cloning_when_covered() {
         prepare_terminal_frame(
             snapshot,
             &tab.route,
-            &tab.terminal,
             false,
             FrameRowPitch::Fixed(16.0),
             None,
@@ -1067,7 +1031,6 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
         prepare_terminal_frame(
             incoming,
             &tab.route,
-            &tab.terminal,
             false,
             FrameRowPitch::Fixed(16.0),
             Some((&script, 1)),
@@ -1130,7 +1093,6 @@ fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
         prepare_terminal_frame(
             snapshot,
             &tab.route,
-            &tab.terminal,
             false,
             FrameRowPitch::Fixed(15.5),
             None,
@@ -1203,6 +1165,7 @@ pub(super) fn empty_window_snapshot(
         on_alt_screen: false,
         command_editor_hidden: true,
         mouse_tracking: terminal41::MouseTracking::Off,
+        reports_shift_mouse: false,
         synchronized_update_active: false,
         synchronized_scene: None,
         current_title: None,
@@ -1237,7 +1200,6 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
                 id: tab.id,
                 presentation_owner: tab.presentation_owner,
                 route: &tab.route,
-                terminal: &tab.terminal,
                 worker_failed: false,
             },
             output: &output,
@@ -1315,19 +1277,20 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         }])
     );
 
-    // When the terminal lock is contended while mouse tracking is active,
-    // fallback hover suppresses the underline rather than guessing whether
-    // XTSHIFTESCAPE claimed Shift.
+    // Hover resolution relies strictly on the published snapshot, so holding
+    // the terminal lock never suppresses Ctrl+Shift hover, while XTSHIFTESCAPE
+    // (`reports_shift_mouse`) suppresses it directly from the snapshot.
+    let (_, contended_output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
+    let contended_output = Mutex::new(contended_output);
     let _busy = tab.terminal.lock();
     let contended_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: tab.id,
             presentation_owner: tab.presentation_owner,
             route: &tab.route,
-            terminal: &tab.terminal,
             worker_failed: false,
         },
-        output: &tab.snapshot_output,
+        output: &contended_output,
         rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
     }];
     let contended_snapshots = WindowSnapshots {
@@ -1349,7 +1312,28 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         &input,
         None,
     );
-    assert_eq!(contended.panes[0].terminal.hovered_link, None);
+    assert_eq!(
+        contended.panes[0].terminal.hovered_link,
+        Some(vec![terminal41::HoveredUrlRow {
+            screen_row: 0,
+            start_col: 4,
+            end_col: 25,
+        }])
+    );
+    drop(_busy);
+
+    let shift_claimed_snapshot = {
+        let mut terminal = tab.terminal.lock();
+        processor.process_bytes(&mut terminal, b"\x1b[>1s");
+        Arc::new(terminal41::snapshot_terminal(&mut terminal))
+    };
+    assert!(shift_claimed_snapshot.reports_shift_mouse);
+    assert_eq!(
+        make_frame(&input, &shift_claimed_snapshot).panes[0]
+            .terminal
+            .hovered_link,
+        None
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -1386,7 +1370,6 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
                 id: tab.id,
                 presentation_owner: tab.presentation_owner,
                 route: &tab.route,
-                terminal: &tab.terminal,
                 worker_failed: false,
             },
             output: &output,
@@ -1474,7 +1457,6 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
             id: sticky_tab.id,
             presentation_owner: sticky_tab.presentation_owner,
             route: &sticky_tab.route,
-            terminal: &sticky_tab.terminal,
             worker_failed: false,
         },
         output: &sticky_output,
@@ -1529,7 +1511,6 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
             id: sticky_tab.id,
             presentation_owner: sticky_tab.presentation_owner,
             route: &sticky_tab.route,
-            terminal: &sticky_tab.terminal,
             worker_failed: false,
         },
         output: &home_output,
@@ -1612,7 +1593,6 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
                     id: left_tab.id,
                     presentation_owner: left_tab.presentation_owner,
                     route: &left_tab.route,
-                    terminal: &left_tab.terminal,
                     worker_failed: false,
                 },
                 output: &left_out,
@@ -1623,7 +1603,6 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
                     id: right_tab.id,
                     presentation_owner: right_tab.presentation_owner,
                     route: &right_tab.route,
-                    terminal: &right_tab.terminal,
                     worker_failed: false,
                 },
                 output: &right_out,
@@ -1719,7 +1698,6 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
                 id: unfocused_tab.id,
                 presentation_owner: unfocused_tab.presentation_owner,
                 route: &unfocused_tab.route,
-                terminal: &unfocused_tab.terminal,
                 worker_failed: false,
             },
             output: &unfocused_out,
@@ -1730,7 +1708,6 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
                 id: right_tab.id,
                 presentation_owner: right_tab.presentation_owner,
                 route: &right_tab.route,
-                terminal: &right_tab.terminal,
                 worker_failed: false,
             },
             output: &right_out,
@@ -1816,7 +1793,6 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
             id: tab.id,
             presentation_owner: tab.presentation_owner,
             route: &tab.route,
-            terminal: &tab.terminal,
             worker_failed: false,
         },
         output: &output,
@@ -1825,6 +1801,74 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
     let snapshots = WindowSnapshots {
         tabs: vec![(tab.id, frozen_snapshot.clone())],
         active: frozen_snapshot,
+    };
+    let frame = prepare_window_frame(
+        tab.id,
+        &pane_sources,
+        &[],
+        snapshots,
+        view41::ViewMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+        },
+        None,
+        None,
+        &input,
+        None,
+    );
+    assert_eq!(frame.panes[0].terminal.hovered_link, None);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn ctrl_hover_suppresses_links_when_synchronized_update_enables_mouse_tracking() {
+    let (tab, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let mut processor = TerminalProcessor::new();
+    let initial = {
+        let mut terminal = tab.terminal.lock();
+        processor.process_bytes(&mut terminal, b"\x1b[?1049hSee https://hover.example now");
+        Arc::new(terminal41::snapshot_terminal(&mut terminal))
+    };
+    let painted = prepare_terminal_frame(
+        &initial,
+        &tab.route,
+        false,
+        FrameRowPitch::Fixed(20.0),
+        None,
+    );
+    painted.commit_if_presented(&tab.route, true);
+
+    // A synchronized update enables mouse tracking after the displayed scene
+    // was committed. Hover must suppress links against the latest snapshot.
+    let synced = {
+        let mut terminal = tab.terminal.lock();
+        processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[?1000h");
+        Arc::new(terminal41::snapshot_terminal(&mut terminal))
+    };
+    let (_, output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
+    let output = Mutex::new(output);
+    let input = Mutex::new(SharedPresentation {
+        image_hover_pointer: Some((65.0, 10.0)),
+        url_hover_modifiers: crate::window_host::UrlHoverModifiers {
+            ctrl_no_alt: true,
+            shift: false,
+        },
+        ..Default::default()
+    });
+    let pane_sources = [PaneFrameSource {
+        source: WindowFrameSource {
+            id: tab.id,
+            presentation_owner: tab.presentation_owner,
+            route: &tab.route,
+            worker_failed: false,
+        },
+        output: &output,
+        rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
+    }];
+    let snapshots = WindowSnapshots {
+        tabs: vec![(tab.id, synced.clone())],
+        active: synced,
     };
     let frame = prepare_window_frame(
         tab.id,

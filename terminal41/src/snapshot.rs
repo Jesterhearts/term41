@@ -241,6 +241,9 @@ pub struct TermSnapshot {
     /// True while the command editor should not render or intercept input.
     pub command_editor_hidden: bool,
     pub mouse_tracking: crate::MouseTracking,
+    /// True when `XTSHIFTESCAPE` routes Shift+mouse directly to the
+    /// application.
+    pub reports_shift_mouse: bool,
     pub synchronized_update_active: bool,
     pub synchronized_scene: Option<Arc<SynchronizedScene>>,
     pub current_title: Option<String>,
@@ -274,10 +277,9 @@ pub struct SnapshotVisuals {
     /// Set at publication when tracing frame age, before the buffer swap.
     pub published_at: Option<Instant>,
     pub sticky_prompt: Option<Arc<RowSnapshot>>,
-    /// Fallback when the parser has moved ahead. Cropping and animation
-    /// reflect the nominal row pitch and time at capture.
+    /// Placements sampled at nominal row pitch and capture time.
     pub images: Arc<[crate::VisibleImage]>,
-    image_pitch: Option<f32>,
+    image_sampler: Option<Arc<crate::screen::placement::screen_images::SnapshotImageSampler>>,
 }
 
 impl std::fmt::Debug for SnapshotVisuals {
@@ -311,19 +313,21 @@ impl SnapshotVisuals {
         self.owner_pane_id == pane_id && self.owner_view_id == view_id
     }
 
-    /// The captured placements are sufficient unless animation or the
-    /// window's actual row pitch can change the visible pixels.
-    pub fn needs_image_sample(
+    /// Sample visible image placements at the renderer's actual row pitch and
+    /// frame timestamp without touching live terminal state.
+    pub fn sample_images(
         &self,
         pitch: impl FnOnce() -> f32,
-    ) -> bool {
-        self.image_pitch.is_some_and(|captured| {
-            captured != pitch()
-                || self
-                    .images
-                    .iter()
-                    .any(|image| image.next_frame_in.is_some())
-        })
+        now: Instant,
+    ) -> Arc<[crate::VisibleImage]> {
+        let Some(sampler) = &self.image_sampler else {
+            return Arc::clone(&self.images);
+        };
+        let row_pitch = pitch();
+        if !sampler.needs_resample(row_pitch) {
+            return Arc::clone(&self.images);
+        }
+        sampler.sample(row_pitch, now)
     }
 }
 
@@ -433,18 +437,28 @@ fn capture_visuals(
     } else {
         nominal_height as f32
     };
-    snapshot.visuals.image_pitch = Some(row_pitch);
-    snapshot.visuals.images = crate::screen::placement::screen_images::visible_images(
+    // `view41::terminal_cell_pitch` stays >= nominal unless Find is open. With
+    // Find open, steady-state 1-row panes can compress down to 0.5px when the
+    // pane is shorter than one cell; multi-row panes keep a tight 0.5x floor so
+    // scrollback images far above the viewport are not retained unnecessarily.
+    let min_render_pitch = if snapshot.search_active && snapshot.total_rows <= 1 {
+        0.5
+    } else {
+        (row_pitch.min(nominal_height.max(1) as f32) * 0.5).max(1.0)
+    };
+    let (images, image_sampler) = crate::screen::placement::screen_images::capture_snapshot_images(
         screen,
         pane.viewport(),
         view.viewport_offset(pane),
         (pane.cell_width(), nominal_height),
         row_pitch,
+        min_render_pitch,
         pane.kitty_images(),
         now,
         Some(layout),
-    )
-    .collect();
+    );
+    snapshot.visuals.images = images;
+    snapshot.visuals.image_sampler = image_sampler;
 }
 
 pub fn sticky_prompt_for_snapshot(
@@ -837,7 +851,7 @@ pub(crate) fn snapshot_view_at(
             published_at: None,
             sticky_prompt: None,
             images: Arc::default(),
-            image_pitch: None,
+            image_sampler: None,
         },
         generation: view.snapshot.generation,
         rows,
@@ -862,6 +876,7 @@ pub(crate) fn snapshot_view_at(
         on_alt_screen: pane.on_alt_screen(),
         command_editor_hidden: command_editor_hidden(pane),
         mouse_tracking: pane.modes.mouse_tracking,
+        reports_shift_mouse: pane.modes.reports_shift_mouse(),
         synchronized_update_active,
         synchronized_scene,
         current_title: pane.metadata.current_title.clone(),
@@ -2946,5 +2961,146 @@ mod tests {
 
     fn snapshot_row_text(row: &RowSnapshot) -> String {
         row.cells.concat()
+    }
+
+    #[test]
+    fn snapshot_samples_kitty_animation_frames_without_terminal_access() {
+        use std::time::Duration;
+
+        let mut term = crate::test_support::TestTerm::new(10, 4, 20, 16, 8);
+        // Transmit 1x1 red root frame (id=7), append 1x1 green frame with 40ms
+        // gaps, start running animation, and place it.
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=f,f=32,s=1,v=1,i=7,z=40;AP8A/w==\x1b\\");
+        term.process(b"\x1b_Ga=a,i=7,r=1,z=40,s=3\x1b\\");
+
+        let start = Instant::now();
+        let snap = snapshot_at(&mut term.inner, start);
+        // Drop the terminal to prove sampling uses only the published snapshot.
+        drop(term);
+
+        let initial = snap.visuals.sample_images(|| 16.0, start);
+        assert_eq!(initial.len(), 1);
+        let next_in = initial[0]
+            .next_frame_in
+            .expect("running animation schedules next frame");
+
+        // Advance past the current frame's remaining gap so the test does not
+        // depend on scheduling latency between `term.process` and
+        // `snapshot_at`.
+        let later = snap
+            .visuals
+            .sample_images(|| 16.0, start + next_in + Duration::from_millis(1));
+        assert_eq!(later.len(), 1);
+        assert_ne!(
+            later[0].image.frames[0].pixels,
+            initial[0].image.frames[0].pixels
+        );
+        assert_ne!(later[0].id, initial[0].id);
+        assert_ne!(
+            later[0].kitty_pixel_revision,
+            initial[0].kitty_pixel_revision
+        );
+    }
+
+    #[test]
+    fn snapshot_samples_scrolled_pixel_image_tail_at_compressed_pitch() {
+        let mut term = crate::test_support::TestTerm::new(10, 2, 20, 16, 8);
+        // Place a 1x16px Kitty image on row 0, then scroll it one row above the
+        // viewport so at nominal 16px pitch it ends exactly at y = 0
+        // (invisible), while at compressed 12px pitch its bottom 4px tail
+        // enters the viewport.
+        let pixels = vec![255_u8; 16 * 4];
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pixels);
+        term.process(format!("\x1b_Ga=T,f=32,s=1,v=16,C=1;{encoded}\x1b\\").as_bytes());
+        term.process(b"\r\n\r\n");
+
+        let now = Instant::now();
+        let snap = snapshot_at(&mut term.inner, now);
+        drop(term);
+
+        assert!(snap.visuals.images.is_empty());
+        assert!(snap.visuals.sample_images(|| 16.0, now).is_empty());
+        let compressed = snap.visuals.sample_images(|| 12.0, now);
+        assert_eq!(compressed.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_retains_cell_fitted_kitty_image_visible_only_at_intermediate_pitch() {
+        let mut term = crate::test_support::TestTerm::new(10, 3, 20, 16, 8);
+        // 8x29 source, 1x3 cell fit, 13px Y offset on the last visible row (row
+        // 2). With Find open, capture pitch is 12px (where the centered fit is
+        // below the bottom of the 3-row viewport), while an intermediate render
+        // pitch of 15px places the top at y = 14.5px inside row 2.
+        let pixels = vec![255_u8; 8 * 29 * 4];
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pixels);
+        term.process(
+            format!("\x1b[3;1H\x1b_Ga=T,f=32,s=8,v=29,c=1,r=3,Y=13,C=1;{encoded}\x1b\\").as_bytes(),
+        );
+        term.inner.update_search(crate::view::SearchAction::Open);
+
+        let now = Instant::now();
+        let snap = snapshot_at(&mut term.inner, now);
+        drop(term);
+
+        assert!(snap.visuals.images.is_empty());
+        assert!(snap.visuals.sample_images(|| 12.0, now).is_empty());
+        let intermediate = snap.visuals.sample_images(|| 15.0, now);
+        assert_eq!(intermediate.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_resamples_fixed_pixel_image_with_vertical_offset_at_compressed_pitch() {
+        let mut term = crate::test_support::TestTerm::new(10, 3, 20, 16, 8);
+        // Fixed-pixel 1x1 Kitty image on the last visible row (row 2) with
+        // Y=13: visible at nominal pitch 16 (13 < 16), below viewport at pitch
+        // 12 (13 >= 12).
+        term.process(b"\x1b[3;1H\x1b_Ga=T,f=32,s=1,v=1,Y=13,C=1;/wAA/w==\x1b\\");
+
+        let now = Instant::now();
+        let snap = snapshot_at(&mut term.inner, now);
+        drop(term);
+
+        assert_eq!(snap.visuals.images.len(), 1);
+        assert_eq!(snap.visuals.sample_images(|| 16.0, now).len(), 1);
+        assert!(snap.visuals.sample_images(|| 12.0, now).is_empty());
+    }
+
+    #[test]
+    fn snapshot_drops_far_offscreen_scrollback_images_from_sampler() {
+        let mut term = crate::test_support::TestTerm::new(10, 3, 100, 16, 8);
+        let pixels = vec![255_u8; 16 * 4];
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pixels);
+        term.process(format!("\x1b_Ga=T,f=32,s=1,v=16,C=1;{encoded}\x1b\\").as_bytes());
+        assert_eq!(snapshot_terminal(&mut term.inner).visuals.images.len(), 1);
+
+        // Scroll well past the viewport so the image cannot reach row 0 even at
+        // compressed pitches.
+        term.process(b"\r\n".repeat(20).as_slice());
+
+        let now = Instant::now();
+        let snap = snapshot_at(&mut term.inner, now);
+        assert!(snap.visuals.images.is_empty());
+        assert!(snap.visuals.image_sampler.is_none());
+    }
+
+    #[test]
+    fn snapshot_retains_image_tail_for_undersized_pane_with_find_open() {
+        let mut term = crate::test_support::TestTerm::new(10, 1, 20, 16, 8);
+        // 1x4px Kitty image scrolled 1 row above a 1-row viewport. With Find
+        // open, capture uses pitch 8px, while an undersized 6px pane renders at
+        // pitch 3px (where the 4px image still has a 1px visible tail).
+        let pixels = vec![255_u8; 4 * 4];
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pixels);
+        term.process(format!("\x1b_Ga=T,f=32,s=1,v=4,C=1;{encoded}\x1b\\").as_bytes());
+        term.process(b"\r\n");
+        term.inner.update_search(crate::view::SearchAction::Open);
+
+        let now = Instant::now();
+        let snap = snapshot_at(&mut term.inner, now);
+        drop(term);
+
+        assert!(snap.visuals.images.is_empty());
+        assert_eq!(snap.visuals.sample_images(|| 3.0, now).len(), 1);
     }
 }

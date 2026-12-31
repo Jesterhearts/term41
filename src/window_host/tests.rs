@@ -1472,7 +1472,6 @@ fn frame_has_hovered_link(
             id: tab,
             presentation_owner: crate::session::PresenterId::next(),
             route: &endpoint.route,
-            terminal: &endpoint.terminal,
             worker_failed: false,
         },
         output: snapshot_output,

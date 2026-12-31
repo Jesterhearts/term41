@@ -62,6 +62,7 @@ pub fn empty_snapshot(
         on_alt_screen: false,
         command_editor_hidden: false,
         mouse_tracking: MouseTracking::Off,
+        reports_shift_mouse: false,
         synchronized_update_active: false,
         synchronized_scene: None,
         current_title: None,

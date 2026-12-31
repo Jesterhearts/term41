@@ -47,12 +47,36 @@ pub struct KittyPresentation<'a> {
     pub next_frame_in: Option<Duration>,
 }
 
+/// Immutable playback snapshot for an animated Kitty image, allowing renderers
+/// to advance animation frames purely from a published terminal snapshot.
+#[derive(Debug, Clone)]
+pub struct KittyAnimationSnapshot {
+    frames: Arc<Vec<AnimationFrame>>,
+    clock: PlaybackClock,
+}
+
+impl KittyAnimationSnapshot {
+    /// Sample this snapshot's playback clock at `now`.
+    pub fn presentation(
+        &self,
+        now: Instant,
+    ) -> KittyPresentation<'_> {
+        let position = playback_position(&self.frames, self.clock, now);
+        let frame = &self.frames[position.index];
+        KittyPresentation {
+            image: &frame.image,
+            revision: frame.revision,
+            next_frame_in: position.next_frame_in,
+        }
+    }
+}
+
 /// Stable frame identity within an image transmission. Deleting a frame
 /// invalidates it; editing pixels or changing the frame number does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KittyFrameIdentity(u64);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct AnimationFrame {
     image: DecodedImage,
     gap: Duration,
@@ -67,10 +91,8 @@ enum PlaybackMode {
     Running,
 }
 
-#[derive(Debug)]
-pub(super) struct StoredImage {
-    pub(super) update_generation: u64,
-    frames: Vec<AnimationFrame>,
+#[derive(Debug, Clone, Copy)]
+struct PlaybackClock {
     mode: PlaybackMode,
     current: usize,
     // An expired gap can reach further back than Instant can represent.
@@ -78,6 +100,13 @@ pub(super) struct StoredImage {
     frame_elapsed: Duration,
     completed_loops: u64,
     loop_limit: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(super) struct StoredImage {
+    pub(super) update_generation: u64,
+    frames: Arc<Vec<AnimationFrame>>,
+    clock: PlaybackClock,
 }
 
 struct PlaybackPosition {
@@ -95,18 +124,20 @@ impl StoredImage {
     ) -> Self {
         Self {
             update_generation: revision,
-            frames: vec![AnimationFrame {
+            frames: Arc::new(vec![AnimationFrame {
                 image,
                 gap: Duration::ZERO,
                 revision,
                 identity: KittyFrameIdentity(revision),
-            }],
-            mode: PlaybackMode::Stopped,
-            current: 0,
-            settled_at: Instant::now(),
-            frame_elapsed: Duration::ZERO,
-            completed_loops: 0,
-            loop_limit: None,
+            }]),
+            clock: PlaybackClock {
+                mode: PlaybackMode::Stopped,
+                current: 0,
+                settled_at: Instant::now(),
+                frame_elapsed: Duration::ZERO,
+                completed_loops: 0,
+                loop_limit: None,
+            },
         }
     }
 
@@ -154,28 +185,28 @@ pub(super) fn valid_image(image: &DecodedImage) -> bool {
 }
 
 fn playback_position(
-    image: &StoredImage,
+    frames: &[AnimationFrame],
+    clock: PlaybackClock,
     now: Instant,
 ) -> PlaybackPosition {
     let mut position = PlaybackPosition {
-        index: image.current,
+        index: clock.current,
         elapsed: Duration::ZERO,
-        completed_loops: image.completed_loops,
+        completed_loops: clock.completed_loops,
         finished: false,
         next_frame_in: None,
     };
-    if image.mode == PlaybackMode::Stopped {
+    if clock.mode == PlaybackMode::Stopped {
         return position;
     }
-    let mut elapsed = image
+    let mut elapsed = clock
         .frame_elapsed
-        .saturating_add(now.saturating_duration_since(image.settled_at));
-    if image.frames.len() == 1 {
-        position.elapsed = elapsed.min(image.frames[0].gap);
+        .saturating_add(now.saturating_duration_since(clock.settled_at));
+    if frames.len() == 1 {
+        position.elapsed = elapsed.min(frames[0].gap);
         return position;
     }
-    let (cycle, timed_frames) = image
-        .frames
+    let (cycle, timed_frames) = frames
         .iter()
         .fold((Duration::ZERO, 0), |(cycle, count), frame| {
             (cycle + frame.gap, count + usize::from(!frame.gap.is_zero()))
@@ -184,42 +215,45 @@ fn playback_position(
         return position;
     }
 
+    let last_timed_frame = || {
+        frames
+            .iter()
+            .rposition(|frame| !frame.gap.is_zero())
+            .unwrap_or(0)
+    };
+
     loop {
         // Skip whole cycles so a long-hidden tab takes O(frame count), not
         // O(elapsed time).
-        if position.index == 0 && image.mode == PlaybackMode::Running && elapsed >= cycle {
+        if position.index == 0 && clock.mode == PlaybackMode::Running && elapsed >= cycle {
             let cycles = (elapsed.as_nanos() / cycle.as_nanos()).min(u64::MAX as u128) as u64;
-            if image
+            if clock
                 .loop_limit
                 .is_some_and(|limit| cycles >= limit.saturating_sub(position.completed_loops))
             {
-                position.index = image
-                    .frames
-                    .iter()
-                    .rposition(|frame| !frame.gap.is_zero())
-                    .unwrap_or(0);
-                position.completed_loops = image.loop_limit.unwrap();
+                position.index = last_timed_frame();
+                position.completed_loops = clock.loop_limit.unwrap();
                 position.finished = true;
                 return position;
             }
             position.completed_loops = position.completed_loops.saturating_add(cycles);
             elapsed = crate::duration_from_nanos(elapsed.as_nanos() % cycle.as_nanos());
         }
-        let gap = image.frames[position.index].gap;
-        let last = position.index + 1 == image.frames.len();
+        let gap = frames[position.index].gap;
+        let last = position.index + 1 == frames.len();
         if elapsed < gap {
             position.elapsed = elapsed;
             let has_later_timed_frame = || {
-                image.frames[position.index + 1..]
+                frames[position.index + 1..]
                     .iter()
                     .any(|frame| !frame.gap.is_zero())
             };
-            let changes_frame = match image.mode {
+            let changes_frame = match clock.mode {
                 PlaybackMode::Loading => has_later_timed_frame(),
                 PlaybackMode::Running => {
                     // Ending the last loop holds its last timed frame, even if
                     // gapless frames follow it.
-                    let final_loop = image
+                    let final_loop = clock
                         .loop_limit
                         .is_some_and(|limit| limit.saturating_sub(position.completed_loops) <= 1);
                     timed_frames > 1 && (!final_loop || has_later_timed_frame())
@@ -231,15 +265,12 @@ fn playback_position(
             }
             return position;
         }
-        if image.mode == PlaybackMode::Loading {
+        if clock.mode == PlaybackMode::Loading {
             // Keep the last visible frame as the playhead while waiting.
             // The expired gap lets playback advance as soon as a timed frame
             // arrives.
             let next = position.index + 1;
-            let Some(offset) = image.frames[next..]
-                .iter()
-                .position(|frame| !frame.gap.is_zero())
-            else {
+            let Some(offset) = frames[next..].iter().position(|frame| !frame.gap.is_zero()) else {
                 position.elapsed = gap;
                 return position;
             };
@@ -249,21 +280,17 @@ fn playback_position(
         }
         if last {
             position.completed_loops = position.completed_loops.saturating_add(1);
-            if image
+            if clock
                 .loop_limit
                 .is_some_and(|limit| position.completed_loops >= limit)
             {
-                position.index = image
-                    .frames
-                    .iter()
-                    .rposition(|frame| !frame.gap.is_zero())
-                    .unwrap_or(0);
+                position.index = last_timed_frame();
                 position.finished = true;
                 return position;
             }
         }
         elapsed -= gap;
-        position.index = (position.index + 1) % image.frames.len();
+        position.index = (position.index + 1) % frames.len();
     }
 }
 
@@ -271,13 +298,13 @@ fn settle_playback(
     image: &mut StoredImage,
     now: Instant,
 ) {
-    let position = playback_position(image, now);
-    image.current = position.index;
-    image.settled_at = now;
-    image.frame_elapsed = position.elapsed;
-    image.completed_loops = position.completed_loops;
+    let position = playback_position(&image.frames, image.clock, now);
+    image.clock.current = position.index;
+    image.clock.settled_at = now;
+    image.clock.frame_elapsed = position.elapsed;
+    image.clock.completed_loops = position.completed_loops;
     if position.finished {
-        image.mode = PlaybackMode::Stopped;
+        image.clock.mode = PlaybackMode::Stopped;
     }
 }
 
@@ -285,10 +312,10 @@ fn clamp_elapsed_to_gap(
     image: &mut StoredImage,
     index: usize,
 ) {
-    if index == image.current {
+    if index == image.clock.current {
         // A shorter gap may expire now. Time spent in the old gap does not
         // count toward later frames.
-        image.frame_elapsed = image.frame_elapsed.min(image.frames[index].gap);
+        image.clock.frame_elapsed = image.clock.frame_elapsed.min(image.frames[index].gap);
     }
 }
 
@@ -296,15 +323,15 @@ fn select_frame(
     image: &mut StoredImage,
     index: usize,
 ) {
-    image.current = index;
-    image.frame_elapsed = Duration::ZERO;
-    if image.mode == PlaybackMode::Loading {
+    image.clock.current = index;
+    image.clock.frame_elapsed = Duration::ZERO;
+    if image.clock.mode == PlaybackMode::Loading {
         normalize_loading_playhead(image);
     }
 }
 
 fn normalize_loading_playhead(image: &mut StoredImage) {
-    let index = image.current;
+    let index = image.clock.current;
     if image.frames[index..]
         .iter()
         .all(|frame| frame.gap.is_zero())
@@ -314,8 +341,8 @@ fn normalize_loading_playhead(image: &mut StoredImage) {
     {
         // Wait on the last timed frame with its gap already expired, so an
         // appended timed frame can play immediately.
-        image.current = previous;
-        image.frame_elapsed = image.frames[previous].gap;
+        image.clock.current = previous;
+        image.clock.frame_elapsed = image.frames[previous].gap;
     }
 }
 
@@ -530,13 +557,36 @@ impl KittyImageStore {
         now: Instant,
     ) -> Option<KittyPresentation<'_>> {
         let image = self.images.get(&id)?;
-        let position = playback_position(image, now);
+        let position = playback_position(&image.frames, image.clock, now);
         let frame = &image.frames[position.index];
         Some(KittyPresentation {
             image: &frame.image,
             revision: frame.revision,
             next_frame_in: position.next_frame_in,
         })
+    }
+
+    /// Capture an immutable playback snapshot when `id` has an active animation
+    /// timer at `now`. Returns `None` for static or finished animations.
+    pub fn animation_snapshot(
+        &self,
+        id: u32,
+        now: Instant,
+    ) -> Option<Arc<KittyAnimationSnapshot>> {
+        let image = self.images.get(&id)?;
+        let position = playback_position(&image.frames, image.clock, now);
+        position.next_frame_in?;
+        Some(Arc::new(KittyAnimationSnapshot {
+            frames: Arc::clone(&image.frames),
+            clock: PlaybackClock {
+                mode: image.clock.mode,
+                current: position.index,
+                settled_at: now,
+                frame_elapsed: position.elapsed,
+                completed_loops: position.completed_loops,
+                loop_limit: image.clock.loop_limit,
+            },
+        }))
     }
 
     /// Add or edit a fully composed frame. The output frame must fit the byte
@@ -649,7 +699,8 @@ impl KittyImageStore {
                 .images
                 .get_mut(&edit.target.id)
                 .expect("validated image");
-            edit.patch.apply(&mut image.frames[index].image);
+            edit.patch
+                .apply(&mut Arc::make_mut(&mut image.frames)[index].image);
             self.publish_frame(edit.target, None, now)
         } else {
             let rendered = edit.render();
@@ -703,7 +754,8 @@ impl KittyImageStore {
             settle_playback(image, now);
         }
         let index = if let Some(index) = target.index {
-            let frame = &mut image.frames[index];
+            let frames = Arc::make_mut(&mut image.frames);
+            let frame = &mut frames[index];
             if let Some(pixels) = pixels {
                 frame.image = pixels;
             }
@@ -716,13 +768,14 @@ impl KittyImageStore {
         } else {
             let pixels = pixels.expect("appends always render a new frame");
             self.used_bytes += pixels.byte_len().unwrap_or(usize::MAX);
-            image.frames.push(AnimationFrame {
+            let frames = Arc::make_mut(&mut image.frames);
+            frames.push(AnimationFrame {
                 image: pixels,
                 gap: target.gap.expect("only transmissions append"),
                 revision,
                 identity: KittyFrameIdentity(revision),
             });
-            image.frames.len() - 1
+            frames.len() - 1
         };
         index as u32 + 1
     }
@@ -753,27 +806,28 @@ impl KittyImageStore {
         let affected = frame_index(cmd.timed_frame, image.frames.len()).ok();
         settle_playback(image, now);
         if let Some(index) = affected {
-            image.frames[index].gap = frame_gap(cmd.gap_ms, image.frames[index].gap);
+            let frames = Arc::make_mut(&mut image.frames);
+            frames[index].gap = frame_gap(cmd.gap_ms, frames[index].gap);
             clamp_elapsed_to_gap(image, index);
         }
         let entering_loading =
-            playback == Some(PlaybackMode::Loading) && image.mode != PlaybackMode::Loading;
+            playback == Some(PlaybackMode::Loading) && image.clock.mode != PlaybackMode::Loading;
         if let Some(mode) = playback {
-            if image.mode == PlaybackMode::Stopped || mode == PlaybackMode::Stopped {
-                image.frame_elapsed = Duration::ZERO;
+            if image.clock.mode == PlaybackMode::Stopped || mode == PlaybackMode::Stopped {
+                image.clock.frame_elapsed = Duration::ZERO;
             }
-            image.mode = mode;
-            image.completed_loops = 0;
+            image.clock.mode = mode;
+            image.clock.completed_loops = 0;
         }
         if let Some(index) = selected
-            && index != image.current
+            && index != image.clock.current
         {
             select_frame(image, index);
         } else if entering_loading {
             normalize_loading_playhead(image);
         }
         if let Some(count) = cmd.loop_count {
-            image.loop_limit = (count != 0).then_some(u64::from(count));
+            image.clock.loop_limit = (count != 0).then_some(u64::from(count));
         }
         self.mark_image_updated(id);
         Ok(())
@@ -872,11 +926,11 @@ impl KittyImageStore {
         }
         settle_playback(image, now);
         let index = (number.saturating_sub(1) as usize).min(image.frames.len() - 1);
-        let removed = image.frames.remove(index);
+        let removed = Arc::make_mut(&mut image.frames).remove(index);
         self.used_bytes -= removed.image.byte_len().unwrap_or(usize::MAX);
-        if index < image.current {
-            image.current -= 1;
-        } else if index == image.current {
+        if index < image.clock.current {
+            image.clock.current -= 1;
+        } else if index == image.clock.current {
             select_frame(image, index.min(image.frames.len() - 1));
         }
         self.mark_image_updated(id);
