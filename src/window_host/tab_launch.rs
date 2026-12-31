@@ -373,7 +373,7 @@ impl WindowHost {
         );
         session.tab.bind_presentation_owner();
         let first_tab = self.session.tabs.is_empty();
-        let requested_focus = self.render.input_state.lock().tab_focus_generation == focus_request;
+        let requested_focus = self.input.tab_focus_generation == focus_request;
         let active = first_tab || requested_focus;
         let split_target = match target {
             TabLaunchTarget::SplitPane(pane, axis) if self.is_launch_presented() => {

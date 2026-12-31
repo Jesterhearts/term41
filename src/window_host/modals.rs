@@ -3,7 +3,6 @@ use std::sync::Arc;
 use super::HistoryConfirmationView;
 use super::ViewId;
 use super::WindowHost;
-use super::geometry::consent_geometry;
 use super::history_actions::close_history_deletion;
 use super::history_actions::submit_history_mutation;
 use super::interaction::InteractionResetScope;
@@ -120,12 +119,15 @@ pub(super) fn review_limits(host: &mut WindowHost) {
 }
 
 pub(crate) fn confirm_dialog(host: &mut WindowHost) {
-    let visible = {
-        let state = host.render.input_state.lock();
-        state.modals.confirmation.as_ref().is_some_and(|view| {
-            view.was_presented_at(consent_geometry(&state, host.metrics.window_size))
-        })
-    };
+    let geometry = host.consent_geometry();
+    let visible = host
+        .render
+        .input_state
+        .lock()
+        .modals
+        .confirmation
+        .as_ref()
+        .is_some_and(|view| view.was_presented_at(geometry));
     if !visible {
         return;
     }

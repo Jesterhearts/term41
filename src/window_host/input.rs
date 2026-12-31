@@ -66,7 +66,7 @@ use super::paste::submit_guard::is_paste_submit_key;
 use super::plain_control_character_key;
 #[cfg(test)]
 pub(crate) use super::recording::handle_recording_popup_key;
-use super::state::InputState;
+use super::state::SharedPresentation;
 use super::terminal_state::PASTE_TARGET_CHANGED;
 use super::terminal_state::PasteTerminalState;
 use crate::window_host::command_palette::CommandPaletteInvocation;
@@ -450,7 +450,7 @@ pub(super) fn is_dedicated_new_tab_shortcut(
         return false;
     }
     lookup_binding(
-        &host.render.input_state.lock().keybindings,
+        &host.session.config.keybindings,
         key,
         key_without_modifiers,
         latin_key.as_ref(),
@@ -522,7 +522,7 @@ fn handle_key_press_with_preedit(
             overlay: input_overlay_from_state(host, &state),
             editor_config: Arc::clone(&state.command_editor_config),
             binding: lookup_binding(
-                &state.keybindings,
+                &host.session.config.keybindings,
                 &key,
                 &key_without_modifiers,
                 latin_key.as_ref(),
@@ -1211,7 +1211,7 @@ struct KeyRoutingSnapshot {
 
 fn input_overlay_from_state(
     host: &WindowHost,
-    state: &InputState,
+    state: &SharedPresentation,
 ) -> Option<InputOverlay> {
     super::state::input_overlay_from_state(&host.modals, state)
 }
@@ -1712,12 +1712,7 @@ mod tests {
             .splits
             .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let url = format!("https://example.test/{}?tail=END", "a".repeat(4030));
         crate::window_host::permission_dispatch::request_permission(
             &mut host,
@@ -1725,9 +1720,8 @@ mod tests {
             PermissionRequest::OpenLink(url),
         );
         let view = |host: &WindowHost| {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry =
-                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             (state.modals.permission.clone().unwrap(), geometry)
         };
         let page = |host: &WindowHost| {
@@ -1855,7 +1849,7 @@ mod tests {
         host.input.endpoints.insert(second, e2);
         host.install_test_tabs_with_ids(vec![(first_tab, t1), (second_tab, t2)]);
         host.input.active_tab = Some(first);
-        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
         let press = |host: &mut WindowHost, repeat| {
             press_test_key(
                 host,
@@ -1888,12 +1882,8 @@ mod tests {
         let (endpoint, _pty, _reader) = test_pty(view_id, term.inner, "exec cat");
         host.input.endpoints.insert(view_id, endpoint);
         host.input.active_tab = Some(view_id);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(tab_id, view_id, None);
-            state.tab_order = state.splits.tab_ids();
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-        }
+        host.session.splits.add_single_tab(tab_id, view_id, None);
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
         let finish_search = |host: &WindowHost| {
             let endpoint = host.input.endpoints.get(&view_id).unwrap();
@@ -1990,8 +1980,8 @@ mod tests {
 
     #[test]
     fn non_latin_ctrl_r_bound_to_new_tab_is_not_classified_as_dedicated_shortcut() {
-        let (host, _) = headless_host();
-        host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+        let (mut host, _) = headless_host();
+        host.session.config.keybindings = Keybindings::from_config(vec![
             config41::keybindings::Keybinding {
                 key: config41::keybindings::KeySpec::Char('r'),
                 mods: ModifiersState::CONTROL.into(),
@@ -2109,11 +2099,9 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=copy-test\x07");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        {
-            let mut state = host.render.input_state.lock();
-            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-        }
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
 
         handle_ime_commit(&mut host, "draft");
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
@@ -2257,11 +2245,9 @@ mod tests {
             .record_submission("older command", 20);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-        }
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
+        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+            .enabled = true;
         let up = |host: &mut WindowHost, repeat| {
             press_test_key(
                 host,
@@ -2699,12 +2685,7 @@ mod tests {
             .splits
             .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let mut history =
             super::super::history_deletion_view(history41::all_commands(&store).unwrap());
         super::super::set_history_deletion_query(&mut history, "echo".into());
@@ -2718,8 +2699,8 @@ mod tests {
             );
         };
         let acknowledge = |host: &WindowHost| {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
             let Some(renderer41::Dialog::HistoryDeletion(view)) = state.overlays().dialog else {
                 panic!("expected the history deletion dialog");
             };
@@ -2787,12 +2768,7 @@ mod tests {
             .splits
             .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         host.modals
             .history_deletion
             .open(super::super::history_deletion_view(
@@ -2825,12 +2801,7 @@ mod tests {
             };
             view
         };
-        let geometry = |host: &WindowHost| {
-            super::super::consent_geometry(
-                &host.render.input_state.lock(),
-                host.metrics.window_size,
-            )
-        };
+        let geometry = |host: &WindowHost| host.consent_geometry();
         let acknowledge = |host: &WindowHost| {
             snapshot(host).acknowledge_if_reviewable(geometry(host), Instant::now())
         };
@@ -2909,16 +2880,15 @@ mod tests {
         enter(&mut host, false);
         assert!(host.modals.confirmation.is_some());
         {
-            let state = host.render.input_state.lock();
-            state
+            let geometry = host.consent_geometry();
+            host.render
+                .input_state
+                .lock()
                 .modals
                 .confirmation
                 .as_ref()
                 .unwrap()
-                .acknowledge_if_readable(
-                    super::super::consent_geometry(&state, host.metrics.window_size),
-                    Instant::now(),
-                );
+                .acknowledge_if_readable(geometry, Instant::now());
         }
         enter(&mut host, true);
         assert!(host.modals.confirmation.is_some());
@@ -3078,12 +3048,7 @@ mod tests {
             .splits
             .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let proxy = host.render.event_proxy.clone();
         host.command.history_writer =
             crate::history_runtime::SharedHistoryWriter::with_test_database(
@@ -3156,8 +3121,8 @@ mod tests {
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_none());
         let (reviewed, geometry) = {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
             let Some(renderer41::Dialog::HistoryDeletion(view)) = state.overlays().dialog else {
                 panic!("expected the history deletion dialog");
             };
@@ -4592,15 +4557,15 @@ mod tests {
         let (endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
+        host.session.config.keybindings = Keybindings::from_config(vec![Keybinding {
+            key: KeySpec::Char('k'),
+            mods: ModifiersState::CONTROL.into(),
+            action: Some(Action::OpenSearch),
+        }]);
         {
             let mut state = host.render.input_state.lock();
             std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
             std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = false;
-            state.keybindings = Keybindings::from_config(vec![Keybinding {
-                key: KeySpec::Char('k'),
-                mods: ModifiersState::CONTROL.into(),
-                action: Some(Action::OpenSearch),
-            }]);
         }
         let type_text = |host: &mut WindowHost| {
             handle_key_press(
@@ -4830,12 +4795,8 @@ mod tests {
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
         host.input.active_tab = Some(first);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(first_tab, first, None);
-            state.splits.add_single_tab(second_tab, second, None);
-            state.tab_order = state.splits.tab_ids();
-        }
+        host.session.splits.add_single_tab(first_tab, first, None);
+        host.session.splits.add_single_tab(second_tab, second, None);
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         let press_bytes = b"\x1b_:0041\x1b\\";
         assert_eq!(
@@ -4966,13 +4927,7 @@ mod tests {
             if with_confirmation {
                 host.request_close_window_sync(None);
             }
-            let keeper_tab = host
-                .render
-                .input_state
-                .lock()
-                .splits
-                .tab_id_for_pane(keeper)
-                .unwrap();
+            let keeper_tab = host.session.splits.tab_id_for_pane(keeper).unwrap();
             super::super::events::request_close_other_tabs(&mut host, keeper_tab);
             assert!(host.render.input_state.lock().modals.recording.is_some());
             assert_eq!(host.modals.confirmation.is_some(), with_confirmation);
@@ -5012,7 +4967,7 @@ mod tests {
         host.input.endpoints.insert(ViewId(1), ep1);
         host.input.endpoints.insert(ViewId(2), ep2);
         host.install_test_tabs_with_ids(vec![(tab_1, t1), (tab_2, t2)]);
-        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
         host.input.active_tab = Some(ViewId(1));
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let press = |host: &mut WindowHost, repeat| {
@@ -5072,12 +5027,13 @@ mod tests {
     #[test]
     fn control_y_cannot_confirm_window_close() {
         let (mut host, _) = super::super::test_support::headless_host();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 2;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(2), ViewId(2), None);
         let tabs = vec![ViewId(1), ViewId(2)];
         crate::window_host::modals::open_close_window_confirmation(
             &mut host,
@@ -5085,9 +5041,8 @@ mod tests {
             crate::window_host::state::CloseConfirmationScope::Window,
         );
         {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry =
-                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             let view = state.modals.confirmation.as_ref().unwrap();
             view.acknowledge_if_readable(geometry, Instant::now());
             assert!(view.was_presented_at(geometry));
@@ -5186,12 +5141,13 @@ mod tests {
     #[test]
     fn close_confirmation_requires_a_readable_presented_frame() {
         let (mut host, _) = super::super::test_support::headless_host();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 2;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(2), ViewId(2), None);
         let tabs = vec![ViewId(1), ViewId(2)];
         super::super::modals::open_close_window_confirmation(
             &mut host,
@@ -5213,10 +5169,10 @@ mod tests {
             handle_key_release(host, physical);
         };
         let acknowledge = |host: &WindowHost| {
-            let state = host.render.input_state.lock();
-            let geometry =
-                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
-            state
+            let geometry = host.consent_geometry();
+            host.render
+                .input_state
+                .lock()
                 .modals
                 .confirmation
                 .as_ref()
@@ -5242,9 +5198,7 @@ mod tests {
         assert!(!host.session.should_exit);
         host.handle_resize(winit::dpi::PhysicalSize::new(640, 480));
         {
-            let state = host.render.input_state.lock();
-            let geometry =
-                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
+            let geometry = host.consent_geometry();
             stale.acknowledge_if_readable(geometry, Instant::now());
         }
         enter(&mut host);
@@ -5266,12 +5220,7 @@ mod tests {
             .splits
             .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let mut palette = crate::window_host::command_palette::command_palette_view();
         crate::window_host::command_palette::set_command_palette_query(
             &mut palette,
@@ -5318,16 +5267,17 @@ mod tests {
         for height in [40, size.1] {
             host.metrics.window_size.1 = height;
             {
-                let state = host.render.input_state.lock();
-                let geometry =
-                    super::super::geometry::consent_geometry(&state, host.metrics.window_size);
-                state
+                let layout = host.layout_metrics();
+                let geometry = layout.consent_geometry(host.metrics.window_size);
+                host.render
+                    .input_state
+                    .lock()
                     .modals
                     .recording
                     .as_ref()
                     .unwrap()
                     .view()
-                    .acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
+                    .acknowledge_if_readable(geometry, layout.gutter_width as f32, Instant::now());
             }
             press(&mut host, false);
             if height == 40 {

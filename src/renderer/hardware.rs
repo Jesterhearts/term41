@@ -61,7 +61,7 @@ use crate::session::SessionRoute;
 use crate::session::Tab;
 use crate::split_state::TabSplits;
 use crate::split_state::layout_constraints;
-use crate::window_host::InputState;
+use crate::window_host::SharedPresentation;
 use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]
@@ -337,7 +337,7 @@ pub(crate) struct GpuPresenterInit {
     pub(crate) window: Arc<Window>,
     pub(crate) scene: GpuSceneState,
     pub(crate) font_system: font41::FontSystem,
-    pub(crate) input_state: Arc<Mutex<InputState>>,
+    pub(crate) input_state: Arc<Mutex<SharedPresentation>>,
     pub(crate) proxy: WindowProxy,
     pub(crate) wake: Arc<term41::RenderWake>,
     pub(crate) commands: Arc<GpuCommandQueue>,
@@ -359,7 +359,7 @@ pub(crate) struct GpuPresenter {
     renderer: Option<Renderer>,
     scene: GpuSceneState,
     font_system: Option<font41::FontSystem>,
-    input_state: Arc<Mutex<InputState>>,
+    input_state: Arc<Mutex<SharedPresentation>>,
     proxy: WindowProxy,
     wake: Arc<term41::RenderWake>,
     pending_tab: Option<PendingWindowFrame>,
@@ -489,7 +489,7 @@ impl GpuPresenter {
 
     fn new(
         scene: GpuSceneState,
-        input_state: Arc<Mutex<InputState>>,
+        input_state: Arc<Mutex<SharedPresentation>>,
         proxy: WindowProxy,
         wake: Arc<term41::RenderWake>,
     ) -> Self {

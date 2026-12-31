@@ -14,7 +14,6 @@ use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::geometry::LayoutMetrics;
-use crate::window_host::interaction::layout_snapshot;
 use crate::window_host::interaction::update_hovered_tab_bar_button;
 
 pub(in crate::window_host) fn initial_window_dimensions(
@@ -317,14 +316,14 @@ pub(crate) fn request_window_grid_size(
     if host
         .input
         .active_tab
-        .is_some_and(|tab_id| host.render.input_state.lock().splits.is_pane_split(tab_id))
+        .is_some_and(|tab_id| host.session.splits.is_pane_split(tab_id))
     {
         // Refit the active split layout in case an in-flight DECSCPP mutated
         // the pane grid before split host-resize suppression took effect.
         host.reconcile_active_tab_grid();
         return;
     }
-    let layout = layout_snapshot(&host.render);
+    let layout = host.layout_metrics();
     let size = layout.grid_pixels((cols, rows));
     host.request_inner_size(size.into());
 }
@@ -336,7 +335,7 @@ pub(crate) fn request_window_size_for_tab(
     if host.window.as_deref().is_some_and(window_is_expanded) {
         return;
     }
-    if host.render.input_state.lock().splits.is_pane_split(tab_id) {
+    if host.session.splits.is_pane_split(tab_id) {
         return;
     }
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
@@ -349,7 +348,7 @@ pub(crate) fn request_window_size_for_tab(
             view::total_rows(terminal.active(), terminal.viewport()),
         )
     };
-    let layout = layout_snapshot(&host.render);
+    let layout = host.layout_metrics();
     if !layout.fits_grid(host.metrics.window_size, (cols, rows)) {
         host.request_inner_size(layout.grid_pixels((cols, rows)).into());
     }

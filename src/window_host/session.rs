@@ -88,6 +88,14 @@ impl DetachedTransfer {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct SyncedLayout {
+    pub(crate) tab_order: Vec<TabId>,
+    pub(crate) cell_width: u32,
+    pub(crate) cell_height: u32,
+    pub(crate) gutter_width: u32,
+}
+
 pub(crate) struct WindowSession {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) splits: TabSplits,
@@ -96,6 +104,7 @@ pub(crate) struct WindowSession {
     pub(crate) requested_dpi_scale: Option<f32>,
     pub(crate) requested_render_settings: RenderRestartSettings,
     pub(crate) font_system: FontSystem,
+    pub(crate) last_synced_layout: SyncedLayout,
     pub(crate) initial_font_fit: InitialFontFit,
     pub(crate) window_resize_epoch: u64,
     pub(crate) pending_divider_reconcile: bool,
@@ -158,6 +167,19 @@ impl WindowSession {
         for tab in &mut init.tabs {
             tab.bind_presentation_owner();
         }
+        let cell_width = init.font_system.cell_width();
+        let cell_height = init.font_system.cell_height();
+        let gutter_width = if config.gutter {
+            compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        let last_synced_layout = SyncedLayout {
+            tab_order: init.splits.tab_ids(),
+            cell_width,
+            cell_height,
+            gutter_width,
+        };
         Self {
             tabs: init.tabs,
             splits: init.splits,
@@ -166,6 +188,7 @@ impl WindowSession {
             requested_dpi_scale,
             requested_render_settings,
             font_system: init.font_system,
+            last_synced_layout,
             initial_font_fit,
             window_resize_epoch: 0,
             pending_divider_reconcile: false,
@@ -527,44 +550,32 @@ impl WindowHost {
         if width == 0 || height == 0 {
             return None;
         }
-        let tab_bar_h = if self.session.tabs.is_empty() && self.session.splits.tab_count() == 0 {
-            0
-        } else {
-            renderer41::layout::tab_bar_height(self.session.font_system.cell_height())
-        };
-        Some(ViewRect::new(
-            0,
-            tab_bar_h,
-            width,
-            height.saturating_sub(tab_bar_h),
-        ))
+        Some(self.layout_metrics().content_rect((width, height)))
     }
 
     pub(crate) fn session_layout_constraints(&self) -> LayoutConstraints {
-        let cell_width = self.session.font_system.cell_width();
-        let cell_height = self.session.font_system.cell_height();
-        let gutter_width = if self.session.config.gutter {
-            compute_gutter_width(cell_width)
-        } else {
-            0
-        };
+        let layout = self.layout_metrics();
         layout_constraints(
-            cell_width,
-            cell_height,
-            gutter_width,
+            layout.cell_width,
+            layout.cell_height,
+            layout.gutter_width,
             self.session.config.panes.divider_width,
         )
     }
 
-    fn active_split_layout(&self) -> SplitLayout {
-        if self.session.tabs.is_empty() {
+    pub(crate) fn active_split_layout(&self) -> SplitLayout {
+        let Some(active_id) = self
+            .input
+            .active_tab
+            .or_else(|| (!self.session.tabs.is_empty()).then_some(self.session.active_tab_id))
+        else {
             return SplitLayout::default();
-        }
+        };
         let Some(content_rect) = self.active_content_rect() else {
             return SplitLayout::default();
         };
         self.session.splits.layout_for_pane(
-            self.session.active_tab_id,
+            active_id,
             content_rect,
             self.session_layout_constraints(),
         )
@@ -1558,7 +1569,7 @@ impl WindowHost {
         for attached in &self.session.tabs[idx..idx + pane_count] {
             grid::apply_tab_settings(attached, &latest, latest.allows_scrollback_trim());
         }
-        let generation = self.render.input_state.lock().tab_focus_generation;
+        let generation = self.input.tab_focus_generation;
         let activate = was_empty || focus_generation == Some(generation);
         if activate {
             self.session.active_tab_id = focused_view;
@@ -1923,14 +1934,25 @@ impl WindowHost {
         editor_sync: CommandEditorConfigSync,
     ) {
         let tab_order = self.session.splits.tab_ids();
-        let active_tab_bar_id = self
-            .session
-            .splits
-            .tab_id_for_pane(self.session.active_tab_id);
-        let visible_panes = self.visible_pane_ids();
-        let active_split_layout = self.active_split_layout();
+        let cell_width = self.session.font_system.cell_width();
+        let cell_height = self.session.font_system.cell_height();
+        let gutter_width = if self.session.config.gutter {
+            compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        let prev = &mut self.session.last_synced_layout;
+        let cell_changed = (prev.cell_width, prev.cell_height) != (cell_width, cell_height);
+        let clear_hover = prev.tab_order != tab_order || cell_changed;
+        let invalidate_consent = cell_changed
+            || prev.gutter_width != gutter_width
+            || prev.tab_order.is_empty() != tab_order.is_empty();
+        prev.tab_order = tab_order;
+        prev.cell_width = cell_width;
+        prev.cell_height = cell_height;
+        prev.gutter_width = gutter_width;
+
         let mut input_state = self.render.input_state.lock();
-        input_state.keybindings = self.session.config.keybindings.clone();
         input_state.set_detect_urls(self.session.config.detect_urls);
         let new_config = synced_command_editor_config(
             &self.session.config.command_editor,
@@ -1944,35 +1966,12 @@ impl WindowHost {
         if editor_changed || !input_state.command_editor_config.enabled {
             input_state.invalidate_command_editor_completion_views();
         }
-        let cell_width = self.session.font_system.cell_width();
-        let cell_height = self.session.font_system.cell_height();
-        let gutter_width = if self.session.config.gutter {
-            compute_gutter_width(cell_width)
-        } else {
-            0
-        };
-        let cell_changed =
-            (input_state.cell_width, input_state.cell_height) != (cell_width, cell_height);
-        if input_state.tab_order != tab_order || cell_changed {
+        if clear_hover {
             input_state.hovered_tab_bar_button = None;
         }
-        if cell_changed
-            || input_state.gutter_width != gutter_width
-            || (input_state.tab_count == 0) != tab_order.is_empty()
-        {
+        if invalidate_consent {
             input_state.invalidate_consent_presentations();
         }
-        input_state.tab_count = tab_order.len();
-        input_state.tab_order = tab_order;
-        input_state.splits = self.session.splits.clone();
-        input_state.active_tab_bar_id = active_tab_bar_id;
-        input_state.active_split_layout = active_split_layout;
-        input_state.visible_panes = visible_panes;
-        input_state.pane_divider_width = self.session.config.panes.divider_width;
-        input_state.inactive_pane_dim = self.session.config.panes.inactive_dim;
-        input_state.cell_width = cell_width;
-        input_state.cell_height = cell_height;
-        input_state.gutter_width = gutter_width;
     }
 
     pub(crate) fn take_reclaim_allocator(&mut self) -> bool {

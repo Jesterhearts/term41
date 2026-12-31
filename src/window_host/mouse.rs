@@ -128,8 +128,6 @@ use super::selection::terminal_scene_is_frozen;
 use crate::app_events::WindowLifecycleEvent;
 use crate::session::PresentedTerminalScene;
 use crate::window_host::geometry::LayoutMetrics;
-#[cfg(test)]
-use crate::window_host::interaction::layout_snapshot;
 use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::paste::LocalPasteDestination;
 use crate::window_host::permission_dispatch::settle_permission_modal;
@@ -970,15 +968,13 @@ mod tab_drag_tests {
         host.session.splits.add_single_tab(b, b_view, None);
         host.session.splits.add_single_tab(c, c_view, None);
         host.sync_input_state();
+        host.set_test_cell_metrics(8, 16, 0);
         {
             let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
             state.last_presented_tab = Some(a_view);
             let (slots, entries) = FramePresentationState::capture(&mut state, None, false)
                 .entries([a, b, c].into_iter().map(|id| (id, None, None)), a, None);
             state.presented_tab_bar = Some(PresentedTabBar::new(400, 8, 16, slots, &entries));
-            state.tab_count = 2;
         }
         let old_b = build_tab_bar_layout(3, 400.0, 8.0).tabs[1];
         let x = old_b.x + old_b.width * 0.9;
@@ -1008,13 +1004,8 @@ mod tab_drag_tests {
             host.session.tab_launches.pause_spawns = true;
             host.session.splits.add_single_tab(tab, view, None);
             host.sync_input_state();
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-                state.tab_count = 1;
-                state.last_presented_tab = Some(view);
-            }
+            host.set_test_cell_metrics(8, 16, 0);
+            host.render.input_state.lock().last_presented_tab = Some(view);
             host.metrics.window_size = (400, height);
             super::super::events::open_input_tab(&mut host);
             assert!(host.session.tab_launches.take_queued_launch().is_some());
@@ -1082,12 +1073,8 @@ mod tab_drag_tests {
         // Keep tab_c active while right-clicking tab_a.
         host.activate_pane_sync(view_c);
         host.input.active_tab = Some(view_c);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.last_presented_tab = Some(view_c);
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.render.input_state.lock().last_presented_tab = Some(view_c);
 
         let layout = build_tab_bar_layout(3, 400.0, 8.0);
         let click_menu_new_tab = |host: &mut WindowHost, tab_index: usize| {
@@ -1189,43 +1176,44 @@ mod tab_drag_tests {
         host.session.splits.add_single_tab(dragged, ViewId(3), None);
         host.session.splits.remove_pane(ViewId(1));
         host.sync_input_state();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 10;
-            state.tab_drag = Some(TabDrag {
-                tab_id: dragged,
-                grab_offset: 8.0,
-                left: 200.0,
-                in_bar: true,
-            });
-        }
+        host.set_test_cell_metrics(10, 16, 0);
+        host.render.input_state.lock().tab_drag = Some(TabDrag {
+            tab_id: dragged,
+            grab_offset: 8.0,
+            left: 200.0,
+            in_bar: true,
+        });
         host.mouse.pos.0 = 8.0;
         update_tab_drag(&mut host, true);
         let state = host.render.input_state.lock();
-        assert_eq!(state.tab_order, [dragged, second]);
         assert_eq!(state.tab_drag.unwrap().left_for(dragged), Some(0.0));
         assert_eq!(host.session.splits.tab_ids(), [dragged, second]);
         drop(state);
 
         host.mouse.pos.0 = f64::from(host.metrics.window_size.0);
         update_tab_drag(&mut host, true);
-        assert_eq!(host.render.input_state.lock().tab_order, [second, dragged]);
         assert_eq!(host.session.splits.tab_ids(), [second, dragged]);
     }
 }
 
 #[cfg(all(test, unix))]
 fn set_mouse_grid(
-    host: &WindowHost,
+    host: &mut WindowHost,
     tab_count: usize,
     presented: Option<ViewId>,
 ) {
-    let mut state = host.render.input_state.lock();
-    state.cell_width = 8;
-    state.cell_height = 16;
-    state.tab_count = tab_count;
+    host.set_test_cell_metrics(8, 16, 0);
+    for index in host.session.splits.tab_count()..tab_count {
+        let id = (index + 1) as u64;
+        let view = if index == 0 {
+            host.input.active_tab.unwrap_or(ViewId(id))
+        } else {
+            ViewId(id + 1000)
+        };
+        host.session.splits.add_single_tab(TabId(id), view, None);
+    }
     if let Some(tab) = presented {
-        state.last_presented_tab = Some(tab);
+        host.render.input_state.lock().last_presented_tab = Some(tab);
     }
 }
 
@@ -1239,11 +1227,8 @@ fn install_active_tab(
     assert!(host.input.endpoints.is_empty());
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
-    set_mouse_grid(host, 1, None);
-    let mut state = host.render.input_state.lock();
-    state.splits.add_single_tab(TabId(tab.0), tab, None);
-    state.tab_order = state.splits.tab_ids();
-    state.gutter_width = gutter_width;
+    host.session.splits.add_single_tab(TabId(tab.0), tab, None);
+    host.set_test_cell_metrics(8, 16, gutter_width);
 }
 
 #[cfg(test)]
@@ -1356,7 +1341,7 @@ mod tests {
         endpoint.terminal_thread = snapshot_wake.clone().into();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let took_snapshot_wake = || {
             std::pin::pin!(snapshot_wake.notified())
                 .poll(&mut Context::from_waker(Waker::noop()))
@@ -1423,11 +1408,7 @@ mod tests {
             81.0 + f64::from(renderer41::layout::tab_bar_height(16)),
         );
         host.mouse.position_known = true;
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         crate::window_host::command_palette::open_command_palette(&mut host);
         let query = |host: &mut WindowHost, text: &str| {
             crate::window_host::command_palette::update_command_palette_query(host, |query| {
@@ -1718,12 +1699,10 @@ mod tests {
     #[test]
     fn client_close_button_receives_click_at_top_edge() {
         let (mut host, _) = crate::window_host::test_support::headless_host();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session
+            .splits
+            .add_single_tab(TabId(1), ViewId(1), None);
         let layout = build_tab_bar_layout(1, host.metrics.window_size.0 as f32, 8.0);
         let close = layout.buttons[2];
         host.mouse.pos = (f64::from(close.x + close.width / 2.0), 1.0);
@@ -1763,7 +1742,7 @@ mod tests {
             host.input.active_tab = Some(tab);
             let tab_bar = renderer41::layout::tab_bar_height(16);
             host.metrics.window_size = (48, tab_bar + 8 * 16);
-            host.render.input_state.lock().cell_height = 16;
+            host.set_test_cell_metrics(8, 16, 0);
             host.mouse.pos = (0.0, f64::from(tab_bar + 4 * 16 + 8));
 
             let chrome = capture_pointer_chrome(&host);
@@ -1823,14 +1802,9 @@ mod tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.gutter_width = 12;
-            layout.tab_count = 1;
-            layout.last_presented_tab = Some(tab);
-        }
+        host.set_test_cell_metrics(8, 16, 12);
+        host.session.splits.add_single_tab(TabId(1), tab, None);
+        host.render.input_state.lock().last_presented_tab = Some(tab);
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (172, tab_bar + 3 * 16);
         handle_cursor_moved(&mut host, 8.0, f64::from(tab_bar + 8), false);
@@ -1980,7 +1954,7 @@ mod tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
         host.metrics.window_size = (160, find_top as u32 + 16);
         handle_cursor_moved(&mut host, 40.0, find_top + 2.0, false);
@@ -2013,7 +1987,7 @@ mod tests {
         let tab_bar = fx.configure_grid(16, 2, 12, false);
         let text_y = f64::from(tab_bar + 8);
         assert!(
-            app_mouse_report_position_at(&fx.host, layout_snapshot(&fx.host.render), 16.0, text_y)
+            app_mouse_report_position_at(&fx.host, fx.host.layout_metrics(), 16.0, text_y)
                 .is_some()
         );
         fx.left_drag((16.0, text_y), (56.0, text_y));
@@ -2084,17 +2058,17 @@ mod tests {
         let text_y = status_top - 3.0;
         assert!(!status_line_at_pointer(
             &host,
-            layout_snapshot(&host.render),
+            host.layout_metrics(),
             status_top - 0.01
         ));
         assert!(status_line_at_pointer(
             &host,
-            layout_snapshot(&host.render),
+            host.layout_metrics(),
             status_top
         ));
         assert!(!status_line_at_pointer(
             &host,
-            layout_snapshot(&host.render),
+            host.layout_metrics(),
             status_top + 16.75
         ));
 
@@ -2109,11 +2083,10 @@ mod tests {
             .output_buffer()
             .clone();
         host.mouse.left_drag_active = true;
-        assert!(captured_selection_cell(&host, layout_snapshot(&host.render), &snapshot).is_none());
+        assert!(captured_selection_cell(&host, host.layout_metrics(), &snapshot).is_none());
         host.mouse.left_drag_active = false;
         assert!(
-            app_mouse_report_position_at(&host, layout_snapshot(&host.render), 20.0, status_y)
-                .is_none()
+            app_mouse_report_position_at(&host, host.layout_metrics(), 20.0, status_y).is_none()
         );
         click(&mut host);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
@@ -2175,7 +2148,7 @@ mod tests {
         assert!(!view::status_line_visible(terminal.lock().active()));
         assert!(status_line_at_pointer(
             &host,
-            layout_snapshot(&host.render),
+            host.layout_metrics(),
             status_y
         ));
     }
@@ -2347,19 +2320,12 @@ mod tests {
             PointerHit::Other
         ));
         for (x, col, pixel) in [(0, 0, 0), (8, 0, 7), (9, 1, 8), (75, 7, 63)] {
-            let hit = app_mouse_report_position_at(
-                &host,
-                layout_snapshot(&host.render),
-                f64::from(x),
-                30.0,
-            )
-            .unwrap();
+            let hit =
+                app_mouse_report_position_at(&host, host.layout_metrics(), f64::from(x), 30.0)
+                    .unwrap();
             assert_eq!((hit.col, hit.pixel_x), (col, pixel));
         }
-        assert!(
-            app_mouse_report_position_at(&host, layout_snapshot(&host.render), 76.0, 30.0)
-                .is_none()
-        );
+        assert!(app_mouse_report_position_at(&host, host.layout_metrics(), 76.0, 30.0).is_none());
         let mut processor = terminal41::TerminalProcessor::new();
         processor.process_bytes(
             &mut host.input.endpoints[&tab].terminal.lock(),
@@ -2369,17 +2335,11 @@ mod tests {
             pointer_hit_at(&host, capture_pointer_chrome(&host)).0,
             PointerHit::Gutter
         ));
-        assert!(
-            app_mouse_report_position_at(&host, layout_snapshot(&host.render), 0.0, 30.0).is_none()
-        );
+        assert!(app_mouse_report_position_at(&host, host.layout_metrics(), 0.0, 30.0).is_none());
         // A selection can still refer to the frame from before the switch.
         host.mouse.pos = (9.0, 30.0);
         assert_eq!(
-            captured_selection_cell(
-                &host,
-                layout_snapshot(&host.render),
-                captured.output_buffer()
-            ),
+            captured_selection_cell(&host, host.layout_metrics(), captured.output_buffer()),
             Some((1, 0, 0))
         );
     }
@@ -2495,7 +2455,7 @@ mod tests {
         assert!(
             app_mouse_report_position_at(
                 &fx.host,
-                layout_snapshot(&fx.host.render),
+                fx.host.layout_metrics(),
                 12.0,
                 f64::from(tab_bar + 8)
             )
@@ -2607,7 +2567,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         host.mouse.pos = (12.0, f64::from(bar + 16 * visible_row + 8));
@@ -2718,7 +2678,7 @@ mod displayed_selection_tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, None);
+        set_mouse_grid(&mut host, 1, None);
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         let y = f64::from(bar + 16 * visible_row + 8);
@@ -2761,7 +2721,7 @@ mod displayed_selection_tests {
             .set(ClipboardKind::Clipboard, "clipboard");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        set_mouse_grid(&host, 2, Some(first));
+        set_mouse_grid(&mut host, 2, Some(first));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 12.0, f64::from(bar + 8), false);
@@ -2809,13 +2769,8 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene.clone());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.gutter_width = 0;
-            layout.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session.splits.add_single_tab(TabId(1), tab, None);
         host.metrics.window_size = (640, 408);
         let offset =
             renderer41::layout::terminal_block_y_offset_rows(&scene.snapshot.rows, &scene.snapshot);
@@ -2865,7 +2820,7 @@ mod displayed_selection_tests {
             chrome.active_pane_presented,
         );
         host.mouse.pos.0 = 9.0 * 8.0;
-        let layout = layout_snapshot(&host.render);
+        let layout = host.layout_metrics();
         assert!(extend_selection_to_mouse(&mut host, layout));
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         let endpoint = &host.input.endpoints[&tab];
@@ -2933,7 +2888,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 20.0, f64::from(bar + 8), false);
@@ -2986,14 +2941,9 @@ mod displayed_selection_tests {
             };
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            {
-                let mut layout = host.render.input_state.lock();
-                layout.cell_width = 8;
-                layout.cell_height = 16;
-                layout.gutter_width = 0;
-                layout.tab_count = 1;
-                layout.last_presented_tab = Some(tab);
-            }
+            host.set_test_cell_metrics(8, 16, 0);
+            host.session.splits.add_single_tab(TabId(1), tab, None);
+            host.render.input_state.lock().last_presented_tab = Some(tab);
             host.metrics.window_size = (640, 408);
             let offset = renderer41::layout::terminal_block_y_offset_rows(
                 &scene.snapshot.rows,
@@ -3103,7 +3053,7 @@ mod displayed_selection_tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
@@ -3157,7 +3107,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene.clone());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        set_mouse_grid(&host, 1, Some(tab));
+        set_mouse_grid(&mut host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (160, bar + 48);
         handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
@@ -3237,14 +3187,9 @@ mod displayed_selection_tests {
             endpoint.route.commit_presentation(scene);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            {
-                let mut layout = host.render.input_state.lock();
-                layout.cell_width = 8;
-                layout.cell_height = 16;
-                layout.gutter_width = 0;
-                layout.tab_count = 1;
-                layout.last_presented_tab = Some(tab);
-            }
+            host.set_test_cell_metrics(8, 16, 0);
+            host.session.splits.add_single_tab(TabId(1), tab, None);
+            host.render.input_state.lock().last_presented_tab = Some(tab);
             host.metrics.window_size = (640, 408);
             let first_row_y = 25.0 + 16.0 * f64::from(offset);
             handle_cursor_moved(&mut host, 1.0, first_row_y, false);
@@ -3331,19 +3276,17 @@ mod displayed_selection_tests {
         let bar_h = renderer41::layout::tab_bar_height(16);
         let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
         let constraints = crate::split_state::layout_constraints(8, 16, 0, 2);
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session.config.panes.divider_width = 2;
+        let active_layout = host
+            .session
+            .splits
+            .layout_for_pane(left, content_rect, constraints);
         let divider_x = {
             let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 0;
-            state.pane_divider_width = 2;
             state.last_presented_tab = Some(left);
-            state.active_split_layout =
-                state
-                    .splits
-                    .layout_for_pane(left, content_rect, constraints);
-            state.presented_split_layout = state.active_split_layout.clone();
-            let div = state.active_split_layout.dividers[0];
+            state.presented_split_layout = active_layout.clone();
+            let div = active_layout.dividers[0];
             f64::from(div.rect.x)
         };
 
@@ -3372,8 +3315,9 @@ mod displayed_selection_tests {
 
         // Refresh presented split layout before clicking into the right pane.
         let right_rect = {
+            let active_layout = host.active_split_layout();
             let mut state = host.render.input_state.lock();
-            state.presented_split_layout = state.active_split_layout.clone();
+            state.presented_split_layout = active_layout;
             state.presented_split_layout.pane_rect(right).unwrap()
         };
 
@@ -3492,21 +3436,17 @@ mod displayed_selection_tests {
         let bar_h = renderer41::layout::tab_bar_height(16);
         let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
         let constraints = crate::split_state::layout_constraints(8, 16, 0, 2);
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session.config.panes.divider_width = 2;
         let (split_layout, divider_x, left_rect, right_rect) = {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 0;
-            state.pane_divider_width = 2;
             // Last presented frame was zoomed `left` (empty
-            // presented_split_layout), while `active_split_layout` already
-            // published unzoomed `[left, right]`.
-            state.last_presented_tab = Some(left);
-            state.active_split_layout =
-                state
-                    .splits
-                    .layout_for_pane(right, content_rect, constraints);
-            let layout = state.active_split_layout.clone();
+            // presented_split_layout), while the live split layout is already
+            // unzoomed `[left, right]`.
+            host.render.input_state.lock().last_presented_tab = Some(left);
+            let layout = host
+                .session
+                .splits
+                .layout_for_pane(right, content_rect, constraints);
             let div = layout.dividers[0];
             (
                 layout.clone(),
@@ -3741,28 +3681,26 @@ mod displayed_selection_tests {
         let bar_h = renderer41::layout::tab_bar_height(16);
         let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
         let constraints = crate::split_state::layout_constraints(8, 16, 12, 2);
+        host.set_test_cell_metrics(8, 16, 12);
+        host.session.config.panes.divider_width = 2;
+        host.session.splits.add_single_tab(tab_id, left, None);
+        assert!(
+            host.session
+                .splits
+                .split_pane(left, SplitAxis::Horizontal, right)
+        );
+        host.session.splits.focus_pane(left);
+        let layout = host
+            .session
+            .splits
+            .layout_for_pane(left, content_rect, constraints);
         let (left_rect, right_rect) = {
             let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 12;
-            state.tab_count = 1;
-            state.pane_divider_width = 2;
-            state.splits.add_single_tab(tab_id, left, None);
-            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
-            state.splits.focus_pane(left);
-            state.tab_order = vec![tab_id];
-            state.active_tab_bar_id = Some(tab_id);
-            state.visible_panes = vec![left, right];
             state.last_presented_tab = Some(left);
-            state.active_split_layout =
-                state
-                    .splits
-                    .layout_for_pane(left, content_rect, constraints);
-            state.presented_split_layout = state.active_split_layout.clone();
+            state.presented_split_layout = layout.clone();
             (
-                state.active_split_layout.pane_rect(left).unwrap(),
-                state.active_split_layout.pane_rect(right).unwrap(),
+                layout.pane_rect(left).unwrap(),
+                layout.pane_rect(right).unwrap(),
             )
         };
 
@@ -3877,7 +3815,7 @@ mod displayed_selection_tests {
         );
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
-        let tab_bar_h = layout_snapshot(&host.render).tab_bar_height();
+        let tab_bar_h = host.layout_metrics().tab_bar_height();
         host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);
         let cell_pos =
             |col: u32, row: u32| (f64::from(col * 8 + 4), f64::from(tab_bar_h + row * 16 + 8));
@@ -3980,7 +3918,7 @@ mod displayed_selection_tests {
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006habcdef\r\n123456\r\nABCDEF");
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         install_active_tab(&mut host, tab, endpoint, 0);
-        let tab_bar_h = layout_snapshot(&host.render).tab_bar_height();
+        let tab_bar_h = host.layout_metrics().tab_bar_height();
         host.metrics.window_size = (12 * 8, tab_bar_h + 4 * 16);
         let cell_pos =
             |col: u32, row: u32| (f64::from(col * 8 + 4), f64::from(tab_bar_h + row * 16 + 8));

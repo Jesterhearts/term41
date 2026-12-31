@@ -13,7 +13,7 @@ use view41::ViewRect;
 use winit::window::Window;
 
 use super::InputRuntime;
-use super::InputState;
+use super::SharedPresentation;
 use super::StartupState;
 use super::ViewId;
 use super::WindowHost;
@@ -40,17 +40,19 @@ enum SoftwareScene {
 
 fn software_scene(
     input: &InputRuntime,
+    splits: &crate::split_state::TabSplits,
     launch_presented: bool,
-    state: &InputState,
+    state: &SharedPresentation,
 ) -> Option<SoftwareScene> {
-    startup_displayed_tab(input, state)
+    startup_displayed_tab(input, splits, state)
         .map(SoftwareScene::Terminal)
         .or_else(|| launch_presented.then_some(SoftwareScene::Background))
 }
 
 fn startup_displayed_tab(
     input: &InputRuntime,
-    state: &InputState,
+    splits: &crate::split_state::TabSplits,
+    state: &SharedPresentation,
 ) -> Option<ViewId> {
     if let Some(id) = input
         .active_tab
@@ -58,8 +60,7 @@ fn startup_displayed_tab(
     {
         return Some(id);
     }
-    let retained_ids: Vec<ViewId> = state
-        .splits
+    let retained_ids: Vec<ViewId> = splits
         .tabs()
         .iter()
         .map(crate::split_state::SplitTab::focused_pane)
@@ -67,7 +68,7 @@ fn startup_displayed_tab(
         .collect();
     state
         .last_presented_tab
-        .filter(|id| state.splits.contains_pane(*id) && input.endpoints.contains_key(id))
+        .filter(|id| splits.contains_pane(*id) && input.endpoints.contains_key(id))
         .or_else(|| {
             retained_ids
                 .iter()
@@ -135,18 +136,20 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
-    let (scene, splits, pane_divider_width, inactive_pane_dim) = {
+    let scene = {
         let state = host.render.input_state.lock();
-        let Some(scene) = software_scene(&host.input, host.startup.launch_presented, &state) else {
+        let Some(scene) = software_scene(
+            &host.input,
+            &host.session.splits,
+            host.startup.launch_presented,
+            &state,
+        ) else {
             return false;
         };
-        (
-            scene,
-            state.splits.clone(),
-            state.pane_divider_width,
-            state.inactive_pane_dim,
-        )
+        scene
     };
+    let pane_divider_width = host.session.config.panes.divider_width;
+    let inactive_pane_dim = host.session.config.panes.inactive_dim;
     let tab_id = match scene {
         SoftwareScene::Terminal(tab_id) => tab_id,
         SoftwareScene::Background => {
@@ -186,13 +189,14 @@ pub(crate) fn present_startup_frame(
         size.width,
         size.height.saturating_sub(tab_bar_h),
     );
-    let split_layout = splits.layout_for_pane(
+    let split_layout = host.session.splits.layout_for_pane(
         tab_id,
         content_rect,
         layout_constraints(cell.0, cell.1, gutter_width, pane_divider_width),
     );
-    let snapshot_ids: Vec<ViewId> = if splits.tab_count() > 0 {
-        splits
+    let snapshot_ids: Vec<ViewId> = if host.session.splits.tab_count() > 0 {
+        host.session
+            .splits
             .tabs()
             .iter()
             .flat_map(crate::split_state::SplitTab::panes)
@@ -252,7 +256,7 @@ pub(crate) fn present_startup_frame(
         Some(presenter.painter_mut().fonts_mut()),
     );
     let (tab_bar, tabs) = frame.tabs(
-        &splits,
+        &host.session.splits,
         script.as_ref().and_then(|output| output.title.as_deref()),
         size.width,
         cell,
@@ -398,6 +402,7 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     assert_eq!(
         software_scene(
             &host.input,
+            &host.session.splits,
             host.startup.launch_presented,
             &host.render.input_state.lock()
         ),
@@ -414,6 +419,7 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     assert_eq!(
         software_scene(
             &host.input,
+            &host.session.splits,
             host.startup.launch_presented,
             &host.render.input_state.lock()
         ),
@@ -426,6 +432,7 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     assert_eq!(
         software_scene(
             &host.input,
+            &host.session.splits,
             host.startup.launch_presented,
             &host.render.input_state.lock()
         ),
@@ -437,6 +444,7 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     assert_eq!(
         software_scene(
             &host.input,
+            &host.session.splits,
             host.startup.launch_presented,
             &host.render.input_state.lock()
         ),
@@ -701,18 +709,21 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     endpoint.recording_start = RecordingStart::Preparing;
     host.input.endpoints.insert(earlier, earlier_endpoint);
     host.input.endpoints.insert(recording, endpoint);
-    let displayed_tab =
-        |host: &WindowHost| startup_displayed_tab(&host.input, &host.render.input_state.lock());
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.add_single_tab(earlier_tab, earlier, None);
-        state.splits.add_single_tab(recording_tab, recording, None);
-        state.tab_count = 2;
-        state.tab_order = state.splits.tab_ids();
-        state.last_presented_tab = Some(earlier);
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
+    let displayed_tab = |host: &WindowHost| {
+        startup_displayed_tab(
+            &host.input,
+            &host.session.splits,
+            &host.render.input_state.lock(),
+        )
+    };
+    host.session
+        .splits
+        .add_single_tab(earlier_tab, earlier, None);
+    host.session
+        .splits
+        .add_single_tab(recording_tab, recording, None);
+    host.set_test_cell_metrics(8, 16, 0);
+    host.render.input_state.lock().last_presented_tab = Some(earlier);
     crate::window_host::events::activate_input_tab(&mut host, Some(recording));
     assert_eq!(displayed_tab(&host), Some(recording));
     host.render.input_state.lock().last_presented_tab = Some(recording);
@@ -757,17 +768,11 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     assert!(!host.session.close.recordings_pending());
     assert!(host.input.active_endpoint().is_none());
 
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.remove_pane(recording);
-        state.tab_order = state.splits.tab_ids();
-    }
+    host.session.splits.remove_pane(recording);
     assert_eq!(displayed_tab(&host), Some(earlier));
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.add_single_tab(recording_tab, recording, None);
-        state.tab_order = state.splits.tab_ids();
-    }
+    host.session
+        .splits
+        .add_single_tab(recording_tab, recording, None);
     host.take_input_endpoint(recording, Some(recording_tab));
     assert_eq!(displayed_tab(&host), Some(earlier));
     assert!(host.input.active_endpoint().is_none());

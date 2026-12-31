@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,19 +14,16 @@ use super::gutter_popup::PopupHit;
 use super::gutter_popup::close_gutter_popup;
 use super::gutter_popup::popup_hit_at;
 use super::pointer_hit_at;
-use crate::renderer;
 use crate::renderer::TabReorderDestination;
-use crate::window_host::InputState;
 use crate::window_host::ModalInput;
+use crate::window_host::SharedPresentation;
 use crate::window_host::TabDrag;
 use crate::window_host::TabId;
 use crate::window_host::ViewId;
 use crate::window_host::WindowButton;
 use crate::window_host::WindowHost;
-use crate::window_host::WindowMetrics;
 use crate::window_host::command_editor_view_open_for_input_tab;
 use crate::window_host::geometry::LayoutMetrics;
-use crate::window_host::interaction::layout_snapshot;
 use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::window_is_expanded;
 
@@ -38,27 +36,30 @@ pub(super) fn divider_cursor_icon(axis: term41::split::SplitAxis) -> winit::wind
     }
 }
 
-fn input_split_layout(state: &InputState) -> &term41::split::SplitLayout {
+fn input_split_layout<'a>(
+    host: &WindowHost,
+    state: &'a SharedPresentation,
+) -> Cow<'a, term41::split::SplitLayout> {
     if !state.presented_split_layout.panes.is_empty() {
-        &state.presented_split_layout
+        Cow::Borrowed(&state.presented_split_layout)
     } else if state.last_presented_tab.is_none() {
-        &state.active_split_layout
+        Cow::Owned(host.active_split_layout())
     } else {
         // The last presented frame was a single pane; keep hit-testing against
         // that single-pane presentation until a split frame actually presents.
-        &state.presented_split_layout
+        Cow::Borrowed(&state.presented_split_layout)
     }
 }
 
 pub(in crate::window_host) fn active_pane_rect(
-    state: &InputState,
+    host: &WindowHost,
+    state: &SharedPresentation,
     pane_id: Option<ViewId>,
     layout: LayoutMetrics,
-    window_size: (u32, u32),
 ) -> view41::ViewRect {
     pane_id
-        .and_then(|id| input_split_layout(state).pane_rect(id))
-        .unwrap_or_else(|| layout.fallback_pane_rect(window_size))
+        .and_then(|id| input_split_layout(host, state).pane_rect(id))
+        .unwrap_or_else(|| layout.fallback_pane_rect(host.metrics.window_size))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -136,30 +137,26 @@ pub(super) fn update_tab_drag(
         }
         drag.left = host.mouse.pos.0 as f32 - drag.grab_offset;
         let drag = *drag;
-        let Some(from_idx) = state
-            .tab_order
-            .iter()
-            .position(|tab_id| *tab_id == drag.tab_id)
-        else {
+        let tabs = host.session.splits.tabs();
+        let Some(from_idx) = tabs.iter().position(|tab| tab.tab_id == drag.tab_id) else {
             state.tab_drag = None;
             return;
         };
         let Some(to_idx) = tab_drag_target_at_x(
             from_idx,
             drag.left,
-            state.tab_order.len(),
+            tabs.len(),
             host.metrics.window_size.0 as f32,
-            state.cell_width as f32,
+            host.layout_metrics().cell_width as f32,
         ) else {
             return;
         };
-        let anchor = state.tab_order[to_idx];
+        let anchor = tabs[to_idx].tab_id;
         let destination = match to_idx.cmp(&from_idx) {
             std::cmp::Ordering::Less => TabReorderDestination::Before(anchor),
             std::cmp::Ordering::Greater => TabReorderDestination::After(anchor),
             std::cmp::Ordering::Equal => return,
         };
-        renderer::move_tab(&mut state.tab_order, from_idx, to_idx);
         (drag.tab_id, destination)
     };
     host.reorder_tab_sync(tab_id, destination);
@@ -176,11 +173,7 @@ pub(crate) fn tab_drop_in_bar(
     host: &WindowHost,
     (x, y): (f64, f64),
 ) -> bool {
-    in_drop_bar(
-        layout_snapshot(&host.render),
-        host.metrics.window_size,
-        (x, y),
-    )
+    in_drop_bar(host.layout_metrics(), host.metrics.window_size, (x, y))
 }
 
 pub(super) fn in_drop_bar(
@@ -197,25 +190,33 @@ pub(crate) fn tab_drop_before(
     dragged: TabId,
     x: f64,
 ) -> Option<TabId> {
-    let state = host.render.input_state.lock();
-    let mut other_tabs = state.tab_order.iter().copied().filter(|id| *id != dragged);
+    let mut other_tabs = host
+        .session
+        .splits
+        .tabs()
+        .iter()
+        .map(|tab| tab.tab_id)
+        .filter(|id| *id != dragged);
     let index = renderer41::paint::tab_drop_slot_index(
         other_tabs.clone().count(),
         host.metrics.window_size.0 as f32,
-        state.cell_width as f32,
+        host.layout_metrics().cell_width as f32,
         x as f32,
     );
     other_tabs.nth(index)
 }
 
 fn tab_bar_input_layout(
-    state: &InputState,
-    metrics: &WindowMetrics,
+    state: &SharedPresentation,
+    layout: LayoutMetrics,
+    window_width: u32,
 ) -> renderer41::TabBarLayout {
-    let (count, width, cell_width) = state.presented_tab_bar.as_ref().map_or(
-        (state.tab_count, metrics.window_size.0, state.cell_width),
-        |bar| (bar.slots.len(), bar.surface_width, bar.cell_width),
-    );
+    let (count, width, cell_width) = state
+        .presented_tab_bar
+        .as_ref()
+        .map_or((layout.tab_count, window_width, layout.cell_width), |bar| {
+            (bar.slots.len(), bar.surface_width, bar.cell_width)
+        });
     build_tab_bar_layout(count, width as f32, cell_width as f32)
 }
 
@@ -313,7 +314,7 @@ pub(super) fn update_pointer_for_hit(
 }
 
 fn permission_button_at(
-    state: &InputState,
+    state: &SharedPresentation,
     geometry: renderer41::card::ConsentGeometry,
     x: f64,
     y: f64,
@@ -387,10 +388,10 @@ pub(super) fn capture_pointer_button(
 
 fn snapshot(
     host: &WindowHost,
-    state: &InputState,
+    state: &SharedPresentation,
     event: PointerEvent,
 ) -> PointerChromeSnapshot {
-    let layout = LayoutMetrics::from(state);
+    let layout = host.layout_metrics();
     let modal = host.modals.active_modal();
     let pos = host.mouse.pos;
     let chrome_layout = state
@@ -404,7 +405,7 @@ fn snapshot(
     let in_tab_bar = (0.0..f64::from(chrome_layout.tab_bar_height())).contains(&pos.1);
     let popup_hit = modal
         .is_none()
-        .then(|| popup_hit_at(state, &host.metrics, pos))
+        .then(|| popup_hit_at(state, layout, host.metrics.window_size, pos))
         .flatten();
     let test_tab_bar = match event {
         PointerEvent::Routing => false,
@@ -413,11 +414,11 @@ fn snapshot(
     };
     let (hover_at_pointer, tab_bar_hit) =
         if test_tab_bar && modal.is_none() && in_tab_bar && popup_hit.is_none() {
-            classify_tab_bar_hit(state, &host.metrics, pos)
+            classify_tab_bar_hit(host, state, layout, pos)
         } else {
             (None, None)
         };
-    let split_layout = input_split_layout(state);
+    let split_layout = input_split_layout(host, state);
     let layout_matches_window = match host.input.active_tab {
         Some(active) => split_layout.pane_rect(active).is_some(),
         None if host.input.new_tab_input.is_some() => state
@@ -430,7 +431,7 @@ fn snapshot(
             host.input
                 .active_tab
                 .or(state.last_presented_tab)
-                .and_then(|pane| state.splits.tab_id_for_pane(pane))
+                .and_then(|pane| host.session.splits.tab_id_for_pane(pane))
         })
         .flatten();
     let split_hit = if modal.is_none()
@@ -439,16 +440,11 @@ fn snapshot(
         && layout_matches_window
         && split_layout.panes.len() > 1
     {
-        term41::split::hit_test_layout(split_layout, pos.0, pos.1, term41::split::DIVIDER_HIT_SLOP)
+        term41::split::hit_test_layout(&split_layout, pos.0, pos.1, term41::split::DIVIDER_HIT_SLOP)
     } else {
         term41::split::SplitHit::None
     };
-    let active_pane_rect = active_pane_rect(
-        state,
-        host.input.active_tab,
-        layout,
-        host.metrics.window_size,
-    );
+    let active_pane_rect = active_pane_rect(host, state, host.input.active_tab, layout);
     let pane_presented = |pane: ViewId| {
         if !state.presented_split_layout.panes.is_empty() {
             state.presented_split_layout.pane_rect(pane).is_some()
@@ -477,7 +473,7 @@ fn snapshot(
         split_hit,
         split_tab_id,
         active_pane_rect,
-        pane_divider_width: state.pane_divider_width,
+        pane_divider_width: host.session.config.panes.divider_width,
         active_pane_presented,
         hit_pane_presented,
         permission_button: if modal == Some(ModalInput::Permission)
@@ -496,13 +492,14 @@ fn snapshot(
 }
 
 fn classify_tab_bar_hit(
-    state: &InputState,
-    metrics: &WindowMetrics,
+    host: &WindowHost,
+    state: &SharedPresentation,
+    metrics: LayoutMetrics,
     pos: (f64, f64),
 ) -> (Option<TabBarHover>, Option<TabBarHit>) {
     let bar = state.presented_tab_bar.as_ref();
     let dragging = bar.is_some_and(|bar| bar.has_dragged_tab);
-    let layout = tab_bar_input_layout(state, metrics);
+    let layout = tab_bar_input_layout(state, metrics, host.metrics.window_size.0);
     let hover = layout.hover_at(pos.0 as f32);
     let hit = match hover {
         Some(TabBarHover::Minimize) if pos.1 >= 0.0 => {
@@ -518,9 +515,9 @@ fn classify_tab_bar_hit(
         Some(TabBarHover::Tab(index)) if !dragging => {
             let id = match bar {
                 Some(bar) => bar.slots[index],
-                None => state.tab_order.get(index).copied(),
+                None => host.session.splits.tabs().get(index).map(|tab| tab.tab_id),
             };
-            id.filter(|id| state.tab_order.contains(id))
+            id.filter(|id| host.session.splits.tab(*id).is_some())
                 .map(|id| TabBarHit::Tab {
                     id,
                     left: layout.tabs[index].x,
@@ -534,11 +531,11 @@ fn classify_tab_bar_hit(
 
 fn url_hover_cell_at(
     host: &WindowHost,
-    state: &InputState,
+    state: &SharedPresentation,
     pointer: Option<(f32, f32)>,
 ) -> Option<(ViewId, u32, u32)> {
     let (px, py) = pointer?;
-    let layout = LayoutMetrics::from(state);
+    let layout = host.layout_metrics();
     if layout.cell_width == 0 || layout.cell_height == 0 {
         return None;
     }
@@ -546,7 +543,7 @@ fn url_hover_cell_at(
     if (0.0..f64::from(layout.tab_bar_height())).contains(&pos.1) {
         return None;
     }
-    let split_layout = input_split_layout(state);
+    let split_layout = input_split_layout(host, state);
     let layout_matches_window = match host.input.active_tab {
         Some(active) => split_layout.pane_rect(active).is_some(),
         None if host.input.new_tab_input.is_some() => state
@@ -556,7 +553,7 @@ fn url_hover_cell_at(
     };
     let (pane, rect) = if layout_matches_window && split_layout.panes.len() > 1 {
         match term41::split::hit_test_layout(
-            split_layout,
+            &split_layout,
             pos.0,
             pos.1,
             term41::split::DIVIDER_HIT_SLOP,
@@ -566,10 +563,7 @@ fn url_hover_cell_at(
         }
     } else {
         let active = host.input.active_tab?;
-        (
-            active,
-            active_pane_rect(state, Some(active), layout, host.metrics.window_size),
-        )
+        (active, active_pane_rect(host, state, Some(active), layout))
     };
     if let Some(endpoint) = host.input.endpoints.get(&pane)
         && let Some(scene) = endpoint.route.presented_scene()

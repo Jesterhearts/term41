@@ -231,7 +231,6 @@ mod ime_tests {
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::NewTabPlacement;
         use crate::window_host::TabLaunchTarget;
-        use crate::window_host::consent_geometry;
         use crate::window_host::test_support::press_test_key;
 
         let (mut host, _) = headless_host();
@@ -242,11 +241,7 @@ mod ime_tests {
         host.input.endpoints.insert(ViewId(2), e2);
         host.install_test_tabs(vec![t1, t2]);
         let tab = ViewId(3);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         open_input_tab(&mut host);
         assert!(host.should_buffer_tab_key(
             PhysicalKey::Code(KeyCode::Enter),
@@ -274,8 +269,8 @@ mod ime_tests {
         ));
         assert!(input.preedit.is_none());
         {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry = consent_geometry(&state, host.metrics.window_size);
             let modal = state.modals.confirmation.as_ref().unwrap();
             modal.acknowledge_if_readable(geometry, Instant::now());
             assert!(modal.was_presented_at(geometry));
@@ -322,8 +317,8 @@ mod ime_tests {
             Some(crate::window_host::state::Confirmation::CloseWindow(ref tabs)) if tabs.len() == 3
         ));
         {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
-            let geometry = consent_geometry(&state, host.metrics.window_size);
             state
                 .modals
                 .confirmation
@@ -371,12 +366,8 @@ mod ime_tests {
         host.input.endpoints.insert(original, original_endpoint);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.last_presented_tab = Some(original);
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.render.input_state.lock().last_presented_tab = Some(original);
 
         open_input_tab(&mut host);
         let focus_request = host.input.pending_tab_focus.unwrap();
@@ -840,7 +831,7 @@ mod ime_tests {
         host.input.endpoints.insert(original, endpoint);
         host.install_test_tabs_with_ids(vec![(original_tab, t1)]);
         host.input.active_tab = Some(original);
-        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        host.session.config.keybindings = Keybindings::defaults();
         open_input_tab(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
@@ -853,7 +844,7 @@ mod ime_tests {
             .add_single_tab(launched_tab, launched, None);
         host.session.active_tab_id = launched;
         host.sync_input_state();
-        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        host.session.config.keybindings = Keybindings::defaults();
         host.input.endpoints.insert(launched, endpoint);
         let focus_request = host.input.pending_tab_focus.unwrap();
         let input = host
@@ -1177,7 +1168,7 @@ fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
     let tab = ViewId(1);
     let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
-    host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+    host.session.config.keybindings = Keybindings::from_config(vec![
         Keybinding {
             key: KeySpec::Char('t'),
             mods: ModifiersState::empty().into(),
@@ -1257,11 +1248,10 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
         test_pty(other_id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(tab_id, tab);
     host.input.endpoints.insert(other_id, other);
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.add_single_tab(tab_bar_id, tab_id, None);
-        state.splits.add_single_tab(other_bar_id, other_id, None);
-    }
+    host.session.splits.add_single_tab(tab_bar_id, tab_id, None);
+    host.session
+        .splits
+        .add_single_tab(other_bar_id, other_id, None);
     crate::window_host::window_picker::open_window_picker(&mut host, tab_bar_id, Vec::new());
     host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
         tab_id: tab_bar_id,
@@ -1471,7 +1461,7 @@ fn queued_close_tab_cancels_remaining_terminal_input_and_preserves_tab_opens() {
 
     let (mut host, _) = headless_host();
     host.session.tab_launches.pause_spawns = true;
-    host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+    host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
     let (ep1, pty1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
     let t1 = crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
@@ -1542,7 +1532,7 @@ fn queued_close_last_tab_still_preserves_queued_tab_opens() {
 
     let (mut host, _) = headless_host();
     host.session.tab_launches.pause_spawns = true;
-    host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+    host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
     queue_input_tab(&mut host, Default::default(), NewTabPlacement::End);
     let (_, focus_request, _) = host
@@ -1606,7 +1596,7 @@ fn nested_tab_launch_failure_during_replay_cancels_following_text() {
 
     let (mut host, _) = headless_host();
     host.session.tab_launches.pause_spawns = true;
-    host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+    host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
 
     let (ep1, pty1, mut reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
     let t1 = crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());

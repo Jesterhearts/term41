@@ -27,7 +27,7 @@ use crate::app_events::WindowProxy;
 use crate::scripting::StatusText;
 use crate::session;
 use crate::split_state::TabSplits;
-use crate::window_host::InputState;
+use crate::window_host::SharedPresentation;
 use crate::window_host::ViewId;
 use crate::window_host::command_editor_view_for_input_tab;
 
@@ -197,7 +197,7 @@ pub(crate) fn prepare_window_frame(
     view_metrics: view41::ViewMetrics,
     editing_tab: Option<ViewId>,
     script_status: Option<(&StatusText, u64)>,
-    input: &Mutex<InputState>,
+    input: &Mutex<SharedPresentation>,
     fonts: Option<&mut font41::FontSystem>,
 ) -> PreparedWindowFrame {
     let mut panes = Vec::with_capacity(pane_sources.len());
@@ -484,7 +484,7 @@ fn frame_chrome<'a>(
 pub(crate) fn commit_window_frame(
     frame: PendingWindowFrame,
     presented: bool,
-    input: &Mutex<InputState>,
+    input: &Mutex<SharedPresentation>,
     launch_presented: &mut bool,
     proxy: &WindowProxy,
 ) {
@@ -836,7 +836,7 @@ struct UrlHoverContext {
 }
 
 fn capture_url_hover(
-    state: &InputState,
+    state: &SharedPresentation,
     view_metrics: view41::ViewMetrics,
 ) -> Option<UrlHoverContext> {
     let pointer = state.url_hover_pointer()?;
@@ -1225,15 +1225,11 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         processor.process_bytes(&mut terminal, b"\x1b[?1049hSee https://hover.example now");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
-    let input = Mutex::new(InputState {
-        cell_width: 10,
-        cell_height: 20,
-        gutter_width: 0,
-        tab_count: 0,
+    let input = Mutex::new(SharedPresentation {
         image_hover_pointer: Some((65.0, 10.0)), // col 6, row 0 ('t' in https://hover.example)
         ..Default::default()
     });
-    let make_frame = |input: &Mutex<InputState>, snap: &Arc<terminal41::TermSnapshot>| {
+    let make_frame = |input: &Mutex<SharedPresentation>, snap: &Arc<terminal41::TermSnapshot>| {
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
         let output = Mutex::new(output);
         let pane_sources = [PaneFrameSource {
@@ -1375,11 +1371,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
     let make_frame = |pointer: (f32, f32), snap: &Arc<terminal41::TermSnapshot>| {
-        let input = Mutex::new(InputState {
-            cell_width: 10,
-            cell_height: 20,
-            gutter_width: 0,
-            tab_count: 0,
+        let input = Mutex::new(SharedPresentation {
             image_hover_pointer: Some(pointer),
             url_hover_modifiers: crate::window_host::UrlHoverModifiers {
                 ctrl_no_alt: true,
@@ -1468,11 +1460,7 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         processor.process_bytes(&mut terminal, b"\x1b[?1000h");
         Arc::new(terminal41::snapshot_terminal(&mut terminal))
     };
-    let sticky_input = Mutex::new(InputState {
-        cell_width: 10,
-        cell_height: 20,
-        gutter_width: 0,
-        tab_count: 0,
+    let sticky_input = Mutex::new(SharedPresentation {
         image_hover_pointer: Some((55.0, 10.0)),
         url_hover_modifiers: crate::window_host::UrlHoverModifiers {
             ctrl_no_alt: true,
@@ -1613,11 +1601,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
     let right_rect = ViewRect::new(202, 0, 200, 240);
 
     let run = |pointer_x: f32| {
-        let input = Mutex::new(InputState {
-            cell_width: 10,
-            cell_height: 20,
-            gutter_width: 0,
-            tab_count: 0,
+        let input = Mutex::new(SharedPresentation {
             image_hover_pointer: Some((pointer_x, 10.0)),
             url_hover_modifiers: crate::window_host::UrlHoverModifiers {
                 ctrl_no_alt: true,
@@ -1707,11 +1691,7 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         terminal41::terminal_snapshot_buffer(&mut unfocused_ep.terminal.lock());
     let unfocused_out = Mutex::new(unfocused_out);
     let unfocused_input = Mutex::new({
-        let mut state = InputState {
-            cell_width: 10,
-            cell_height: 20,
-            gutter_width: 0,
-            tab_count: 0,
+        let mut state = SharedPresentation {
             image_hover_pointer: Some((45.0, 4.0 * 20.0 + 10.0)),
             url_hover_modifiers: crate::window_host::UrlHoverModifiers {
                 ctrl_no_alt: true,
@@ -1828,11 +1808,7 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
             .is_none()
     );
 
-    let input = Mutex::new(InputState {
-        cell_width: 10,
-        cell_height: 20,
-        gutter_width: 0,
-        tab_count: 0,
+    let input = Mutex::new(SharedPresentation {
         image_hover_pointer: Some((20.0, (url_viewport_row * 20 + 10) as f32)),
         url_hover_modifiers: crate::window_host::UrlHoverModifiers {
             ctrl_no_alt: true,

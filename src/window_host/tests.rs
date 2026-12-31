@@ -225,8 +225,9 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     );
     host.handle_window_event(WindowEvent::CloseRequested, false);
     {
+        let layout = host.layout_metrics();
+        let geometry = layout.consent_geometry(host.metrics.window_size);
         let state = host.render.input_state.lock();
-        let geometry = consent_geometry(&state, host.metrics.window_size);
         let overlays = state.overlays();
         assert!(matches!(
             overlays.dialog,
@@ -235,7 +236,7 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         overlays.resolve().record_dialog_presentation(
             renderer41::DialogPresentation::Complete,
             geometry,
-            state.gutter_width as f32,
+            layout.gutter_width as f32,
             Instant::now(),
         );
     }
@@ -345,14 +346,8 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.tab_count = 1;
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
+    host.session.splits.add_single_tab(TabId(1), tab, None);
+    host.set_test_cell_metrics(8, 16, 0);
     host.metrics.window_size = (640, 408);
 
     handle_cursor_moved(&mut host, 12.0, 400.0, false);
@@ -576,7 +571,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         super::recording::settle_close_recording(&mut host, &result, &result.summary_message());
         assert!(!host.input.endpoints.contains_key(&closing));
         assert_eq!(
-            host.render.input_state.lock().tab_order,
+            host.session.splits.tab_ids(),
             [
                 (!keeper_exits).then_some(keep_tab),
                 late_arrives.then_some(late_tab)
@@ -631,12 +626,8 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-    }
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session.splits.add_single_tab(TabId(1), tab, None);
     host.metrics.window_size = (640, 408);
 
     let start_paste = |host: &mut WindowHost| {
@@ -721,16 +712,12 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(id, endpoint);
         host.input.active_tab = Some(id);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_context_menu = Some(renderer41::TabContextMenu {
-                tab_id: TabId(1),
-                x: 32.0,
-                hovered_item: None,
-            });
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+            tab_id: TabId(1),
+            x: 32.0,
+            hovered_item: None,
+        });
         host.mouse.pos = (40.0, 28.0);
         super::mouse::handle_cursor_moved(&mut host, 41.0, 29.0, false);
         super::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
@@ -765,15 +752,8 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.tab_order = vec![tab_bar_id];
-        state.splits.add_single_tab(tab_bar_id, tab, None);
-        state.tab_count = 1;
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.gutter_width = 12;
-    }
+    host.session.splits.add_single_tab(tab_bar_id, tab, None);
+    host.set_test_cell_metrics(8, 16, 12);
     let click = |host: &mut WindowHost, x, y, button| {
         handle_cursor_moved(host, x, y, false);
         handle_mouse_input(host, true, button, false);
@@ -850,14 +830,8 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
-    {
-        let mut state = host.render.input_state.lock();
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), id, None);
-        state.tab_count = 1;
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
+    host.session.splits.add_single_tab(TabId(1), id, None);
+    host.set_test_cell_metrics(8, 16, 0);
     host.mouse.pos = (16.0, 2.0);
     crate::window_host::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
     crate::window_host::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
@@ -893,19 +867,13 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     let timeout = Duration::from_secs(5);
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
-    {
-        let mut state = host.render.input_state.lock();
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), id, None);
-        state.tab_count = 1;
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_context_menu = Some(renderer41::TabContextMenu {
-            tab_id: TabId(1),
-            x: 32.0,
-            hovered_item: None,
-        });
-    }
+    host.session.splits.add_single_tab(TabId(1), id, None);
+    host.set_test_cell_metrics(8, 16, 0);
+    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+        tab_id: TabId(1),
+        x: 32.0,
+        hovered_item: None,
+    });
     host.mouse.pos = (16.0, 32.0);
     handle_mouse_input(&mut host, true, MouseButton::Middle, false);
     assert!(host.render.input_state.lock().tab_context_menu.is_none());
@@ -940,19 +908,13 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
-    {
-        let mut state = host.render.input_state.lock();
-        state.tab_order = vec![TabId(1)];
-        state.splits.add_single_tab(TabId(1), tab, None);
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.gutter_width = 12;
-        state.tab_context_menu = Some(renderer41::TabContextMenu {
-            tab_id: TabId(1),
-            x: 32.0,
-            hovered_item: None,
-        });
-    }
+    host.session.splits.add_single_tab(TabId(1), tab, None);
+    host.set_test_cell_metrics(8, 16, 12);
+    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+        tab_id: TabId(1),
+        x: 32.0,
+        hovered_item: None,
+    });
     host.mouse.pos = (16.0, 32.0);
 
     handle_mouse_input(&mut host, true, MouseButton::Middle, false);
@@ -1723,7 +1685,7 @@ fn ctrl_hover_motion_only_requests_redraw_when_hovered_cell_changes() {
     fx.host.input.active_tab = Some(ViewId(2));
     fx.host.input.endpoints.insert(ViewId(2), main_endpoint);
     fx.commit_presented_snapshot(ViewId(2), main_snap, std::sync::Arc::new([]));
-    fx.host.render.input_state.lock().gutter_width = 16;
+    fx.host.set_test_cell_metrics(8, 16, 16);
     let main_row_y = f64::from(tab_bar + 23 * 16 + 4);
     super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::empty());
     fx.move_to(26.0, main_row_y);

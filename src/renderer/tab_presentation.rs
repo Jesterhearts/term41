@@ -7,7 +7,7 @@ use renderer41::TabContextMenu;
 use renderer41::TabInfo;
 use terminal41::TabActivity;
 
-use crate::window_host::InputState;
+use crate::window_host::SharedPresentation;
 use crate::window_host::TabDrag;
 use crate::window_host::TabDropSlot;
 use crate::window_host::TabId;
@@ -56,7 +56,7 @@ impl PresentedTabBar {
 
 impl FramePresentationState {
     pub(crate) fn capture(
-        state: &mut InputState,
+        state: &mut SharedPresentation,
         editing_tab: Option<ViewId>,
         image_tooltips_possible: bool,
     ) -> Self {
@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn tab_bar_uses_the_script_title_only_for_the_displayed_tab() {
         let [displayed, dragged, untitled, departing] = [TabId(1), TabId(2), TabId(3), TabId(4)];
-        let mut state = InputState {
+        let mut state = SharedPresentation {
             tab_drag: Some(TabDrag {
                 tab_id: dragged,
                 grab_offset: 0.0,
@@ -122,7 +122,7 @@ mod tests {
                 dragged: departing,
                 before: Some(untitled),
             }),
-            ..InputState::default()
+            ..SharedPresentation::default()
         };
         let activity = TabActivity {
             state: terminal41::ActivityState::Working,

@@ -349,12 +349,12 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
 
     let (mut host, _) = crate::window_host::headless_host();
     host.startup.launch_presented = false;
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-    }
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session.splits.add_single_tab(
+        crate::window_host::TabId(1),
+        crate::window_host::ViewId(1),
+        None,
+    );
     let layout = renderer41::build_tab_bar_layout(1, host.metrics.window_size.0 as f32, 8.0);
     let close = layout.buttons[2];
     let position = PhysicalPosition::new(f64::from(close.x + close.width / 2.0), 8.0);

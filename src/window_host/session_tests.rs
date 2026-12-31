@@ -105,43 +105,19 @@ fn split_operations_update_layout_zoom_break_and_close_synchronously() {
     host.input.active_tab = Some(left);
     host.reconcile_active_tab_grid();
 
-    let initial_left_width = host
-        .render
-        .input_state
-        .lock()
-        .active_split_layout
-        .pane_rect(left)
-        .unwrap()
-        .width;
+    let initial_left_width = host.active_split_layout().pane_rect(left).unwrap().width;
     host.resize_pane_sync(ResizeDirection::Right);
-    let widened_left_width = host
-        .render
-        .input_state
-        .lock()
-        .active_split_layout
-        .pane_rect(left)
-        .unwrap()
-        .width;
+    let widened_left_width = host.active_split_layout().pane_rect(left).unwrap().width;
     assert!(widened_left_width > initial_left_width);
 
     host.equalize_panes_sync();
-    let equalized_left_width = host
-        .render
-        .input_state
-        .lock()
-        .active_split_layout
-        .pane_rect(left)
-        .unwrap()
-        .width;
+    let equalized_left_width = host.active_split_layout().pane_rect(left).unwrap().width;
     assert!((equalized_left_width as i32 - initial_left_width as i32).abs() <= 2);
 
     host.toggle_pane_zoom_sync();
-    assert_eq!(host.render.input_state.lock().visible_panes, vec![left]);
+    assert_eq!(host.visible_pane_ids(), vec![left]);
     host.toggle_pane_zoom_sync();
-    assert_eq!(
-        host.render.input_state.lock().visible_panes,
-        vec![left, right]
-    );
+    assert_eq!(host.visible_pane_ids(), vec![left, right]);
 
     host.activate_pane_sync(right);
     let broken_tab = TabId(20);
@@ -921,7 +897,7 @@ fn divider_drag_coalesces_terminal_reconcile_until_flush() {
         focus,
         super::TabLaunchTarget::SplitPane(left, SplitAxis::Horizontal),
     );
-    let node_id = host.render.input_state.lock().active_split_layout.dividers[0].node_id;
+    let node_id = host.active_split_layout().dividers[0].node_id;
 
     // Queueing multiple divider ratios must not lock either split terminal.
     {
@@ -934,7 +910,7 @@ fn divider_drag_coalesces_terminal_reconcile_until_flush() {
 
     host.flush_pending_layout_updates();
     assert!(!host.session.pending_divider_reconcile);
-    let layout = host.render.input_state.lock().active_split_layout.clone();
+    let layout = host.active_split_layout();
     let left_w = layout.pane_rect(left).unwrap().width;
     let right_w = layout.pane_rect(right).unwrap().width;
     assert!(left_w > right_w);
@@ -944,13 +920,11 @@ fn divider_drag_coalesces_terminal_reconcile_until_flush() {
 fn coalesced_resize_round_trip_still_invalidates_consent_presentations() {
     let (mut host, _events) = headless_host();
     let original = host.metrics.window_size;
-    let geometry = {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        super::geometry::consent_geometry(&state, original)
-    };
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session
+        .splits
+        .add_single_tab(TabId(1), ViewId(1), None);
+    let geometry = host.consent_geometry();
     host.set_history_confirmation_view(Some(super::HistoryConfirmationView::new(
         "Confirm?".into(),
         "Enter confirms.".into(),

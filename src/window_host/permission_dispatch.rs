@@ -23,11 +23,14 @@ const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
 
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
-    let state = host.render.input_state.lock();
-    state.modals.permission.as_ref().is_some_and(|modal| {
-        let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
-        modal.approval_ready(geometry, Instant::now())
-    })
+    let geometry = host.consent_geometry();
+    host.render
+        .input_state
+        .lock()
+        .modals
+        .permission
+        .as_ref()
+        .is_some_and(|modal| modal.approval_ready(geometry, Instant::now()))
 }
 
 pub(super) fn permission_input_focused(host: &WindowHost) -> bool {
@@ -53,15 +56,15 @@ pub(super) fn navigate_permission_modal_at(
     let Some(modal) = host.modals.permissions.active() else {
         return;
     };
-    let reviewed_bytes = {
-        let mut state = host.render.input_state.lock();
-        let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
-        state
-            .modals
-            .permission
-            .as_mut()
-            .and_then(|view| view.navigate_with_review_progress(geometry, forward, now))
-    };
+    let geometry = host.consent_geometry();
+    let reviewed_bytes = host
+        .render
+        .input_state
+        .lock()
+        .modals
+        .permission
+        .as_mut()
+        .and_then(|view| view.navigate_with_review_progress(geometry, forward, now));
     if let Some(reviewed_bytes) = reviewed_bytes {
         crate::window_host::mouse::cancel_overlay_mouse_press(&mut host.mouse);
         if forward && let PermissionRequest::RawPaste { id, target, .. } = &modal.request {
@@ -318,13 +321,17 @@ pub(super) fn show_next_permission_modal(host: &mut WindowHost) {
     };
     let tab_id = modal.tab_id;
     let detail = modal.request.prompt_detail();
-    let position = {
-        let state = host.render.input_state.lock();
-        state
-            .splits
-            .tab_id_for_pane(tab_id)
-            .and_then(|owner_tab| state.tab_order.iter().position(|id| *id == owner_tab))
-    };
+    let position = host
+        .session
+        .splits
+        .tab_id_for_pane(tab_id)
+        .and_then(|owner_tab| {
+            host.session
+                .splits
+                .tabs()
+                .iter()
+                .position(|tab| tab.tab_id == owner_tab)
+        });
     let title = position.map_or_else(
         || "Active tab".to_owned(),
         |index| format!("Tab {}", index + 1),

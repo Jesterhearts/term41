@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
-use renderer41::compute_gutter_width;
 use winit::event_loop::ActiveEventLoop;
 
 use super::pending::PendingSurface;
@@ -16,8 +15,8 @@ use crate::app_events::WindowSetup;
 use crate::history_runtime::SharedHistoryWriter;
 use crate::session::LaunchFailure;
 use crate::session::SessionView;
-use crate::window_host::InputState;
 use crate::window_host::RenderRuntime;
+use crate::window_host::SharedPresentation;
 use crate::window_host::StartupState;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowHostInit;
@@ -99,7 +98,6 @@ pub(in crate::app) fn assemble_window(
         view_id,
         ..
     } = prepared;
-    let (cell_width, cell_height) = (font_system.cell_width(), font_system.cell_height());
 
     let wake_proxy = proxy.clone();
     let host_wake = Arc::new(term41::RenderWake::with_notifier(Arc::new(move || {
@@ -135,26 +133,10 @@ pub(in crate::app) fn assemble_window(
         None => (Vec::new(), HashMap::new(), None),
     };
 
-    let tab_order = splits.tab_ids();
-    let input_state = Arc::new(Mutex::new(InputState {
+    let input_state = Arc::new(Mutex::new(SharedPresentation {
         first_paint_started_at: Some(start_time),
-        keybindings: config.keybindings.clone(),
         command_editor_config: config.command_editor.clone().into(),
         detect_urls_disabled: !config.detect_urls,
-        tab_count: tab_order.len(),
-        tab_order,
-        splits: splits.clone(),
-        active_tab_bar_id: active_tab.map(|_| tab_id),
-        visible_panes: active_tab.into_iter().collect(),
-        pane_divider_width: config.panes.divider_width,
-        inactive_pane_dim: config.panes.inactive_dim,
-        cell_width,
-        cell_height,
-        gutter_width: if config.gutter {
-            compute_gutter_width(cell_width)
-        } else {
-            0
-        },
         ..Default::default()
     }));
     let initial_grid = config.dimensions;
@@ -201,6 +183,8 @@ pub(in crate::app) fn assemble_window(
             pending_resize: None,
             initial_size,
             initial_grid,
+            #[cfg(test)]
+            test_cell_metrics: None,
         },
     });
     host.update_monitor_size(true);

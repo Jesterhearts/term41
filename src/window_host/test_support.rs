@@ -81,19 +81,15 @@ impl HostFixture {
         presented: bool,
     ) -> u32 {
         let tab = self.tab;
-        {
-            let mut state = self.host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = gutter_width;
-            if state.splits.tab_id_for_pane(tab).is_none() {
-                state.splits.add_single_tab(super::TabId(tab.0), tab, None);
-            }
-            state.tab_order = state.splits.tab_ids();
-            state.tab_count = state.tab_order.len();
-            if presented {
-                state.last_presented_tab = Some(tab);
-            }
+        self.host.set_test_cell_metrics(8, 16, gutter_width);
+        if self.host.session.splits.tab_id_for_pane(tab).is_none() {
+            self.host
+                .session
+                .splits
+                .add_single_tab(super::TabId(tab.0), tab, None);
+        }
+        if presented {
+            self.host.render.input_state.lock().last_presented_tab = Some(tab);
         }
         let tab_bar = renderer41::layout::tab_bar_height(16);
         self.host.metrics.window_size = (cols * 8 + gutter_width, tab_bar + rows * 16);
@@ -105,12 +101,21 @@ impl HostFixture {
         tab_count: usize,
         presented: Option<ViewId>,
     ) {
-        let mut state = self.host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = tab_count;
+        self.host.set_test_cell_metrics(8, 16, 0);
+        for index in self.host.session.splits.tab_count()..tab_count {
+            let id = (index + 1) as u64;
+            let view = if index == 0 {
+                self.tab
+            } else {
+                ViewId(id + 1000)
+            };
+            self.host
+                .session
+                .splits
+                .add_single_tab(super::TabId(id), view, None);
+        }
         if let Some(tab) = presented {
-            state.last_presented_tab = Some(tab);
+            self.host.render.input_state.lock().last_presented_tab = Some(tab);
         }
     }
 
@@ -323,6 +328,7 @@ pub(crate) fn headless_host() -> (
             pending_resize: None,
             initial_size: None,
             initial_grid: Default::default(),
+            test_cell_metrics: None,
         },
     });
     host.mouse.position_known = true;

@@ -13,10 +13,6 @@ use super::ToastView;
 use super::ViewId;
 use super::WindowHost;
 
-pub(super) fn layout_snapshot(render: &RenderRuntime) -> super::geometry::LayoutMetrics {
-    super::geometry::LayoutMetrics::from(&*render.input_state.lock())
-}
-
 pub(crate) fn update_preedit(
     host: &WindowHost,
     preedit: Option<PreeditState>,
@@ -123,7 +119,7 @@ impl WindowHost {
 
 pub(super) fn remove_inactive_editors(
     input: &InputRuntime,
-    state: &mut super::InputState,
+    state: &mut super::SharedPresentation,
 ) -> bool {
     let views = &mut state.command_editor_views;
     let before = views.len();

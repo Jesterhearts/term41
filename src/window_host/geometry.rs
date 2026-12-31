@@ -4,7 +4,6 @@ use view41::ViewMetrics;
 use view41::ViewRect;
 use view41::ViewViewport;
 
-use super::state::InputState;
 use super::state::MouseReportPosition;
 
 #[derive(Clone, Copy)]
@@ -101,24 +100,6 @@ impl LayoutMetrics {
             (cols, rows),
         )
     }
-}
-
-impl From<&InputState> for LayoutMetrics {
-    fn from(state: &InputState) -> Self {
-        Self {
-            cell_width: state.cell_width,
-            cell_height: state.cell_height,
-            gutter_width: state.gutter_width,
-            tab_count: state.tab_count,
-        }
-    }
-}
-
-pub(crate) fn consent_geometry(
-    state: &InputState,
-    window_size: (u32, u32),
-) -> renderer41::card::ConsentGeometry {
-    LayoutMetrics::from(state).consent_geometry(window_size)
 }
 
 #[derive(Clone, Copy)]

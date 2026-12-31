@@ -12,7 +12,7 @@ use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
-use super::InputState;
+use super::SharedPresentation;
 use super::ViewId;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,7 +92,7 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
 }
 
 pub(crate) fn command_editor_view_for_input_tab(
-    input_state: &InputState,
+    input_state: &SharedPresentation,
     tab_id: ViewId,
 ) -> Option<&CommandLineView> {
     if !input_state.command_editor_config.enabled {
@@ -102,7 +102,7 @@ pub(crate) fn command_editor_view_for_input_tab(
 }
 
 pub(crate) fn command_editor_view_open_for_input_tab(
-    input_state: &InputState,
+    input_state: &SharedPresentation,
     tab_id: Option<ViewId>,
 ) -> bool {
     tab_id

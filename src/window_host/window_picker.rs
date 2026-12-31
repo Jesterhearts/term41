@@ -137,9 +137,10 @@ fn finish_window_picker(
 #[test]
 fn enter_only_moves_the_tab_when_a_destination_is_visible() {
     let (mut host, events) = super::test_support::headless_host();
-    host.render.input_state.lock().cell_width = 8;
-    host.render.input_state.lock().cell_height = 16;
-    host.render.input_state.lock().tab_count = 1;
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session
+        .splits
+        .add_single_tab(TabId(1), super::ViewId(1), None);
     let window = host.render.event_proxy.address();
     open_window_picker(&mut host, TabId(1), vec![(window, "Other window".into())]);
     let tab_bar = renderer41::layout::tab_bar_height(16);
@@ -181,12 +182,10 @@ fn outside_click_dismisses_the_picker_even_without_destinations() {
     let tab = TabId(1);
     host.input.active_tab = Some(super::ViewId(1));
     host.metrics.window_size = (360, 240);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-    }
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session
+        .splits
+        .add_single_tab(tab, super::ViewId(1), None);
     let window = host.render.event_proxy.address();
     let row = f64::from(renderer41::layout::tab_bar_height(16)) + 5.0 * 16.0 + 1.0;
     for windows in [vec![(window, "Other window".into())], Vec::new()] {
@@ -225,12 +224,10 @@ fn picker_moves_only_when_a_press_and_release_hit_the_same_row() {
     let tab = TabId(1);
     host.input.active_tab = Some(super::ViewId(1));
     host.metrics.window_size = (360, 240);
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-    }
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session
+        .splits
+        .add_single_tab(tab, super::ViewId(1), None);
     let window = host.render.event_proxy.address();
     let other_window = WindowAddress {
         generation: window.generation.wrapping_add(1),

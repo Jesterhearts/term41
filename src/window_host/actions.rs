@@ -96,13 +96,7 @@ fn run_action(
         Action::RestoreLogLevel => change_log_level(host, None),
         Action::ToggleCommandEditor => toggle_command_editor(host),
         Action::MoveTabToNewWindow => {
-            if let Some(owner_tab) = host
-                .render
-                .input_state
-                .lock()
-                .splits
-                .tab_id_for_pane(tab_id)
-            {
+            if let Some(owner_tab) = host.session.splits.tab_id_for_pane(tab_id) {
                 host.render
                     .event_proxy
                     .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
@@ -112,13 +106,7 @@ fn run_action(
             }
         }
         Action::MoveTabToWindow => {
-            if let Some(owner_tab) = host
-                .render
-                .input_state
-                .lock()
-                .splits
-                .tab_id_for_pane(tab_id)
-            {
+            if let Some(owner_tab) = host.session.splits.tab_id_for_pane(tab_id) {
                 host.render
                     .event_proxy
                     .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(owner_tab));
@@ -129,13 +117,7 @@ fn run_action(
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
         Action::CloseActiveTab => {
-            let owner_tab = host
-                .render
-                .input_state
-                .lock()
-                .splits
-                .tab_id_for_pane(tab_id);
-            if let Some(owner_tab) = owner_tab {
+            if let Some(owner_tab) = host.session.splits.tab_id_for_pane(tab_id) {
                 super::events::request_close_tab(host, owner_tab);
             }
         }
@@ -210,33 +192,27 @@ fn select_adjacent_tab(
     tab_id: ViewId,
     forward: bool,
 ) {
-    let destination = {
-        let state = host.render.input_state.lock();
-        let current_tab = state.splits.tab_id_for_pane(tab_id);
-        let tabs = &state.tab_order;
-        current_tab
-            .and_then(|current| tabs.iter().position(|id| *id == current))
-            .and_then(|idx| {
-                let (before, from_current) = tabs.split_at(idx);
-                let after = &from_current[1..];
-                let can_select = |candidate: &renderer41::TabId| {
-                    state
-                        .splits
-                        .focused_pane_of_tab(*candidate)
-                        .is_some_and(|pane| host.input.can_select_tab(pane))
-                };
-                if forward {
-                    after.iter().chain(before).copied().find(can_select)
-                } else {
-                    before
-                        .iter()
-                        .rev()
-                        .chain(after.iter().rev())
-                        .copied()
-                        .find(can_select)
-                }
-            })
-    };
+    let tabs = host.session.splits.tabs();
+    let current_tab = host.session.splits.tab_id_for_pane(tab_id);
+    let destination = current_tab
+        .and_then(|current| tabs.iter().position(|tab| tab.tab_id == current))
+        .and_then(|idx| {
+            let (before, from_current) = tabs.split_at(idx);
+            let after = &from_current[1..];
+            let can_select = |candidate: &&crate::split_state::SplitTab| {
+                host.input.can_select_tab(candidate.focused_pane())
+            };
+            if forward {
+                after.iter().chain(before).find(can_select)
+            } else {
+                before
+                    .iter()
+                    .rev()
+                    .chain(after.iter().rev())
+                    .find(can_select)
+            }
+            .map(|tab| tab.tab_id)
+        });
     if let Some(id) = destination {
         super::events::select_input_tab(host, id);
     }
@@ -261,41 +237,18 @@ fn focus_pane_in_direction(
     pane_id: ViewId,
     direction: term41::split::FocusDirection,
 ) {
-    let destination = {
-        let state = host.render.input_state.lock();
-        let tab = state.splits.tab_for_pane(pane_id);
-        let from_active_layout = tab.is_some_and(|tab| {
-            let panes = tab.panes();
-            tab.tree.is_split()
-                && !tab.tree.is_zoomed()
-                && state.active_split_layout.panes.len() == panes.len()
-                && state.active_split_layout.pane_rect(pane_id).is_some()
-                && state
-                    .active_split_layout
-                    .panes
-                    .iter()
-                    .all(|slot| panes.contains(&slot.view_id))
-        });
-        let candidate = if from_active_layout {
-            term41::split::find_neighbor_pane(&state.active_split_layout, pane_id, direction)
-        } else {
-            let layout = super::geometry::LayoutMetrics::from(&*state);
-            let content_rect = layout.content_rect(host.metrics.window_size);
-            let constraints = crate::split_state::layout_constraints(
-                layout.cell_width,
-                layout.cell_height,
-                layout.gutter_width,
-                state.pane_divider_width,
-            );
-            state
-                .splits
-                .neighbor_pane(pane_id, direction, content_rect, constraints)
-        };
-        candidate.filter(|&candidate| {
+    let tab = host.session.splits.tab_for_pane(pane_id);
+    let layout = host.layout_metrics();
+    let content_rect = layout.content_rect(host.metrics.window_size);
+    let constraints = host.session_layout_constraints();
+    let destination = host
+        .session
+        .splits
+        .neighbor_pane(pane_id, direction, content_rect, constraints)
+        .filter(|&candidate| {
             tab.is_some_and(|tab| tab.panes().contains(&candidate))
                 && host.input.can_select_tab(candidate)
-        })
-    };
+        });
     if let Some(target) = destination {
         super::events::select_input_pane(host, target);
     }
@@ -307,8 +260,8 @@ fn focus_adjacent_pane(
     forward: bool,
 ) {
     let destination = {
-        let state = host.render.input_state.lock();
-        let panes = state
+        let panes = host
+            .session
             .splits
             .tab_for_pane(pane_id)
             .map(crate::split_state::SplitTab::panes)
@@ -509,7 +462,7 @@ mod tests {
         host.input.active_tab = Some(ViewId(1));
         let key = Key::Character("x".into());
         let binding = config41::keybindings::Keybinding::parse("x", Action::CloseWindow).unwrap();
-        host.render.input_state.lock().keybindings =
+        host.session.config.keybindings =
             config41::keybindings::Keybindings::from_config(vec![binding]);
 
         handle_key_press(
@@ -651,7 +604,7 @@ mod tests {
             session_tabs.push((tab_id, tab));
         }
         host.install_test_tabs_with_ids(session_tabs);
-        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
+        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
         host.input.active_tab = Some(views[0]);
         host.keyboard.modifiers = ModifiersState::CONTROL;
         let press = |host: &mut WindowHost, repeat| {
@@ -699,7 +652,7 @@ mod tests {
         host.input.endpoints.insert(other, e2);
         host.install_test_tabs_with_ids(vec![(tab_id, t1), (other_tab_id, t2)]);
         host.input.active_tab = Some(tab);
-        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        host.session.config.keybindings = Keybindings::defaults();
 
         for (key, physical, modifiers) in [
             (
@@ -730,7 +683,7 @@ mod tests {
             .terminal
             .lock()
             .update_search(SearchAction::Open);
-        host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+        host.session.config.keybindings = Keybindings::from_config(vec![
             Keybinding::parse("t", Action::CloseActiveTab).unwrap(),
         ]);
         host.keyboard.modifiers = ModifiersState::empty();
@@ -745,7 +698,7 @@ mod tests {
             None,
         );
         assert_eq!(host.session.tabs.len(), 2);
-        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        host.session.config.keybindings = Keybindings::defaults();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let key = Key::Character("T".into());
         handle_key_press(

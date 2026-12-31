@@ -10,7 +10,6 @@ use commands41::CommandEditor;
 use commands41::CommandLineView;
 use commands41::HistoryEntry;
 use config41::CommandEditorConfig;
-use config41::keybindings::Keybindings;
 use input_encoding41::KittyKeyIdentity;
 use parking_lot::Mutex;
 use pty_pipe41::Pty;
@@ -458,28 +457,15 @@ pub(crate) struct UrlHoverModifiers {
 }
 
 #[derive(Default)]
-pub(crate) struct InputState {
-    pub(crate) keybindings: Keybindings,
+pub(crate) struct SharedPresentation {
     pub(crate) command_editor_config: Arc<CommandEditorConfig>,
     pub(crate) command_editor_views: HashMap<ViewId, CommandLineView>,
-    pub(crate) tab_count: usize,
-    pub(crate) tab_order: Vec<TabId>,
-    pub(crate) splits: crate::split_state::TabSplits,
-    pub(crate) active_tab_bar_id: Option<TabId>,
-    pub(crate) active_split_layout: term41::split::SplitLayout,
-    pub(crate) visible_panes: Vec<ViewId>,
-    pub(crate) pane_divider_width: u32,
-    pub(crate) inactive_pane_dim: f32,
     pub(crate) last_presented_tab: Option<ViewId>,
     pub(crate) presented_split_layout: term41::split::SplitLayout,
     pub(crate) presented_tab_bar: Option<renderer::tab_presentation::PresentedTabBar>,
     pub(crate) first_paint_started_at: Option<Instant>,
-    pub(crate) tab_focus_generation: u64,
     pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) tab_drop_slot: Option<super::TabDropSlot>,
-    pub(crate) cell_width: u32,
-    pub(crate) cell_height: u32,
-    pub(crate) gutter_width: u32,
     pub(crate) hovered_tab_bar_button: Option<renderer41::TabBarHover>,
     pub(crate) image_hover_pointer: Option<(f32, f32)>,
     /// Keep tracking motion while either a visible or pending frame can show a
@@ -495,7 +481,7 @@ pub(crate) struct InputState {
     pub(crate) preedit: Option<PreeditState>,
 }
 
-impl InputState {
+impl SharedPresentation {
     pub(crate) fn clear_terminal_presentation(&mut self) {
         self.last_presented_tab = None;
         self.presented_split_layout = term41::split::SplitLayout::default();
@@ -662,6 +648,7 @@ impl WindowHost {
             input: InputRuntime {
                 job_monitor: Default::default(),
                 reset_job_watches: false,
+                tab_focus_generation: 0,
                 pending_tab_focus: None,
                 new_tab_input: None,
                 endpoints: init.endpoints,
@@ -679,6 +666,46 @@ impl WindowHost {
             metrics: init.metrics,
             modals: ModalRuntime::default(),
         }
+    }
+
+    pub(in crate::window_host) fn layout_metrics(&self) -> super::geometry::LayoutMetrics {
+        #[cfg(test)]
+        if let Some((cell_width, cell_height, gutter_width)) = self.metrics.test_cell_metrics {
+            return super::geometry::LayoutMetrics {
+                cell_width,
+                cell_height,
+                gutter_width,
+                tab_count: self.session.splits.tab_count(),
+            };
+        }
+        let cell_width = self.session.font_system.cell_width();
+        let cell_height = self.session.font_system.cell_height();
+        let gutter_width = if self.session.config.gutter {
+            renderer41::compute_gutter_width(cell_width)
+        } else {
+            0
+        };
+        super::geometry::LayoutMetrics {
+            cell_width,
+            cell_height,
+            gutter_width,
+            tab_count: self.session.splits.tab_count(),
+        }
+    }
+
+    pub(crate) fn consent_geometry(&self) -> renderer41::card::ConsentGeometry {
+        self.layout_metrics()
+            .consent_geometry(self.metrics.window_size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_cell_metrics(
+        &mut self,
+        cell_width: u32,
+        cell_height: u32,
+        gutter_width: u32,
+    ) {
+        self.metrics.test_cell_metrics = Some((cell_width, cell_height, gutter_width));
     }
 }
 
@@ -700,6 +727,7 @@ pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
     pub(crate) closing_tabs: HashSet<ViewId>,
     pub(crate) active_tab: Option<ViewId>,
+    pub(crate) tab_focus_generation: u64,
     pub(crate) pending_tab_focus: Option<u64>,
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(in crate::window_host) window_hidden: bool,
@@ -809,7 +837,7 @@ impl CommandRuntime {
 pub(crate) struct RenderRuntime {
     #[cfg(feature = "hardware-accelerated")]
     pub(crate) frame_ready: Option<Arc<AtomicBool>>,
-    pub(crate) input_state: Arc<Mutex<InputState>>,
+    pub(crate) input_state: Arc<Mutex<SharedPresentation>>,
     pub(crate) event_proxy: WindowProxy,
 }
 
@@ -950,6 +978,8 @@ pub(crate) struct WindowMetrics {
     pub(crate) pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
     pub(crate) initial_size: Option<(u32, u32)>,
     pub(crate) initial_grid: config41::WindowDimensions,
+    #[cfg(test)]
+    pub(crate) test_cell_metrics: Option<(u32, u32, u32)>,
 }
 
 pub(crate) enum PaletteModal {
@@ -1233,7 +1263,7 @@ pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
 
 pub(super) fn input_overlay_from_state(
     modals: &ModalRuntime,
-    state: &InputState,
+    state: &SharedPresentation,
 ) -> Option<InputOverlay> {
     if let Some(modal) = modals.active_modal() {
         Some(InputOverlay::Modal(modal))
@@ -1433,16 +1463,11 @@ mod tests {
 
     #[test]
     fn modal_suppresses_tooltips_but_not_window_button_hover() {
-        let mut state = InputState {
-            tab_count: 1,
-            tab_order: vec![TabId(0)],
-            cell_width: 10,
-            cell_height: 20,
-            gutter_width: 0,
+        let mut state = SharedPresentation {
             hovered_tab_bar_button: Some(renderer41::TabBarHover::Tab(0)),
             image_hover_pointer: Some((12.0, 40.0)),
             image_tooltips_possible: true,
-            ..InputState::default()
+            ..SharedPresentation::default()
         };
         assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Tab(0)));
         assert_eq!(state.overlays().image_hover_pointer, Some((12.0, 40.0)));

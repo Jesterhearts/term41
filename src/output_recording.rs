@@ -1049,10 +1049,9 @@ mod tests {
             surface: (176.0, 48.0),
             tab_bar_h: 0.0,
         };
+        host.set_test_cell_metrics(8, 16, 0);
         {
             let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
             let finishing = renderer41::RecordingPopup::new(vec!["Finishing recordings".into()]);
             finishing.acknowledge_if_readable(geometry, 0.0, Instant::now());
             state.modals.recording = Some(crate::window_host::RecordingPopupSlot::Close(finishing));

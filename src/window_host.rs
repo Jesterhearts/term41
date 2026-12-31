@@ -65,7 +65,6 @@ pub(crate) use events::initial_window_size;
 #[cfg(test)]
 pub(crate) use events::request_split_pane;
 pub(crate) use events::sizing::window_is_expanded;
-pub(crate) use geometry::consent_geometry;
 #[cfg(test)]
 use history_deletion::history_deletion_view;
 #[cfg(test)]
@@ -104,7 +103,6 @@ pub(crate) use state::ImeOwner;
 pub(crate) use state::InputEndpoint;
 use state::InputOverlay;
 use state::InputRuntime;
-pub(crate) use state::InputState;
 use state::KeyboardRuntime;
 use state::LocalKeyOwner;
 use state::ModalInput;
@@ -125,6 +123,7 @@ use state::ReportedMousePress;
 use state::SelectionAutoscroll;
 use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
+pub(crate) use state::SharedPresentation;
 pub(crate) use state::StartupState;
 pub(crate) use state::TabDrag;
 pub(crate) use state::TabId;

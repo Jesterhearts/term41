@@ -288,12 +288,7 @@ pub(crate) fn app_mouse_report_position_at(
 ) -> Option<MouseReportPosition> {
     let rect = {
         let state = host.render.input_state.lock();
-        super::active_pane_rect(
-            &state,
-            host.input.active_tab,
-            layout,
-            host.metrics.window_size,
-        )
+        super::active_pane_rect(host, &state, host.input.active_tab, layout)
     };
     app_mouse_report_position_in_rect(host, layout, rect, x, y)
 }

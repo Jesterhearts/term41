@@ -16,14 +16,14 @@ use terminal41::prompt::rerun_text_for_prompt;
 
 use super::chrome::PointerChromeSnapshot;
 use crate::window_host::InputRuntime;
-use crate::window_host::InputState;
 use crate::window_host::PopupRerunPasteTarget;
 use crate::window_host::RenderRuntime;
+use crate::window_host::SharedPresentation;
 use crate::window_host::TabId;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
-use crate::window_host::WindowMetrics;
 use crate::window_host::command_runtime::command_editor_config;
+use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::input::emit_popup_rerun_paste;
 use crate::window_host::interaction::show_toast;
 use crate::window_host::interaction::update_gutter_popup;
@@ -299,29 +299,36 @@ pub(super) enum PopupHit {
 }
 
 pub(super) fn popup_hit_at(
-    state: &InputState,
-    metrics: &WindowMetrics,
+    state: &SharedPresentation,
+    layout_metrics: LayoutMetrics,
+    window_size: (u32, u32),
     (x, y): (f64, f64),
 ) -> Option<PopupHit> {
     if let Some(menu) = &state.tab_context_menu {
         let layout = TabMenuLayout::new(
             menu.x,
-            (state.cell_width as f32, state.cell_height as f32),
-            crate::window_host::geometry::LayoutMetrics::from(state).tab_bar_height() as f32,
-            (metrics.window_size.0 as f32, metrics.window_size.1 as f32),
+            (
+                layout_metrics.cell_width as f32,
+                layout_metrics.cell_height as f32,
+            ),
+            layout_metrics.tab_bar_height() as f32,
+            (window_size.0 as f32, window_size.1 as f32),
         );
         let (action, idx) = layout.item_at((x as f32, y as f32))?;
         return Some(PopupHit::Tab(action, menu.tab_id, idx));
     }
-    if state.gutter_width == 0 {
+    if layout_metrics.gutter_width == 0 {
         return None;
     }
-    let (window_w, window_h) = metrics.window_size;
+    let (window_w, window_h) = window_size;
     let layout = GutterPopupLayout::new(
         state.gutter_popup.as_ref()?,
-        (state.cell_width as f32, state.cell_height as f32),
-        crate::window_host::geometry::LayoutMetrics::from(state).tab_bar_height() as f32,
-        state.gutter_width as f32,
+        (
+            layout_metrics.cell_width as f32,
+            layout_metrics.cell_height as f32,
+        ),
+        layout_metrics.tab_bar_height() as f32,
+        layout_metrics.gutter_width as f32,
         (window_w as f32, window_h as f32),
     );
     let (action, idx) = layout.item_at((x as f32, y as f32))?;

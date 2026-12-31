@@ -703,11 +703,12 @@ pub(crate) fn handle_recording_popup_key(
         return false;
     }
     if *key == Key::Named(NamedKey::Enter) {
+        let layout = host.layout_metrics();
+        let geometry = layout.consent_geometry(host.metrics.window_size);
         let state = host.render.input_state.lock();
-        let geometry = super::consent_geometry(&state, host.metrics.window_size);
         if !state.modals.recording.as_ref().is_some_and(|slot| {
             slot.view()
-                .was_presented_at(geometry, state.gutter_width as f32)
+                .was_presented_at(geometry, layout.gutter_width as f32)
         }) {
             return true;
         }
@@ -817,11 +818,7 @@ mod tests {
 
         for delivered_before_commit in [true, false] {
             let (mut host, events) = super::super::test_support::headless_host();
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-            }
+            host.set_test_cell_metrics(8, 16, 0);
             let [recording, remaining] = [ViewId(1), ViewId(2)];
             let (mut endpoint, rec_pty, _rec_reader) = super::super::test_support::test_pty(
                 recording,
@@ -1107,11 +1104,7 @@ mod tests {
         use crate::app_events::AppEvent;
 
         let (mut host, events) = super::super::test_support::headless_host();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let id = ViewId(1);
         let (mut endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
@@ -1164,11 +1157,7 @@ mod tests {
         use crate::window_host::PermissionRequest;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
         let id = ViewId(1);
         let (endpoint, _pty, _reader) =
             super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
@@ -1280,10 +1269,11 @@ mod tests {
     }
 
     fn acknowledge_recording_prompt(host: &WindowHost) {
+        let layout = host.layout_metrics();
+        let geometry = layout.consent_geometry(host.metrics.window_size);
+        let gutter = layout.gutter_width as f32;
         let state = host.render.input_state.lock();
         let view = state.modals.recording.as_ref().unwrap().view();
-        let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
-        let gutter = state.gutter_width as f32;
         view.acknowledge_if_readable(geometry, gutter, std::time::Instant::now());
         assert!(view.was_presented_at(geometry, gutter));
     }
@@ -1300,11 +1290,7 @@ mod tests {
 
         for quitting in [false, true] {
             let (mut host, events) = super::super::test_support::headless_host();
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-            }
+            host.set_test_cell_metrics(8, 16, 0);
             let id = ViewId(1);
             let (mut endpoint, pty, _reader) =
                 super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
@@ -1506,11 +1492,7 @@ mod tests {
                     finalize_recordings_before_close(host, vec![id]);
                 }
             };
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-            }
+            host.set_test_cell_metrics(8, 16, 0);
             let enter = Key::Named(NamedKey::Enter);
             let escape = Key::Named(NamedKey::Escape);
             recorder.write_chunk(b"before ");
@@ -1530,9 +1512,11 @@ mod tests {
 
             request_close(&mut host);
             {
-                let state = host.render.input_state.lock();
-                let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
-                state
+                let layout = host.layout_metrics();
+                let geometry = layout.consent_geometry(host.metrics.window_size);
+                host.render
+                    .input_state
+                    .lock()
                     .modals
                     .recording
                     .as_ref()
@@ -1540,7 +1524,7 @@ mod tests {
                     .view()
                     .acknowledge_if_readable(
                         geometry,
-                        state.gutter_width as f32,
+                        layout.gutter_width as f32,
                         std::time::Instant::now(),
                     );
             }
@@ -1579,10 +1563,11 @@ mod tests {
             assert!(handle_recording_popup_key(host, &enter));
         };
         let acknowledge = |host: &WindowHost, view: &RecordingPopupView| {
-            let state = host.render.input_state.lock();
-            let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
-            view.acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
-            assert!(view.was_presented_at(geometry, state.gutter_width as f32));
+            let layout = host.layout_metrics();
+            let geometry = layout.consent_geometry(host.metrics.window_size);
+            let gutter = layout.gutter_width as f32;
+            view.acknowledge_if_readable(geometry, gutter, Instant::now());
+            assert!(view.was_presented_at(geometry, gutter));
         };
         let view = |host: &WindowHost| {
             host.render
@@ -1599,11 +1584,7 @@ mod tests {
         for abandon in [false, true] {
             let (mut host, _) = super::super::test_support::headless_host();
             host.metrics.window_size = (272, 64);
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-            }
+            host.set_test_cell_metrics(8, 16, 0);
             let dir = tempfile::tempdir().unwrap();
             let start_flush = |name| {
                 let (writer, gate) = blocked_flush();

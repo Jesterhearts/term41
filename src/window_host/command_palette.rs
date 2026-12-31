@@ -80,12 +80,10 @@ fn palette_view(
     Arc<renderer41::CommandPaletteView>,
     renderer41::card::ConsentGeometry,
 )> {
+    let geometry = host.consent_geometry();
     let state = host.render.input_state.lock();
     let view = state.modals.palette_view(overlay)?;
-    Some((
-        Arc::clone(view),
-        super::geometry::consent_geometry(&state, host.metrics.window_size),
-    ))
+    Some((Arc::clone(view), geometry))
 }
 
 pub(super) fn palette_can_accept(

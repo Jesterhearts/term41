@@ -24,10 +24,9 @@ use crate::window_host::permission_dispatch::discard_tab_permissions;
 
 impl WindowHost {
     pub(crate) fn begin_tab_focus(&mut self) -> u64 {
-        let mut state = self.render.input_state.lock();
-        state.tab_focus_generation += 1;
-        self.input.pending_tab_focus = Some(state.tab_focus_generation);
-        state.tab_focus_generation
+        self.input.tab_focus_generation += 1;
+        self.input.pending_tab_focus = Some(self.input.tab_focus_generation);
+        self.input.tab_focus_generation
     }
 
     pub(crate) fn finish_tab_focus(
@@ -48,7 +47,7 @@ impl WindowHost {
         self.input
             .pending_tab_focus
             .is_none()
-            .then(|| self.render.input_state.lock().tab_focus_generation)
+            .then_some(self.input.tab_focus_generation)
     }
 
     pub(crate) fn finish_attached_tab(
@@ -307,10 +306,13 @@ impl WindowHost {
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
         let owner_tab = closed_tab.or_else(|| {
-            let state = self.render.input_state.lock();
-            state.splits.tab_id_for_pane(tab_id).filter(|&owner| {
-                !state.splits.is_pane_split(tab_id) || state.splits.tab(owner).is_none()
-            })
+            self.session
+                .splits
+                .tab_id_for_pane(tab_id)
+                .filter(|&owner| {
+                    !self.session.splits.is_pane_split(tab_id)
+                        || self.session.splits.tab(owner).is_none()
+                })
         });
         let picker_closed = owner_tab.is_some_and(|owner| self.modals.remove_tab_picker(owner));
         if self.input.window_focused
@@ -472,13 +474,7 @@ pub(crate) fn select_input_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    let Some(target_pane) = host
-        .render
-        .input_state
-        .lock()
-        .splits
-        .focused_pane_of_tab(tab_id)
-    else {
+    let Some(target_pane) = host.session.splits.focused_pane_of_tab(tab_id) else {
         return;
     };
     if !host.input.can_select_tab(target_pane) {
@@ -522,7 +518,6 @@ pub(crate) fn select_input_pane(
     if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);
     }
-    host.render.input_state.lock().splits.focus_pane(pane_id);
     set_input_tab(host, Some(pane_id));
     host.activate_pane_sync(pane_id);
     let active = host.active_session_tab().map(|tab| tab.id);
@@ -562,13 +557,8 @@ pub(crate) fn request_close_pane(
     host: &mut WindowHost,
     view_id: ViewId,
 ) {
-    let (is_split, owner_tab) = {
-        let state = host.render.input_state.lock();
-        (
-            state.splits.is_pane_split(view_id),
-            state.splits.tab_id_for_pane(view_id),
-        )
-    };
+    let is_split = host.session.splits.is_pane_split(view_id);
+    let owner_tab = host.session.splits.tab_id_for_pane(view_id);
     if !is_split {
         if let Some(owner_tab) = owner_tab {
             request_close_tab(host, owner_tab);
@@ -588,7 +578,7 @@ pub(crate) fn request_close_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    let panes = host.render.input_state.lock().splits.panes_in_tab(tab_id);
+    let panes = host.session.splits.panes_in_tab(tab_id);
     if panes.is_empty() {
         return;
     }
@@ -610,18 +600,15 @@ pub(crate) fn request_close_other_tabs(
     host: &mut WindowHost,
     keep: TabId,
 ) {
-    let (keep_panes, other_tabs) = {
-        let state = host.render.input_state.lock();
-        let keep_panes = state.splits.panes_in_tab(keep);
-        let others: Vec<(TabId, Vec<ViewId>)> = state
-            .tab_order
-            .iter()
-            .copied()
-            .filter(|&id| id != keep)
-            .map(|id| (id, state.splits.panes_in_tab(id)))
-            .collect();
-        (keep_panes, others)
-    };
+    let keep_panes = host.session.splits.panes_in_tab(keep);
+    let other_tabs: Vec<(TabId, Vec<ViewId>)> = host
+        .session
+        .splits
+        .tabs()
+        .iter()
+        .filter(|tab| tab.tab_id != keep)
+        .map(|tab| (tab.tab_id, tab.panes()))
+        .collect();
     if keep_panes.is_empty()
         || keep_panes
             .iter()
@@ -680,13 +667,7 @@ pub(crate) fn open_input_tab_after(
     host: &mut WindowHost,
     tab: TabId,
 ) {
-    let Some(view_id) = host
-        .render
-        .input_state
-        .lock()
-        .splits
-        .focused_pane_of_tab(tab)
-    else {
+    let Some(view_id) = host.session.splits.focused_pane_of_tab(tab) else {
         return;
     };
     let Some(endpoint) = host.input.endpoints.get(&view_id) else {
@@ -753,11 +734,7 @@ pub(in crate::window_host) fn sync_all_tab_visibilities(host: &mut WindowHost) {
     let visible = if host.input.window_hidden {
         Vec::new()
     } else if let Some(active) = host.input.active_tab {
-        host.render
-            .input_state
-            .lock()
-            .splits
-            .visible_panes_for_pane(active)
+        host.session.splits.visible_panes_for_pane(active)
     } else {
         Vec::new()
     };

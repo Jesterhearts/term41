@@ -307,7 +307,7 @@ pub(super) fn extend_selection_to_mouse(
     };
     let rect = {
         let state = host.render.input_state.lock();
-        super::mouse::active_pane_rect(&state, Some(tab_id), layout, host.metrics.window_size)
+        super::mouse::active_pane_rect(host, &state, Some(tab_id), layout)
     };
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return false;
@@ -591,16 +591,11 @@ pub(super) fn run_selection_autoscroll(
         clear_selection_autoscroll(&mut host.mouse);
         return;
     }
-    let (layout, rect, modal_open) = {
+    let layout = host.layout_metrics();
+    let (rect, modal_open) = {
         let state = host.render.input_state.lock();
-        let layout = LayoutMetrics::from(&*state);
-        let rect = super::mouse::active_pane_rect(
-            &state,
-            host.input.active_tab,
-            layout,
-            host.metrics.window_size,
-        );
-        (layout, rect, host.modals.active_modal().is_some())
+        let rect = super::mouse::active_pane_rect(host, &state, host.input.active_tab, layout);
+        (rect, host.modals.active_modal().is_some())
     };
     let Some(direction) = refresh_selection_autoscroll_direction(host, layout, rect, modal_open)
     else {
@@ -1116,12 +1111,7 @@ pub(super) fn captured_selection_cell(
 ) -> Option<(u32, u32, u32)> {
     let rect = {
         let state = host.render.input_state.lock();
-        super::mouse::active_pane_rect(
-            &state,
-            host.input.active_tab,
-            layout,
-            host.metrics.window_size,
-        )
+        super::mouse::active_pane_rect(host, &state, host.input.active_tab, layout)
     };
     captured_selection_cell_in_rect(host, layout, rect, snapshot)
 }
@@ -1317,12 +1307,7 @@ pub(super) fn status_line_at_pointer(
     };
     let rect = {
         let state = host.render.input_state.lock();
-        super::mouse::active_pane_rect(
-            &state,
-            host.input.active_tab,
-            layout,
-            host.metrics.window_size,
-        )
+        super::mouse::active_pane_rect(host, &state, host.input.active_tab, layout)
     };
     let terminal = endpoint.terminal.lock();
     let scene = endpoint.route.presented_scene();

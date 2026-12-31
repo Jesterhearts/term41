@@ -437,15 +437,10 @@ fn raw_paste_with_controls_requires_review_and_defaults_to_deny() {
     let timeout = Duration::from_secs(5);
 
     host.input.window_focused = true;
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state
-            .splits
-            .add_single_tab(crate::window_host::TabId(1), tab, None);
-        state.tab_order = state.splits.tab_ids();
-    }
+    host.set_test_cell_metrics(8, 16, 0);
+    host.session
+        .splits
+        .add_single_tab(crate::window_host::TabId(1), tab, None);
 
     for (text, decision, expected) in [
         ("one\rtwo", Some(NamedKey::Enter), b"|".as_slice()),
@@ -509,11 +504,8 @@ fn raw_paste_with_controls_requires_review_and_defaults_to_deny() {
             press_test_key(&mut host, Key::Named(decision), code, false);
             handle_key_release(&mut host, PhysicalKey::Code(code));
         } else {
-            let state = host.render.input_state.lock();
-            let geometry =
-                crate::window_host::geometry::consent_geometry(&state, host.metrics.window_size);
+            let geometry = host.consent_geometry();
             modal.acknowledge_if_readable(geometry, Instant::now() - timeout);
-            drop(state);
             press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
         }
@@ -555,11 +547,7 @@ fn raw_paste_review_grants_more_time_only_for_new_pages() {
     host.input.endpoints.insert(tab, endpoint);
     host.input.active_tab = Some(tab);
     host.input.window_focused = true;
-    {
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-    }
+    host.set_test_cell_metrics(8, 16, 0);
     let text = format!("{}end|", "line\n".repeat(55));
     begin_raw_paste_test(&mut host, tab, &text);
     dispatch_local_paste_reply(&mut host, &replies, timeout);
@@ -582,9 +570,8 @@ fn raw_paste_review_grants_more_time_only_for_new_pages() {
     *review = RawPasteReview::new(requested_at);
 
     let present = |host: &WindowHost, at| {
+        let geometry = host.consent_geometry();
         let state = host.render.input_state.lock();
-        let geometry =
-            crate::window_host::geometry::consent_geometry(&state, host.metrics.window_size);
         let view = state.modals.permission.as_ref().unwrap();
         view.acknowledge_if_readable(geometry, at);
         view.layout(geometry).page.unwrap()
@@ -1239,12 +1226,10 @@ fn ctrl_c_cuts_off_an_accepted_clipboard_paste() {
             press_test_key(host, Key::Character(text.into()), code, repeat);
         };
         if kitty {
-            {
-                let mut state = host.render.input_state.lock();
-                state.cell_width = 8;
-                state.cell_height = 16;
-                state.tab_count = 1;
-            }
+            host.set_test_cell_metrics(8, 16, 0);
+            host.session
+                .splits
+                .add_single_tab(crate::window_host::TabId(1), tab, None);
             host.metrics.window_size = (640, 408);
             host.mouse.pos = (12.0, 40.0);
             key(&mut host, "a", KeyCode::KeyA, false);
@@ -1976,13 +1961,11 @@ fn find_paste_never_reaches_the_child() {
     let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term);
     let timeout = Duration::from_secs(5);
 
-    {
-        let mut state = host.render.input_state.lock();
-        state.keybindings = config41::keybindings::Keybindings::defaults();
-        state.cell_width = 10;
-        state.cell_height = 20;
-        state.tab_count = 1;
-    }
+    host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
+    host.set_test_cell_metrics(10, 20, 0);
+    host.session
+        .splits
+        .add_single_tab(crate::window_host::TabId(1), tab, None);
     host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
     handle_key_press(
         &mut host,

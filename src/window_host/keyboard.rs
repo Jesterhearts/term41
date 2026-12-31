@@ -1242,7 +1242,7 @@ mod tests {
         use config41::keybindings::Keybindings;
 
         let (mut host, _) = headless_host();
-        host.render.input_state.lock().keybindings = Keybindings::defaults();
+        host.session.config.keybindings = Keybindings::defaults();
         let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         for _ in 0..50 {

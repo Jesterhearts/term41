@@ -145,6 +145,7 @@ pub(crate) fn scroll_host_history_deletion(
     host: &mut WindowHost,
     scroll: HistoryDeletionScroll,
 ) {
+    let geometry = host.consent_geometry();
     let Some(history) = host
         .modals
         .history_deletion
@@ -154,7 +155,6 @@ pub(crate) fn scroll_host_history_deletion(
         return;
     };
     let mut state = host.render.input_state.lock();
-    let geometry = super::consent_geometry(&state, host.metrics.window_size);
     let Some(HistoryDeletionSlot::Open(view)) = state.modals.history_deletion.as_mut() else {
         return;
     };
@@ -413,13 +413,11 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         show_toast(host, "No matching history entries");
         return;
     }
-    let (geometry, presented) = {
-        let state = host.render.input_state.lock();
-        let geometry = super::consent_geometry(&state, host.metrics.window_size);
-        let presented = matches!(&state.modals.history_deletion,
-            Some(HistoryDeletionSlot::Open(view)) if view.was_presented_at(geometry));
-        (geometry, presented)
-    };
+    let geometry = host.consent_geometry();
+    let presented = matches!(
+        &host.render.input_state.lock().modals.history_deletion,
+        Some(HistoryDeletionSlot::Open(view)) if view.was_presented_at(geometry)
+    );
     if !presented {
         let message = if renderer41::overlay::history_deletion_visible_rows(geometry) == 0 {
             "Resize the window to review matching history entries"
@@ -493,12 +491,10 @@ mod tests {
             .unwrap();
         }
         host.metrics.window_size = (320, 224);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session
+            .splits
+            .add_single_tab(super::super::TabId(1), super::super::ViewId(1), None);
         host.modals.history_deletion.open(history_deletion_view(
             history41::all_commands(&store).unwrap(),
         ));
@@ -510,6 +506,7 @@ mod tests {
             HistoryDeletionScroll::Text(renderer41::HistoryDeletionPan::Columns(8)),
         );
         let offsets = |host: &WindowHost| {
+            let geometry = host.consent_geometry();
             let state = host.render.input_state.lock();
             let Some(HistoryDeletionSlot::Open(view)) = &state.modals.history_deletion else {
                 panic!("history deletion view should be open");
@@ -517,7 +514,7 @@ mod tests {
             (
                 view.scroll,
                 view.clone().pan_text(
-                    super::super::geometry::consent_geometry(&state, host.metrics.window_size),
+                    geometry,
                     renderer41::HistoryDeletionPan::Edge { forward: false },
                 ),
             )

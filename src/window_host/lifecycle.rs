@@ -35,7 +35,7 @@ impl WindowHost {
         tab_id: TabId,
         views: &[ViewId],
     ) -> bool {
-        let splits = &self.render.input_state.lock().splits;
+        let splits = &self.session.splits;
         if splits.tab_count() > 0 && (splits.tab_count() != 1 || splits.tab(tab_id).is_none()) {
             return false;
         }
@@ -46,7 +46,7 @@ impl WindowHost {
         &self,
         id: TabId,
     ) -> bool {
-        let panes = self.render.input_state.lock().splits.panes_in_tab(id);
+        let panes = self.session.splits.panes_in_tab(id);
         !panes.is_empty()
             && panes.iter().all(|view| {
                 self.input.endpoints.contains_key(view) && !self.input.closing_tabs.contains(view)
@@ -54,7 +54,7 @@ impl WindowHost {
     }
 
     pub(crate) fn tab_count(&self) -> usize {
-        let count = self.render.input_state.lock().splits.tab_count();
+        let count = self.session.splits.tab_count();
         if count > 0 {
             count
         } else {
@@ -73,12 +73,7 @@ impl WindowHost {
         &self,
         id: TabId,
     ) -> Option<&InputEndpoint> {
-        let view = self
-            .render
-            .input_state
-            .lock()
-            .splits
-            .focused_pane_of_tab(id)?;
+        let view = self.session.splits.focused_pane_of_tab(id)?;
         self.input.endpoints.get(&view)
     }
 

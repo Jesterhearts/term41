@@ -521,7 +521,6 @@ mod destination_tests {
     use super::*;
     use crate::window_host::command_palette::close_command_palette;
     use crate::window_host::command_palette::open_command_palette;
-    use crate::window_host::consent_geometry;
     use crate::window_host::history_actions::close_history_deletion;
     use crate::window_host::history_deletion_view;
     use crate::window_host::select_input_tab;
@@ -531,11 +530,10 @@ mod destination_tests {
 
     fn wheel_host() -> WindowHost {
         let (mut host, _) = headless_host();
-        let mut state = host.render.input_state.lock();
-        state.cell_width = 8;
-        state.cell_height = 16;
-        state.tab_count = 1;
-        drop(state);
+        host.set_test_cell_metrics(8, 16, 0);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
         host.mouse.pos = (12.0, 40.0);
         host
     }
@@ -953,7 +951,7 @@ mod destination_tests {
         half_line_up(&mut host);
         close_command_palette(&mut host);
 
-        let geometry = consent_geometry(&host.render.input_state.lock(), host.metrics.window_size);
+        let geometry = host.consent_geometry();
         let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
         let dir = tempfile::tempdir().unwrap();
         let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
@@ -999,7 +997,7 @@ mod destination_tests {
 
     #[test]
     fn fractional_wheel_input_does_not_follow_tab_switches_or_cross_tab_chrome() {
-        let mut host = wheel_host();
+        let (mut host, _) = headless_host();
         let first_tab = crate::window_host::TabId(10);
         let second_tab = crate::window_host::TabId(20);
         let first = ViewId(1);
