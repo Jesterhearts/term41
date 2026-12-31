@@ -44,9 +44,8 @@ impl WindowHost {
             }
         }
         #[cfg(feature = "hardware-accelerated")]
-        if !self.startup.software_only {
-            self.send_to_renderer(crate::renderer::RenderEvent::InvalidateImeCursorArea);
-        }
+        self.gpu
+            .send(crate::renderer::hardware::RenderCommand::InvalidateImeCursorArea);
     }
 
     pub(in crate::window_host) fn cancel_stale_ime_owner(

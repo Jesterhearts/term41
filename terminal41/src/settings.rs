@@ -202,6 +202,15 @@ impl crate::Terminal {
             .apply_settings_with_views(std::slice::from_mut(&mut self.view), settings);
     }
 
+    /// Replace only the protocol feature-permission gates without touching
+    /// scrollback, palette rows, or grid geometry.
+    pub fn set_feature_permissions(
+        &mut self,
+        permissions: FeaturePermissions,
+    ) {
+        set_feature_permissions(&mut self.pane.protocol, permissions);
+    }
+
     /// Update the pixel dimensions used by image protocols. Zero is clamped to
     /// one pixel, matching the minimum rendered cell size.
     pub fn set_cell_dimensions(

@@ -15,7 +15,6 @@ use super::paste::discard_search_paste;
 use super::paste::request_editor_paste;
 use super::paste::request_local_paste;
 use crate::app_events::WindowLifecycleEvent;
-use crate::renderer::RenderEvent;
 use crate::window_host::command_palette::CommandPaletteArgument;
 use crate::window_host::command_palette::CommandPaletteInvocation;
 use crate::window_host::command_palette::open_command_palette;
@@ -24,29 +23,18 @@ use crate::window_host::command_runtime::toggle_command_editor;
 use crate::window_host::history_actions::open_clear_all_history_confirmation;
 use crate::window_host::history_actions::open_clear_directory_history_confirmation;
 use crate::window_host::history_actions::open_history_deletion;
-use crate::window_host::interaction::send;
 use crate::window_host::interaction::show_toast;
 use crate::window_host::recording::toggle_output_recording;
 use crate::window_host::selection::copy_active_selection_to_clipboard;
 use crate::window_host::selection::stop_selection_drag;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RenderAction {
-    CloseWindow,
-    PasteAsBackground,
-    ClearPastedBackground,
-}
 
 pub(super) fn dispatch_action(
     host: &mut WindowHost,
     invocation: CommandPaletteInvocation,
     tab_id: ViewId,
 ) {
-    if let Some(action) = run_command_palette_invocation(host, invocation, tab_id) {
-        send(&host.render, RenderEvent::Action(action));
-    } else {
-        host.notify_interaction_changed();
-    }
+    run_command_palette_invocation(host, invocation, tab_id);
+    host.notify_interaction_changed();
 }
 
 #[cfg(test)]
@@ -55,18 +43,19 @@ pub(crate) fn run_local_action(
     action: Action,
     tab_id: ViewId,
 ) -> bool {
-    run_action(host, action, tab_id).is_none()
+    run_action(host, action, tab_id);
+    true
 }
 
 fn run_action(
     host: &mut WindowHost,
     action: Action,
     tab_id: ViewId,
-) -> Option<RenderAction> {
+) {
     match action {
-        Action::CloseWindow => return Some(RenderAction::CloseWindow),
-        Action::PasteAsBackground => return Some(RenderAction::PasteAsBackground),
-        Action::ClearPastedBackground => return Some(RenderAction::ClearPastedBackground),
+        Action::CloseWindow => host.request_close_window_sync(None),
+        Action::PasteAsBackground => host.handle_paste_as_background(),
+        Action::ClearPastedBackground => host.clear_pasted_background(),
         Action::NewTab => open_tab_in_current_directory(host),
         Action::SplitRight => {
             super::events::request_split_pane(host, tab_id, term41::split::SplitAxis::Horizontal)
@@ -89,24 +78,12 @@ fn run_action(
         }
         Action::FocusNextPane => focus_adjacent_pane(host, tab_id, true),
         Action::FocusPrevPane => focus_adjacent_pane(host, tab_id, false),
-        Action::ResizePaneLeft => send(
-            &host.render,
-            RenderEvent::ResizePane(term41::split::ResizeDirection::Left),
-        ),
-        Action::ResizePaneRight => send(
-            &host.render,
-            RenderEvent::ResizePane(term41::split::ResizeDirection::Right),
-        ),
-        Action::ResizePaneUp => send(
-            &host.render,
-            RenderEvent::ResizePane(term41::split::ResizeDirection::Up),
-        ),
-        Action::ResizePaneDown => send(
-            &host.render,
-            RenderEvent::ResizePane(term41::split::ResizeDirection::Down),
-        ),
-        Action::TogglePaneZoom => send(&host.render, RenderEvent::TogglePaneZoom),
-        Action::EqualizePanes => send(&host.render, RenderEvent::EqualizePanes),
+        Action::ResizePaneLeft => host.resize_pane_sync(term41::split::ResizeDirection::Left),
+        Action::ResizePaneRight => host.resize_pane_sync(term41::split::ResizeDirection::Right),
+        Action::ResizePaneUp => host.resize_pane_sync(term41::split::ResizeDirection::Up),
+        Action::ResizePaneDown => host.resize_pane_sync(term41::split::ResizeDirection::Down),
+        Action::TogglePaneZoom => host.toggle_pane_zoom_sync(),
+        Action::EqualizePanes => host.equalize_panes_sync(),
         Action::BreakPaneToTab => break_pane_to_tab(host, tab_id),
         Action::QuitApplication => host
             .render
@@ -218,7 +195,6 @@ fn run_action(
             }
         }
     }
-    None
 }
 
 fn change_log_level(
@@ -270,32 +246,14 @@ fn break_pane_to_tab(
     host: &mut WindowHost,
     pane_id: ViewId,
 ) {
-    if host.input.closing_tabs.contains(&pane_id) {
+    if !host.is_launch_presented() || host.input.closing_tabs.contains(&pane_id) {
         return;
     }
-    let new_tab_id = {
-        let mut state = host.render.input_state.lock();
-        if !state.splits.is_pane_split(pane_id) {
-            return;
-        }
-        let new_tab_id = crate::session::next_tab_id();
-        if !state.splits.break_pane_to_tab(pane_id, new_tab_id) {
-            return;
-        }
-        state.tab_order = state.splits.tab_ids();
-        state.tab_count = state.tab_order.len();
-        if host.input.active_tab == Some(pane_id) {
-            state.active_tab_bar_id = Some(new_tab_id);
-        }
-        new_tab_id
-    };
-    send(
-        &host.render,
-        RenderEvent::BreakPaneToTab {
-            pane_id,
-            new_tab_id,
-        },
-    );
+    if !host.session.splits.is_pane_split(pane_id) {
+        return;
+    }
+    let new_tab_id = crate::session::next_tab_id();
+    host.break_pane_to_tab_sync(pane_id, new_tab_id);
 }
 
 fn focus_pane_in_direction(
@@ -423,14 +381,14 @@ fn run_command_palette_invocation(
     host: &mut WindowHost,
     invocation: CommandPaletteInvocation,
     tab_id: ViewId,
-) -> Option<RenderAction> {
+) {
     match invocation.argument {
         Some(CommandPaletteArgument::WorkingDirectory(argument))
             if matches!(invocation.action, Action::NewTab | Action::OpenWindow) =>
         {
             let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
                 show_toast(host, "The tab for this command is no longer available");
-                return None;
+                return;
             };
             let launch = launch_from_endpoint(endpoint, Some(argument));
             if invocation.action == Action::OpenWindow {
@@ -438,9 +396,8 @@ fn run_command_palette_invocation(
                     .event_proxy
                     .send_lifecycle_event(WindowLifecycleEvent::OpenWindow(launch));
             } else {
-                super::events::queue_input_tab(host, launch, crate::renderer::NewTabPlacement::End);
+                super::events::queue_input_tab(host, launch, super::NewTabPlacement::End);
             }
-            None
         }
         None => run_action(host, invocation.action, tab_id),
         Some(_) => {
@@ -448,7 +405,6 @@ fn run_command_palette_invocation(
                 "command-palette: unsupported argument for {:?}",
                 invocation.action
             );
-            None
         }
     }
 }
@@ -482,7 +438,6 @@ pub(crate) fn launch_from_endpoint(
 mod tests {
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
-    use std::sync::mpsc;
     #[cfg(target_os = "linux")]
     use std::time::Duration;
 
@@ -549,10 +504,8 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_forwards_close_window_to_the_renderer_once() {
-        let (mut host, _) = super::super::test_support::headless_host();
-        let (sender, actions) = mpsc::channel();
-        host.render.event_tx = sender;
+    fn shortcut_closes_window_once() {
+        let (mut host, events) = super::super::test_support::headless_host();
         host.input.active_tab = Some(ViewId(1));
         let key = Key::Character("x".into());
         let binding = config41::keybindings::Keybinding::parse("x", Action::CloseWindow).unwrap();
@@ -568,13 +521,20 @@ mod tests {
             key,
             None,
         );
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::Action(
-                crate::window_host::RenderAction::CloseWindow
-            ))
-        ));
-        assert!(actions.try_recv().is_err());
+        assert!(host.session.should_exit);
+        let close_events: Vec<_> = events
+            .try_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::app_events::AppEvent::WindowLifecycle(
+                        _,
+                        WindowLifecycleEvent::CloseWindow(Ok(()))
+                    )
+                )
+            })
+            .collect();
+        assert_eq!(close_events.len(), 1);
     }
     #[cfg(unix)]
     #[test]
@@ -597,9 +557,8 @@ mod tests {
         use crate::app_events::AppEvent;
 
         let (mut host, replies) = headless_host();
+        host.session.tab_launches.pause_spawns = true;
         let tab = ViewId(1);
-        let (send, actions) = mpsc::channel();
-        host.render.event_tx = send;
         let (mut endpoint, _pty, mut reader) = test_pty(
             tab,
             TestTerm::new_80x24().inner,
@@ -612,16 +571,13 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         for action in [Action::OpenWindow, Action::NewTab] {
-            assert!(
-                run_command_palette_invocation(
-                    &mut host,
-                    CommandPaletteInvocation {
-                        action,
-                        argument: Some(CommandPaletteArgument::WorkingDirectory("tmp".into())),
-                    },
-                    tab,
-                )
-                .is_none()
+            run_command_palette_invocation(
+                &mut host,
+                CommandPaletteInvocation {
+                    action,
+                    argument: Some(CommandPaletteArgument::WorkingDirectory("tmp".into())),
+                },
+                tab,
             );
         }
         let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
@@ -629,12 +585,11 @@ mod tests {
         else {
             panic!("expected a window launch")
         };
-        let RenderEvent::SpawnNewTab {
-            launch: tab_launch, ..
-        } = actions.recv_timeout(timeout).unwrap()
-        else {
-            panic!("expected a tab launch")
-        };
+        let (tab_launch, _, _) = host
+            .session
+            .tab_launches
+            .take_queued_launch()
+            .expect("expected a tab launch");
         let window_dir = window_dir.prepare().unwrap();
         let tab_launch = tab_launch.prepare().unwrap();
         assert_eq!(window_dir.cwd, Some(PathBuf::from("/tmp")));
@@ -654,16 +609,13 @@ mod tests {
             .launch
             .environment = Some(vec![("HOME".into(), home.clone().into_os_string())].into());
         for action in [Action::OpenWindow, Action::NewTab] {
-            assert!(
-                run_command_palette_invocation(
-                    &mut host,
-                    CommandPaletteInvocation {
-                        action,
-                        argument: Some(CommandPaletteArgument::WorkingDirectory("~/work".into())),
-                    },
-                    tab,
-                )
-                .is_none()
+            run_command_palette_invocation(
+                &mut host,
+                CommandPaletteInvocation {
+                    action,
+                    argument: Some(CommandPaletteArgument::WorkingDirectory("~/work".into())),
+                },
+                tab,
             );
         }
         let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
@@ -671,12 +623,11 @@ mod tests {
         else {
             panic!("expected a window launch in the session home");
         };
-        let RenderEvent::SpawnNewTab {
-            launch: tab_launch, ..
-        } = actions.recv_timeout(timeout).unwrap()
-        else {
-            panic!("expected a tab launch in the session home");
-        };
+        let (tab_launch, _, _) = host
+            .session
+            .tab_launches
+            .take_queued_launch()
+            .expect("expected a tab launch in the session home");
         let window_dir = window_dir.prepare().unwrap();
         let tab_launch = tab_launch.prepare().unwrap();
         assert_eq!(window_dir.cwd, Some(work));
@@ -690,24 +641,17 @@ mod tests {
     #[test]
     fn held_tab_navigation_follows_the_window_across_tab_changes() {
         let (mut host, _) = headless_host();
-        let (sender, actions) = mpsc::channel();
-        host.render.event_tx = sender;
         let tabs = [TabId(10), TabId(20), TabId(30)];
         let views = [ViewId(1), ViewId(2), ViewId(3)];
-        {
-            let mut state = host.render.input_state.lock();
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-            for (tab, view) in tabs.into_iter().zip(views) {
-                state.splits.add_single_tab(tab, view, None);
-            }
-            state.tab_order = tabs.to_vec();
+        let mut session_tabs = Vec::new();
+        for (tab_id, view_id) in tabs.into_iter().zip(views) {
+            let (tab, endpoint, _reader) =
+                crate::renderer::test_support::test_tab_pty(view_id, "exec cat");
+            host.input.endpoints.insert(view_id, endpoint);
+            session_tabs.push((tab_id, tab));
         }
-        let mut ptys = Vec::new();
-        for id in views {
-            let (input, pty, reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
-            host.input.endpoints.insert(id, input);
-            ptys.push((pty, reader));
-        }
+        host.install_test_tabs_with_ids(session_tabs);
+        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
         host.input.active_tab = Some(views[0]);
         host.keyboard.modifiers = ModifiersState::CONTROL;
         let press = |host: &mut WindowHost, repeat| {
@@ -721,31 +665,19 @@ mod tests {
                 None,
             );
         };
-        for (repeat, expected_tab, expected_view) in [
-            (false, tabs[1], views[1]),
-            (true, tabs[2], views[2]),
-            (true, tabs[0], views[0]),
-        ] {
+        for (repeat, expected_view) in [(false, views[1]), (true, views[2]), (true, views[0])] {
             press(&mut host, repeat);
-            assert!(
-                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == expected_tab)
-            );
-            host.input.active_tab = Some(expected_view);
+            assert_eq!(host.session.active_tab_id, expected_view);
+            assert_eq!(host.input.active_tab, Some(expected_view));
         }
         super::super::events::request_close_tab(&mut host, tabs[1]);
-        assert!(
-            matches!(actions.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == tabs[1])
-        );
+        assert_eq!(host.session.tabs.len(), 2);
         press(&mut host, true);
         assert_eq!(host.input.active_tab, Some(views[2]));
-        assert!(
-            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[2])
-        );
+        assert_eq!(host.session.active_tab_id, views[2]);
         select_adjacent_tab(&mut host, views[2], false);
         assert_eq!(host.input.active_tab, Some(views[0]));
-        assert!(
-            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[0])
-        );
+        assert_eq!(host.session.active_tab_id, views[0]);
     }
 
     #[cfg(unix)]
@@ -755,28 +687,19 @@ mod tests {
         use config41::keybindings::Keybindings;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let (send, actions) = mpsc::channel();
-        host.render.event_tx = send;
+        host.session.tab_launches.pause_spawns = true;
         let tab_id = TabId(10);
         let other_tab_id = TabId(20);
         let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.update_search(SearchAction::Open);
-        let (endpoint, _pty, _reader) =
-            super::super::test_support::test_pty(tab, term.inner, "exec cat");
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
         let other = ViewId(2);
-        let (endpoint, _other_pty, _other_reader) =
-            super::super::test_support::test_pty(other, TestTerm::new_80x24().inner, "exec cat");
-        host.input.endpoints.insert(other, endpoint);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(tab_id, tab, None);
-            state.splits.add_single_tab(other_tab_id, other, None);
-            state.tab_order = vec![tab_id, other_tab_id];
-            state.keybindings = Keybindings::defaults();
-        }
+        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(tab, "exec cat");
+        e1.terminal.lock().update_search(SearchAction::Open);
+        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(other, "exec cat");
+        host.input.endpoints.insert(tab, e1);
+        host.input.endpoints.insert(other, e2);
+        host.install_test_tabs_with_ids(vec![(tab_id, t1), (other_tab_id, t2)]);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().keybindings = Keybindings::defaults();
 
         for (key, physical, modifiers) in [
             (
@@ -801,9 +724,7 @@ mod tests {
                 None,
             );
         }
-        assert!(
-            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == other_tab_id)
-        );
+        assert_eq!(host.session.active_tab_id, other);
         assert_eq!(host.input.active_tab, Some(other));
         host.input.endpoints[&other]
             .terminal
@@ -823,7 +744,7 @@ mod tests {
             key,
             None,
         );
-        assert!(actions.try_recv().is_err());
+        assert_eq!(host.session.tabs.len(), 2);
         host.render.input_state.lock().keybindings = Keybindings::defaults();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let key = Key::Character("T".into());
@@ -836,11 +757,8 @@ mod tests {
             key,
             None,
         );
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::SpawnNewTab { .. })
-        ));
-        assert!(actions.try_recv().is_err());
+        assert!(host.session.tab_launches.take_queued_launch().is_some());
+        assert!(host.session.tab_launches.take_queued_launch().is_none());
         assert!(
             host.input.endpoints[&tab]
                 .terminal

@@ -32,12 +32,9 @@ use crate::instance::Master;
 use crate::instance::Server;
 use crate::instance::ShellLaunch;
 use crate::instance::ShellLaunchRef;
-use crate::renderer::RenderEvent;
 use crate::session;
-use crate::tab_transfer::DetachedTab;
 use crate::window_host::BackdropHost;
 use crate::window_host::TabId;
-use crate::window_host::TabLifecycleMessage;
 use crate::window_host::TabMessage;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
@@ -254,18 +251,35 @@ impl AppHost {
         result: crate::output_recording::RecordingResult,
     ) {
         let summary = result.summary_message();
+        let complete = result.end.is_complete();
+        // Capture the owning window before settle_close_recording synchronously
+        // removes a closing tab's endpoint so the saved-file toast still
+        // reaches the surviving window.
+        let owner = self
+            .window_table
+            .tab_owner_mut(id)
+            .as_deref()
+            .map(WindowHost::address);
         for host in self.window_table.windows.values_mut() {
             crate::window_host::settle_close_recording(host, &result, &summary);
         }
-        if !result.end.is_complete() {
+        if !complete {
             warn!("{summary}");
         }
-        if let Some(host) = self.window_table.tab_owner_mut(id) {
+        if let Some(host) = owner
+            .and_then(|address| self.window_table.get_mut(address))
+            .filter(|host| !host.session.should_exit)
+        {
             host.show_toast(summary);
-        } else if result.end.is_complete() {
-            info!("{summary}");
-        } else {
-            self.recording_warnings.push_back(summary);
+        } else if !self
+            .moves
+            .buffer_tab_message(id, TabMessage::RecordingFinished(result))
+        {
+            if complete {
+                info!("{summary}");
+            } else {
+                self.recording_warnings.push_back(summary);
+            }
         }
     }
 
@@ -282,12 +296,18 @@ impl AppHost {
                 .next_step(&self.window_table, !self.moves.pending_moves.is_empty());
             match step {
                 Some(QuitStep::Review(address)) => {
-                    self.send_quit_step(address, RenderEvent::ReviewQuitWindow);
+                    self.focus_window_for_quit(address);
+                    if let Some(host) = self.window_table.get_mut(address) {
+                        host.review_quit_window();
+                    }
                     return;
                 }
                 Some(QuitStep::BeginClosing) => self.cancel_pending_windows_for_quit(),
                 Some(QuitStep::Commit(address)) => {
-                    self.send_quit_step(address, RenderEvent::CommitQuitWindow);
+                    self.focus_window_for_quit(address);
+                    if let Some(host) = self.window_table.get_mut(address) {
+                        host.commit_quit_window();
+                    }
                     return;
                 }
                 None => return,
@@ -295,19 +315,18 @@ impl AppHost {
         }
     }
 
-    fn send_quit_step(
+    fn focus_window_for_quit(
         &mut self,
         address: WindowAddress,
-        event: RenderEvent,
     ) {
-        let host = self.window_table.get_mut(address).unwrap();
-        if let Some(window) = &host.window {
+        if let Some(host) = self.window_table.get_mut(address)
+            && let Some(window) = &host.window
+        {
             if window.is_minimized() == Some(true) {
                 window.set_minimized(false);
             }
             window.focus_window();
         }
-        host.send_to_renderer(event);
     }
 
     fn cancel_quit(
@@ -320,7 +339,7 @@ impl AppHost {
         for address in canceled {
             if let Some(host) = self.window_table.get_mut(address) {
                 crate::window_host::reset_quit_recording_review(host);
-                host.send_to_renderer(RenderEvent::CancelQuitWindow);
+                host.reset_quit_window();
             }
         }
         true
@@ -335,8 +354,13 @@ impl AppHost {
     }
 
     fn windows_finished(&self) -> bool {
+        #[cfg(feature = "hardware-accelerated")]
+        let gpu_running = !self.window_table.running_gpu_presenters.is_empty();
+        #[cfg(not(feature = "hardware-accelerated"))]
+        let gpu_running = false;
         self.launch.initial_launch.is_none()
-            && self.window_table.running_renderers.is_empty()
+            && self.window_table.windows.is_empty()
+            && !gpu_running
             && self.launch.pending_windows.is_empty()
             && self.launch.preparing_local_windows.is_empty()
     }
@@ -374,6 +398,10 @@ impl AppHost {
         let mut handled_by_launch = false;
         if let Some(mut host) = self.window_table.windows.remove(&id) {
             let address = host.address();
+            #[cfg(feature = "hardware-accelerated")]
+            if host.take_gpu_presenter_spawned() {
+                self.window_table.running_gpu_presenters.insert(address);
+            }
             let notice = self.launch.finish_closed_presentation(address, result);
             handled_by_launch = notice.is_some();
             self.apply_launch_notice(notice);
@@ -385,14 +413,13 @@ impl AppHost {
             if self.drag.drop_slot_window == Some(address) {
                 self.drag.drop_slot_window = None;
             }
-            let thread_handle = host.renderer_wake().clone();
             self.moves
-                .recover_transfer_endpoints(&mut self.window_table, address, &mut host);
+                .recover_from_closing_window(&mut self.window_table, address, &mut host);
             drop(host);
-            thread_handle.notify();
-            self.moves
-                .recover_transfers_to(&mut self.window_table, address);
-            self.moves.cancel_moves_from(&self.window_table, address);
+            self.recording_warnings.extend(
+                self.moves
+                    .cancel_moves_from(&mut self.window_table, address),
+            );
             self.schedule_allocator_reclaim(Instant::now());
         }
         if self.window_table.last_focused == Some(id) {
@@ -423,10 +450,18 @@ impl AppHost {
                     macos_quit::NativeQuit::reply(false);
                 }
             }
-            (RenderStopped(result), _) => self.renderer_stopped(address, result),
+            (CloseWindow(result), _) => {
+                if self.window_table.get(address).is_some() {
+                    self.close_window(address.id, result);
+                }
+            }
+            #[cfg(feature = "hardware-accelerated")]
+            (GpuPresenterStopped(result), _) => self.gpu_presenter_stopped(address, result),
             (LaunchPresented, Some(host)) => {
-                host.mark_launch_presented();
-                self.window_presented(address);
+                if !host.session.should_exit || host.is_launch_presented() {
+                    host.mark_launch_presented();
+                    self.window_presented(address);
+                }
             }
             (OpenWindow(launch), Some(host)) => {
                 let proxy = host.event_proxy().clone();
@@ -436,29 +471,6 @@ impl AppHost {
                 self.begin_tab_move(address, tab, destination.into());
             }
             (DropTab(tab, position), Some(_)) => self.drop_tab(address, tab, position),
-            (TabDetached(id, tab), Some(_)) => self.finish_tab_detach(address, id, tab),
-            (
-                TabAttached {
-                    id,
-                    views,
-                    focused_view,
-                    activated_at,
-                },
-                Some(_),
-            ) => {
-                self.moves.finish_tab_attach(
-                    &mut self.window_table,
-                    address,
-                    id,
-                    views,
-                    focused_view,
-                    activated_at,
-                );
-            }
-            (TabReturned(id), Some(_)) => {
-                self.moves
-                    .finish_tab_return(&mut self.window_table, address, id)
-            }
             (PickTabDestination(tab), Some(_)) => {
                 self.window_table.pick_tab_destination(address, tab)
             }
@@ -466,28 +478,32 @@ impl AppHost {
         }
     }
 
-    fn renderer_stopped(
+    #[cfg(feature = "hardware-accelerated")]
+    fn gpu_presenter_stopped(
         &mut self,
         address: WindowAddress,
         result: Result<(), &'static str>,
     ) {
-        if !self.window_table.running_renderers.remove(&address) {
+        let tracked = self
+            .window_table
+            .get_mut(address)
+            .is_some_and(WindowHost::take_gpu_presenter_spawned)
+            || self.window_table.running_gpu_presenters.remove(&address);
+        if !tracked {
             return;
         }
-        // A native ID can be reused while a destroyed window's renderer
+        // A native ID can be reused while a destroyed window's GPU presenter
         // is still finishing. Only close the host for this address.
-        if self.window_table.get(address).is_some() {
-            self.close_window(address.id, result);
-        } else {
-            self.moves
-                .recover_transfers_to(&mut self.window_table, address);
-            if let Err(error) = result {
-                warn!("window renderer stopped: {error}");
+        if let Err(error) = result {
+            if self.window_table.get(address).is_some() {
+                self.close_window(address.id, Err(error));
+            } else {
+                warn!("window GPU presenter stopped: {error}");
                 self.exit_status = ExitCode::FAILURE;
                 self.window_failure_diagnostic.get_or_insert(error);
             }
-            self.schedule_allocator_reclaim(Instant::now());
         }
+        self.schedule_allocator_reclaim(Instant::now());
     }
 
     pub(super) fn start_initial_window(
@@ -745,7 +761,6 @@ impl AppHost {
             surface,
             spawned,
         )?;
-        self.window_table.running_renderers.insert(address);
         self.window_table.windows.insert(address.id, window.host);
         self.replay_startup_input(
             event_loop,
@@ -762,7 +777,7 @@ impl AppHost {
         address: WindowAddress,
     ) {
         self.moves
-            .finish_presented_moves(&self.window_table, address);
+            .finish_presented_moves(&mut self.window_table, address);
         let notice = self.launch.window_presented(address);
         self.apply_launch_notice(notice);
     }
@@ -832,19 +847,9 @@ impl AppHost {
         id: TabId,
         destination: tab_move::MoveDestination,
     ) {
-        self.moves
-            .begin_tab_move(&mut self.window_table, &self.quit, source, id, destination);
-    }
-
-    fn finish_tab_detach(
-        &mut self,
-        source: WindowAddress,
-        id: TabId,
-        tab: Option<DetachedTab>,
-    ) {
         let Some(moved) =
             self.moves
-                .finish_tab_detach(&self.window_table, &self.quit, source, id, tab)
+                .begin_tab_move(&mut self.window_table, &self.quit, source, id, destination)
         else {
             return;
         };
@@ -864,7 +869,7 @@ impl AppHost {
             )
             .map(|()| (request, deadline));
         self.moves
-            .track_new_window_move(&self.window_table, moved, preparation);
+            .track_new_window_move(&mut self.window_table, moved, preparation);
     }
 
     pub(super) fn finish_move_preparation(
@@ -875,27 +880,45 @@ impl AppHost {
         start_time: Instant,
         prepared: Result<Box<PreparedWindow>, LaunchFailure>,
     ) {
-        let Some((origin, tab, prepared)) = self.moves.resolve_move_preparation(
-            &self.window_table,
+        let Some(tab_move::PreparedMove {
+            origin,
+            group: tab,
+            endpoints,
+            pending_messages,
+            prepared,
+        }) = self.moves.resolve_move_preparation(
+            &mut self.window_table,
             id,
             request,
             Instant::now(),
             prepared,
-        ) else {
+        )
+        else {
             return;
         };
         match self.open_transfer_window(event_loop, *prepared, start_time) {
             Ok(target) => {
-                self.moves
-                    .attach_moved_tab(&self.window_table, id, origin, tab, target, None, None)
+                self.moves.attach_moved_tab(
+                    &mut self.window_table,
+                    id,
+                    origin,
+                    tab,
+                    endpoints,
+                    pending_messages,
+                    target,
+                    None,
+                    None,
+                );
             }
             Err(error) => {
                 warn!("failed to open window for moved tab: {error}");
                 self.moves.restore_tab(
-                    &self.window_table,
-                    id,
+                    &mut self.window_table,
                     origin,
-                    Arc::new(crate::tab_transfer::TabAttachment::new(tab)),
+                    tab,
+                    endpoints,
+                    pending_messages,
+                    None,
                 );
             }
         }
@@ -1207,6 +1230,19 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.window_table.focus_serial += 1;
             self.window_table.last_focused = Some(id);
         }
+        if let WindowEvent::Resized(size) = event.event
+            && let Some(host) = self.window_table.by_id_mut(id)
+        {
+            host.queue_resize(size);
+            return;
+        }
+        if let Some(host) = self.window_table.by_id_mut(id) {
+            match event.event {
+                WindowEvent::Moved(_) | WindowEvent::Destroyed => {}
+                WindowEvent::CursorMoved { .. } => host.flush_pending_resize(),
+                _ => host.flush_pending_layout_updates(),
+            }
+        }
         self.dispatch_window_event(event_loop, id, event, WindowEventSource::Live);
     }
 
@@ -1233,19 +1269,24 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 self.handle_session_prepared(event_loop, address, spawned);
             }
             AppEvent::WindowLifecycle(address, event) => {
+                if let Some(host) = self.window_table.get_mut(address) {
+                    host.flush_pending_layout_updates();
+                }
                 self.handle_window_lifecycle(address, event);
             }
             AppEvent::Window(address, message) => {
-                let reclaim_after = matches!(
-                    message,
-                    WindowMessage::Tab(TabLifecycleMessage::Remove { .. })
-                );
-                if let Some(host) = self.window_table.get_mut(address)
-                    && let Err(error) = host.handle_message(message)
-                {
-                    self.close_window(address.id, Err(error));
-                } else if reclaim_after {
-                    self.schedule_allocator_reclaim(Instant::now());
+                if let Some(host) = self.window_table.get_mut(address) {
+                    host.flush_pending_layout_updates();
+                    if let Err(error) = host.handle_message(message) {
+                        self.close_window(address.id, Err(error));
+                    }
+                } else {
+                    #[cfg(feature = "hardware-accelerated")]
+                    if let WindowMessage::GpuLost(Some(paste)) = message {
+                        crate::renderer::pasted_background::discard_wallpaper_paste_off_ui_thread(
+                            *paste,
+                        );
+                    }
                 }
             }
             AppEvent::Tab(id, TabMessage::RecordingFinished(result)) => {
@@ -1253,7 +1294,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
             }
             AppEvent::Tab(id, message) => {
                 if let Some(host) = self.window_table.tab_owner_mut(id) {
+                    host.flush_pending_layout_updates();
                     host.handle_tab_message(id, message);
+                } else {
+                    self.moves.buffer_tab_message(id, message);
                 }
             }
             AppEvent::ConfigChanged(change) => {
@@ -1268,8 +1312,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         host.update_backdrop_blur(config.background_blur);
                     }
                 }
-                for host in self.window_table.windows.values() {
-                    host.queue_config_reload(change);
+                for host in self.window_table.windows.values_mut() {
+                    host.flush_pending_layout_updates();
+                    host.apply_config_change(change);
                 }
             }
             AppEvent::StartupWallpaperReady => self.launch.refresh_pending_wallpapers(),
@@ -1280,9 +1325,16 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     host.invalidate_persistent_history();
                 }
             }
+            AppEvent::PastedBackgroundDiscovered => {
+                let config = config41::config();
+                self.launch.refresh_pending_config(&config);
+                for host in self.window_table.windows.values_mut() {
+                    host.apply_resolved_background();
+                }
+            }
             AppEvent::PastedBackgroundCleared(generation) => {
                 for host in self.window_table.windows.values_mut() {
-                    host.send_to_renderer(RenderEvent::RestoreConfiguredBackground(generation));
+                    host.restore_configured_background(generation);
                 }
             }
             AppEvent::LogToast => {
@@ -1295,6 +1347,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
+        for host in self.window_table.windows.values_mut() {
+            host.flush_pending_layout_updates();
+        }
         self.backdrop.dispatch_pending();
         #[cfg(target_os = "linux")]
         let had_pending_tab_drop = self.wayland.has_pending_tab_drop();
@@ -1333,8 +1388,16 @@ impl ApplicationHandler<AppEvent> for AppHost {
         self.launch
             .watch_painted_x11_windows(&mut self.x11.lock_keys);
         self.advance_pending_window_launches(now);
-        self.moves.expire_move_preparations(&self.window_table, now);
+        self.moves
+            .expire_move_preparations(&mut self.window_table, now);
         self.recover_unpresented_moves();
+        let mut reclaim_from_tabs = false;
+        for host in self.window_table.windows.values_mut() {
+            reclaim_from_tabs |= host.take_reclaim_allocator();
+        }
+        if reclaim_from_tabs {
+            self.schedule_allocator_reclaim(now);
+        }
         if self.history_writer.is_running() {
             self.history_writer.set_watching(
                 self.window_table
@@ -1348,10 +1411,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let work = if finishing_windows {
             quit::ShutdownWork {
                 recordings: crate::output_recording::recordings_in_progress(),
-                downloads: crate::window_host::downloads_in_progress(),
+                downloads: crate::window_host::downloads_in_progress()
+                    || crate::renderer::pasted_background::wallpaper_io_in_progress(),
                 children: self.launch.local_session_workers.has_active()
                     || self.launch.forwarded_session_workers.has_active()
-                    || crate::renderer::tab_launch::tab_launch_cleanup_pending()
+                    || crate::window_host::tab_launch::tab_launch_cleanup_pending()
                     || pty_pipe41::child_cleanup_pending()
                     || crate::scripting::script_cleanup_pending(),
             }
@@ -1438,84 +1502,60 @@ mod tests {
             None,
             Instant::now(),
         );
-        let (first, first_events) = add_quit_test_window(&mut app, 1);
-        let (second, second_events) = add_quit_test_window(&mut app, 2);
+        let first = add_quit_test_window(&mut app, 1);
+        let second = add_quit_test_window(&mut app, 2);
         app.window_table.last_focused = Some(first.id);
+        let reviewed = |app: &AppHost, address: WindowAddress| {
+            app.window_table.windows[&address.id]
+                .session
+                .close
+                .quit_pending()
+        };
+        let committed = |app: &AppHost, address: WindowAddress| {
+            app.window_table.windows[&address.id].session.should_exit
+        };
 
         app.quit.request();
         app.advance_quit();
-        assert!(matches!(
-            first_events.try_recv(),
-            Ok(RenderEvent::ReviewQuitWindow)
-        ));
+        assert!(reviewed(&app, first));
         app.quit.approve(second);
         app.quit.request();
         app.advance_quit();
-        assert!(second_events.try_recv().is_err());
+        assert!(!reviewed(&app, second));
 
         app.quit.approve(first);
         app.advance_quit();
-        assert!(matches!(
-            second_events.try_recv(),
-            Ok(RenderEvent::ReviewQuitWindow)
-        ));
-        assert!(first_events.try_recv().is_err());
+        assert!(reviewed(&app, second));
         assert!(!app.cancel_quit(first));
         assert!(app.cancel_quit(second));
         assert_eq!(app.window_table.windows.len(), 2);
-        assert!(matches!(
-            first_events.try_recv(),
-            Ok(RenderEvent::CancelQuitWindow)
-        ));
-        assert!(matches!(
-            second_events.try_recv(),
-            Ok(RenderEvent::CancelQuitWindow)
-        ));
+        assert!(!reviewed(&app, first));
+        assert!(!reviewed(&app, second));
         app.advance_quit();
-        assert!(first_events.try_recv().is_err());
-        assert!(second_events.try_recv().is_err());
+        assert!(!reviewed(&app, first));
+        assert!(!reviewed(&app, second));
 
         app.quit.request();
         app.advance_quit();
-        assert!(matches!(
-            first_events.try_recv(),
-            Ok(RenderEvent::ReviewQuitWindow)
-        ));
+        assert!(reviewed(&app, first));
         app.quit.approve(first);
         app.advance_quit();
-        assert!(matches!(
-            second_events.try_recv(),
-            Ok(RenderEvent::ReviewQuitWindow)
-        ));
-        let (third, third_events) = add_quit_test_window(&mut app, 3);
+        assert!(reviewed(&app, second));
+        let third = add_quit_test_window(&mut app, 3);
         app.quit.approve(second);
         app.advance_quit();
-        assert!(matches!(
-            third_events.try_recv(),
-            Ok(RenderEvent::ReviewQuitWindow)
-        ));
-        assert!(first_events.try_recv().is_err());
-        assert!(second_events.try_recv().is_err());
+        assert!(reviewed(&app, third));
         app.quit.approve(third);
         app.advance_quit();
-        assert!(matches!(
-            first_events.try_recv(),
-            Ok(RenderEvent::CommitQuitWindow)
-        ));
+        assert!(committed(&app, first));
         assert!(!app.cancel_quit(first));
-        assert!(second_events.try_recv().is_err());
+        assert!(!committed(&app, second));
         app.close_window(first.id, Ok(()));
         app.advance_quit();
-        assert!(matches!(
-            second_events.try_recv(),
-            Ok(RenderEvent::CommitQuitWindow)
-        ));
+        assert!(committed(&app, second));
         app.close_window(second.id, Ok(()));
         app.advance_quit();
-        assert!(matches!(
-            third_events.try_recv(),
-            Ok(RenderEvent::CommitQuitWindow)
-        ));
+        assert!(committed(&app, third));
         app.close_window(third.id, Ok(()));
         app.advance_quit();
         assert!(matches!(app.quit, quit::Quit::Finishing));
@@ -1524,19 +1564,46 @@ mod tests {
     pub(super) fn add_quit_test_window(
         app: &mut AppHost,
         generation: u64,
-    ) -> (WindowAddress, mpsc::Receiver<RenderEvent>) {
+    ) -> WindowAddress {
         let (mut host, _) = crate::window_host::headless_host();
-        let (send, receive) = mpsc::channel();
         let address = WindowAddress {
             id: generation.into(),
             generation,
         };
         host.render.event_proxy.address = address;
-        host.render.event_tx = send;
         app.window_table.windows.insert(address.id, host);
-        (address, receive)
+        address
     }
 
+    #[cfg(feature = "hardware-accelerated")]
+    #[test]
+    fn closing_window_with_spawned_gpu_presenter_blocks_exit_until_stopped() {
+        let (send, _) = mpsc::channel();
+        let mut app = AppHost::new(
+            WindowEventSender::Headless(send),
+            None,
+            None,
+            Instant::now(),
+        );
+        app.launch.initial_launch = None;
+        let id = WindowId::dummy();
+        let address = WindowAddress { id, generation: 1 };
+        let mut host = crate::window_host::headless_host().0;
+        host.render.event_proxy.address = address;
+        host.gpu_presenter_spawned = true;
+        app.window_table.windows.insert(id, host);
+
+        app.close_window(id, Ok(()));
+        assert!(app.window_table.windows.is_empty());
+        assert!(app.window_table.running_gpu_presenters.contains(&address));
+        assert!(!app.windows_finished());
+
+        app.gpu_presenter_stopped(address, Ok(()));
+        assert!(!app.window_table.running_gpu_presenters.contains(&address));
+        assert!(app.windows_finished());
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
     #[test]
     fn a_destroyed_windows_renderer_can_fail_without_closing_its_replacement() {
         let (send, _) = mpsc::channel();
@@ -1550,23 +1617,27 @@ mod tests {
         let old = WindowAddress { id, generation: 0 };
         let replacement = WindowAddress { id, generation: 1 };
         let mut host = crate::window_host::headless_host().0;
-        app.window_table.running_renderers.insert(old);
+        app.window_table.running_gpu_presenters.insert(old);
         app.window_table
             .windows
             .insert(id, crate::window_host::headless_host().0);
         app.close_window(id, Ok(()));
         host.render.event_proxy.address = replacement;
-        app.window_table.running_renderers.insert(replacement);
+        app.window_table.running_gpu_presenters.insert(replacement);
         app.window_table.windows.insert(id, host);
 
         assert!(app.window_table.get(old).is_none());
         assert!(app.window_table.get_mut(old).is_none());
         assert!(app.window_table.get(replacement).is_some());
-        app.renderer_stopped(old, Err("renderer failed"));
+        app.gpu_presenter_stopped(old, Err("gpu presenter failed"));
         assert_eq!(app.exit_status, ExitCode::FAILURE);
-        assert_eq!(app.window_failure_diagnostic, Some("renderer failed"));
+        assert_eq!(app.window_failure_diagnostic, Some("gpu presenter failed"));
         assert!(app.window_table.windows[&id].render.event_proxy.address == replacement);
-        assert!(app.window_table.running_renderers.contains(&replacement));
+        assert!(
+            app.window_table
+                .running_gpu_presenters
+                .contains(&replacement)
+        );
     }
 
     #[test]
@@ -1625,5 +1696,72 @@ mod tests {
             .insert(id, crate::window_host::headless_host().0);
         app.close_window(id, Ok(()));
         assert!(app.allocator_reclaim_at.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_finished_delivers_toast_to_surviving_window_after_tab_close() {
+        let (send, _) = mpsc::channel();
+        let mut app = AppHost::new(
+            WindowEventSender::Headless(send),
+            None,
+            None,
+            Instant::now(),
+        );
+        let (mut host, _events) = crate::window_host::headless_host();
+        let address = WindowAddress {
+            id: WindowId::dummy(),
+            generation: 1,
+        };
+        host.render.event_proxy.address = address;
+        let closing_id = ViewId(1);
+        let keeper_id = ViewId(2);
+        let closing_tab = crate::window_host::TabId(10);
+        let keeper_tab = crate::window_host::TabId(20);
+        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(closing_id, "exec cat");
+        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(keeper_id, "exec cat");
+        let (writer, gate) = crate::output_recording::test_support::blocked_flush();
+        let (done, finished) = mpsc::channel();
+        let recorder = e1.recorder.clone();
+        recorder
+            .start(
+                crate::output_recording::PreparedRecording::with_test_writer(
+                    "saved.rec".into(),
+                    writer,
+                )
+                .unwrap(),
+                move |result| {
+                    let _ = done.send(result);
+                },
+            )
+            .unwrap();
+        host.input.endpoints.insert(closing_id, e1);
+        host.input.endpoints.insert(keeper_id, e2);
+        host.install_test_tabs_with_ids(vec![(closing_tab, t1), (keeper_tab, t2)]);
+        recorder.stop();
+        gate.started
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        host.request_close_tab_sync(closing_tab, vec![closing_id]);
+        crate::window_host::confirm_recording_close(&mut host);
+
+        app.window_table.windows.insert(address.id, host);
+        gate.release.send(Ok(())).unwrap();
+        let result = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(result.end.is_complete());
+
+        app.handle_recording_finished(closing_id, result);
+        let host = app.window_table.get(address).unwrap();
+        assert!(!host.session.should_exit);
+        assert_eq!(host.session.splits.tab_ids(), vec![keeper_tab]);
+        let state = host.render.input_state.lock();
+        assert!(
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("saved.rec"))
+        );
     }
 }

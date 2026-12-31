@@ -7,22 +7,22 @@ use super::geometry::consent_geometry;
 use super::history_actions::close_history_deletion;
 use super::history_actions::submit_history_mutation;
 use super::interaction::InteractionResetScope;
-use super::interaction::send;
 use super::interaction::show_toast;
-use super::state::CloseMessage;
+use super::state::CloseConfirmationScope;
 use super::state::Confirmation;
 use super::state::HistoryDeletionSlot;
 use super::state::PaletteModal;
 use super::state::PaletteViewSlot;
 use super::state::PendingCloseConfirmation;
 use super::state::RecordingPopupSlot;
-use crate::renderer::RenderEvent;
 
 pub(crate) fn open_close_window_confirmation(
     host: &mut WindowHost,
     tabs: Vec<ViewId>,
+    scope: CloseConfirmationScope,
 ) {
     if matches!(&host.modals.confirmation, Some(Confirmation::CloseWindow(reviewed)) if *reviewed == tabs)
+        && host.modals.close_confirmation_scope == scope
     {
         return;
     }
@@ -34,6 +34,7 @@ pub(crate) fn open_close_window_confirmation(
     );
     host.modals.pending_close_confirmation = Some(PendingCloseConfirmation {
         tabs,
+        scope,
         after_history_review,
     });
     advance_pending_modals(host);
@@ -55,7 +56,7 @@ pub(super) fn advance_pending_modals(host: &mut WindowHost) {
         // filter. Keep the close queued until that review is dismissed.
         !close.after_history_review || host.modals.history_deletion.state().is_none()
     }) {
-        show_close_window_confirmation(host, close.tabs);
+        show_close_window_confirmation(host, close.tabs, close.scope);
         return;
     }
     if host.modals.pending_download.is_none()
@@ -68,18 +69,26 @@ pub(super) fn advance_pending_modals(host: &mut WindowHost) {
 fn show_close_window_confirmation(
     host: &mut WindowHost,
     tabs: Vec<ViewId>,
+    scope: CloseConfirmationScope,
 ) {
     // A key queued for a starting tab cannot answer a later confirmation.
     host.cancel_pending_tab_input("Queued input canceled when the close confirmation opened");
     let count = tabs.len();
     host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
+    host.modals.close_confirmation_scope = scope;
+    let detail = match scope {
+        CloseConfirmationScope::Window => {
+            "Enter closes this window and its sessions. Escape cancels."
+        }
+        CloseConfirmationScope::Tab => "Enter closes this tab and its sessions. Escape cancels.",
+    };
     host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
         if count == 1 {
             "Close the new terminal session?".to_owned()
         } else {
             format!("Close {count} terminal sessions?")
         },
-        "Enter closes this window and its sessions. Escape cancels.".to_owned(),
+        detail.to_owned(),
     )));
 }
 
@@ -132,9 +141,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
                 show_toast(host, "History limits changed. Review them again.");
             }
         }
-        Confirmation::CloseWindow(tabs) => {
-            send(&host.render, RenderEvent::CloseWindowConfirmed(tabs))
-        }
+        Confirmation::CloseWindow(tabs) => host.confirm_window_close(&tabs),
         Confirmation::History(confirmation) => {
             if matches!(confirmation, super::HistoryConfirmation::DeleteEntries(_)) {
                 close_history_deletion(host);
@@ -146,12 +153,12 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
-    if matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_))) {
-        host.modals.pending_close_confirmation = None;
-        send(&host.render, RenderEvent::CloseWindowConfirmationCanceled);
-    }
     let confirmation = host.modals.confirmation.take();
     host.set_history_confirmation_view(None);
+    if matches!(confirmation, Some(Confirmation::CloseWindow(_))) {
+        host.modals.pending_close_confirmation = None;
+        host.cancel_window_close_confirmation();
+    }
     if matches!(
         confirmation,
         Some(Confirmation::History(
@@ -253,44 +260,14 @@ impl WindowHost {
     }
 }
 
-impl WindowHost {
-    pub(in crate::window_host) fn handle_close_message(
-        &mut self,
-        message: CloseMessage,
-    ) {
-        match message {
-            CloseMessage::CancelTabClosures(tabs) => {
-                for id in tabs {
-                    self.input.closing_tabs.remove(&id);
-                }
-            }
-            CloseMessage::ReviewQuitRecordings(tabs) => {
-                super::recording::review_quit_recordings(self, tabs);
-            }
-            CloseMessage::FinalizeQuitRecordings(tabs) => {
-                super::recording::finalize_quit_recordings(self, tabs);
-            }
-            CloseMessage::ShowWindowConfirmation(tabs) => {
-                open_close_window_confirmation(self, tabs);
-            }
-            CloseMessage::FinalizeWindowRecordings { tabs } => {
-                super::recording::finalize_recordings_before_close(self, tabs);
-            }
-            CloseMessage::FinalizeTabRecordings(close) => {
-                super::recording::finalize_tab_recordings(self, close);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn repeated_window_close_requests_share_one_confirmation() {
     let (mut host, _) = super::test_support::headless_host();
     let tabs = vec![ViewId(1), ViewId(2)];
 
-    open_close_window_confirmation(&mut host, tabs.clone());
-    open_close_window_confirmation(&mut host, tabs);
+    open_close_window_confirmation(&mut host, tabs.clone(), CloseConfirmationScope::Window);
+    open_close_window_confirmation(&mut host, tabs, CloseConfirmationScope::Window);
     assert!(host.modals.confirmation.is_some());
 
     cancel_confirmation(&mut host);

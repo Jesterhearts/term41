@@ -53,13 +53,14 @@ pub(crate) struct WindowFrameSource<'a> {
     pub route: &'a Arc<session::SessionRoute>,
     pub terminal: &'a Mutex<terminal41::Terminal>,
     pub worker_failed: bool,
-    pub startup_grid: Option<(u32, u32)>,
+    pub presentation_owner: session::PresenterId,
 }
 
 pub(crate) struct PendingPaneFrame {
     pub(crate) id: ViewId,
     pub(crate) terminal: PreparedTerminalFrame,
     pub(crate) route: Arc<session::SessionRoute>,
+    pub(crate) presentation_owner: session::PresenterId,
 }
 
 pub(crate) struct PendingWindowFrame {
@@ -127,6 +128,7 @@ pub(crate) struct PreparedPane {
     pub(crate) focused: bool,
     pub(crate) terminal: PreparedTerminalFrame,
     route: Arc<session::SessionRoute>,
+    presentation_owner: session::PresenterId,
     pub(crate) command_editor: Option<commands41::CommandLineView>,
 }
 
@@ -152,11 +154,6 @@ pub(crate) struct WindowSnapshots {
 }
 
 impl WindowSnapshots {
-    #[cfg(feature = "hardware-accelerated")]
-    pub(crate) fn active(&self) -> &terminal41::TermSnapshot {
-        &self.active
-    }
-
     pub(crate) fn snapshot_for(
         &self,
         id: ViewId,
@@ -214,9 +211,11 @@ pub(crate) fn prepare_window_frame(
             .unwrap_or(&snapshots.active);
         let incoming = refreshed.as_ref().unwrap_or(fallback);
         let focused = pane.source.id == active_id;
-        let terminal = prepare_window_terminal(
+        let terminal = prepare_terminal_frame(
             incoming,
-            &pane.source,
+            pane.source.route,
+            pane.source.terminal,
+            pane.source.worker_failed,
             FrameRowPitch::FitPane {
                 cell_height: view_metrics.cell_height,
                 pane_height: pane.rect.height,
@@ -229,6 +228,7 @@ pub(crate) fn prepare_window_frame(
             focused,
             terminal,
             route: pane.source.route.clone(),
+            presentation_owner: pane.source.presentation_owner,
             command_editor: None,
         });
     }
@@ -449,6 +449,7 @@ impl PreparedWindowFrame {
                     id: pane.id,
                     terminal: pane.terminal,
                     route: pane.route,
+                    presentation_owner: pane.presentation_owner,
                 })
                 .collect(),
             split_layout,
@@ -500,9 +501,13 @@ pub(crate) fn commit_window_frame(
         let pane_popup = completion_popup
             .filter(|(popup_id, _)| *popup_id == pane.id)
             .map(|(_, rect)| rect);
-        pane.terminal
-            .commit_if_presented_with_popup(&pane.route, presented, pane_popup);
-        if presented && pane.id == id && pane.terminal.acknowledge_launch(launch_presented) {
+        let committed = pane.terminal.commit_if_presented_with_popup(
+            &pane.route,
+            pane.presentation_owner,
+            presented,
+            pane_popup,
+        );
+        if committed && pane.id == id && pane.terminal.acknowledge_launch(launch_presented) {
             acknowledged_launch = true;
         }
     }
@@ -527,8 +532,6 @@ pub(crate) enum FrameRowPitch {
     },
     #[cfg(test)]
     Fixed(f32),
-    #[cfg(test)]
-    Unavailable,
 }
 
 impl FrameRowPitch {
@@ -548,33 +551,8 @@ impl FrameRowPitch {
             ),
             #[cfg(test)]
             Self::Fixed(pitch) => pitch,
-            #[cfg(test)]
-            Self::Unavailable => panic!("the retained scene must not sample live images"),
         }
     }
-}
-
-pub(crate) fn prepare_window_terminal(
-    snapshot: &Arc<terminal41::TermSnapshot>,
-    source: &WindowFrameSource<'_>,
-    pitch: FrameRowPitch,
-    script_status: Option<(&StatusText, u64)>,
-) -> PreparedTerminalFrame {
-    if !snapshot.synchronized_update_active
-        && source
-            .startup_grid
-            .is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
-    {
-        return prepare_pending_terminal_frame(snapshot, source.route, source.worker_failed);
-    }
-    prepare_terminal_frame(
-        snapshot,
-        source.route,
-        source.terminal,
-        source.worker_failed,
-        pitch,
-        script_status,
-    )
 }
 
 impl PreparedTerminalFrame {
@@ -687,17 +665,23 @@ impl PreparedTerminalFrame {
         route: &session::SessionRoute,
         presented: bool,
     ) {
-        self.commit_if_presented_with_popup(route, presented, None);
+        let owner = route.presenter_owner().unwrap_or_else(|| {
+            let id = session::PresenterId::next();
+            route.set_presenter_owner(Some(id));
+            id
+        });
+        let _ = self.commit_if_presented_with_popup(route, owner, presented, None);
     }
 
     pub(crate) fn commit_if_presented_with_popup(
         &self,
         route: &session::SessionRoute,
+        presenter_id: session::PresenterId,
         presented: bool,
         completion_popup: Option<(f32, f32, f32, f32)>,
-    ) {
+    ) -> bool {
         if !presented {
-            return;
+            return false;
         }
         if matches!(
             self.source,
@@ -716,9 +700,9 @@ impl PreparedTerminalFrame {
                     "snapshot presented"
                 );
             }
-            route.commit_presentation_with_completion_popup(self.scene.clone(), completion_popup);
+            route.commit_presentation_if_owner(presenter_id, self.scene.clone(), completion_popup)
         } else {
-            route.set_completion_popup(None);
+            route.set_completion_popup_if_owner(presenter_id, None)
         }
     }
 }
@@ -1255,10 +1239,10 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
         let pane_sources = [PaneFrameSource {
             source: WindowFrameSource {
                 id: tab.id,
+                presentation_owner: tab.presentation_owner,
                 route: &tab.route,
                 terminal: &tab.terminal,
                 worker_failed: false,
-                startup_grid: None,
             },
             output: &output,
             rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
@@ -1342,10 +1326,10 @@ fn ctrl_hover_underlines_plain_text_url_and_respects_mouse_tracking_and_detect_u
     let contended_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: tab.id,
+            presentation_owner: tab.presentation_owner,
             route: &tab.route,
             terminal: &tab.terminal,
             worker_failed: false,
-            startup_grid: None,
         },
         output: &tab.snapshot_output,
         rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
@@ -1408,10 +1392,10 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
         let pane_sources = [PaneFrameSource {
             source: WindowFrameSource {
                 id: tab.id,
+                presentation_owner: tab.presentation_owner,
                 route: &tab.route,
                 terminal: &tab.terminal,
                 worker_failed: false,
-                startup_grid: None,
             },
             output: &output,
             rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
@@ -1502,10 +1486,10 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     let sticky_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: sticky_tab.id,
+            presentation_owner: sticky_tab.presentation_owner,
             route: &sticky_tab.route,
             terminal: &sticky_tab.terminal,
             worker_failed: false,
-            startup_grid: None,
         },
         output: &sticky_output,
         rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
@@ -1558,10 +1542,10 @@ fn ctrl_hover_underlines_scrollback_and_sticky_prompt_urls_during_mouse_tracking
     let frozen_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: sticky_tab.id,
+            presentation_owner: sticky_tab.presentation_owner,
             route: &sticky_tab.route,
             terminal: &sticky_tab.terminal,
             worker_failed: false,
-            startup_grid: None,
         },
         output: &home_output,
         rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),
@@ -1645,10 +1629,10 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             PaneFrameSource {
                 source: WindowFrameSource {
                     id: left_tab.id,
+                    presentation_owner: left_tab.presentation_owner,
                     route: &left_tab.route,
                     terminal: &left_tab.terminal,
                     worker_failed: false,
-                    startup_grid: None,
                 },
                 output: &left_out,
                 rect: left_rect,
@@ -1656,10 +1640,10 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
             PaneFrameSource {
                 source: WindowFrameSource {
                     id: right_tab.id,
+                    presentation_owner: right_tab.presentation_owner,
                     route: &right_tab.route,
                     terminal: &right_tab.terminal,
                     worker_failed: false,
-                    startup_grid: None,
                 },
                 output: &right_out,
                 rect: right_rect,
@@ -1757,10 +1741,10 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         PaneFrameSource {
             source: WindowFrameSource {
                 id: unfocused_tab.id,
+                presentation_owner: unfocused_tab.presentation_owner,
                 route: &unfocused_tab.route,
                 terminal: &unfocused_tab.terminal,
                 worker_failed: false,
-                startup_grid: None,
             },
             output: &unfocused_out,
             rect: unfocused_rect,
@@ -1768,10 +1752,10 @@ fn split_pane_ctrl_hover_excludes_divider_resize_slop() {
         PaneFrameSource {
             source: WindowFrameSource {
                 id: right_tab.id,
+                presentation_owner: right_tab.presentation_owner,
                 route: &right_tab.route,
                 terminal: &right_tab.terminal,
                 worker_failed: false,
-                startup_grid: None,
             },
             output: &right_out,
             rect: focused_rect,
@@ -1859,10 +1843,10 @@ fn ctrl_hover_uses_presented_snapshot_mouse_row_map_during_synchronized_output()
     let pane_sources = [PaneFrameSource {
         source: WindowFrameSource {
             id: tab.id,
+            presentation_owner: tab.presentation_owner,
             route: &tab.route,
             terminal: &tab.terminal,
             worker_failed: false,
-            startup_grid: None,
         },
         output: &output,
         rect: ViewRect::new(0, 0, 80 * 10, 24 * 20),

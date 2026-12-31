@@ -1037,9 +1037,7 @@ mod tests {
         recorder.write_chunk(b"recorded");
         let closing = recorder.begin_finish().unwrap();
         closing.finish(RecordingEnd::Complete);
-        let (mut host, _) = crate::window_host::headless_host();
-        let (send, render_events) = mpsc::channel();
-        host.render.event_tx = send;
+        let (mut host, events) = crate::window_host::headless_host();
         crate::window_host::set_test_finishing_recordings(&mut host, Vec::new(), vec![closing]);
         let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(
@@ -1064,7 +1062,7 @@ mod tests {
         assert!(crate::window_host::handle_recording_popup_key(
             &mut host, &enter,
         ));
-        assert!(render_events.try_recv().is_err());
+        assert!(!host.session.should_exit);
         {
             let state = host.render.input_state.lock();
             let view = state.modals.recording.as_ref().unwrap().view();
@@ -1074,14 +1072,18 @@ mod tests {
             &mut host,
             &Key::Named(NamedKey::Escape),
         ));
-        assert!(render_events.try_recv().is_err());
+        assert!(!host.session.should_exit);
         assert!(crate::window_host::handle_recording_popup_key(
             &mut host, &enter,
         ));
-        assert!(matches!(
-            render_events.try_recv(),
-            Ok(crate::renderer::RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs.is_empty()
-        ));
+        assert!(host.session.should_exit);
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            crate::app_events::AppEvent::WindowLifecycle(
+                _,
+                crate::app_events::WindowLifecycleEvent::CloseWindow(Ok(()))
+            )
+        )));
     }
 
     #[test]

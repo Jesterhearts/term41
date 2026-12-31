@@ -20,6 +20,7 @@ use terminal41::TerminalOutputEnd;
 use terminal41::TerminalThread;
 use terminal41::settings;
 
+use super::Tab;
 use super::effects::PendingEffects;
 use super::effects::PtyEffects;
 use super::effects::handle_terminal_effects;
@@ -27,7 +28,6 @@ use super::route::SessionRoute;
 use crate::app_events::AppEvent;
 use crate::app_events::WindowEventSender;
 use crate::output_recording::RecorderControl;
-use crate::tab_transfer::Tab;
 use crate::window_host::InputEndpoint;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
@@ -348,7 +348,6 @@ struct TerminalWorker {
 pub(crate) enum TestTerminalStart {
     Ready,
     Unavailable,
-    Notify(std::sync::mpsc::Sender<()>),
     OpenSearch(Arc<Mutex<Terminal>>),
 }
 
@@ -390,7 +389,6 @@ impl PendingTerminalWorker {
                     TestTerminalStart::Unavailable => {
                         return Err(io::Error::other("worker unavailable"));
                     }
-                    TestTerminalStart::Notify(sender) => sender.send(()).unwrap(),
                     TestTerminalStart::OpenSearch(terminal) => {
                         terminal
                             .lock()

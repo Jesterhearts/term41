@@ -1,57 +1,10 @@
-use std::sync::Arc;
-
 use config41::Config;
 use font41::FontSystem;
-use renderer_sw41::StartupPresenter;
 use terminal41::Terminal;
 use terminal41::settings::RuntimeSettings;
 
+use crate::session::Tab;
 use crate::session::pty_geometry;
-use crate::tab_transfer::StartupTabGrid;
-use crate::tab_transfer::Tab;
-
-/// Fit a startup pane tab to its assigned pixel rectangle. Before handoff the
-/// window thread owns the PTY, so use the presenter's grid and font metrics
-/// even if fonts load while the GPU starts.
-pub(crate) fn fit_startup_tab_in_rect(
-    tab: &mut Tab,
-    presenter: &StartupPresenter,
-    rect: view41::ViewRect,
-) -> (u32, u32) {
-    let painter = presenter.painter();
-    let grid = view41::view_grid_dimensions(
-        painter.fonts(),
-        painter.gutter_enabled(),
-        (rect.width, rect.height),
-    );
-    fit_startup_grid(tab, grid, painter.fonts(), painter.font_state());
-    grid
-}
-
-fn fit_startup_grid(
-    tab: &mut Tab,
-    grid: (u32, u32),
-    fonts: &FontSystem,
-    font_state: &Arc<()>,
-) {
-    if tab
-        .startup_grid
-        .as_ref()
-        .is_some_and(|applied| applied.is_current(grid, font_state, &tab.pty))
-    {
-        return;
-    }
-
-    let mut terminal = tab.terminal.lock();
-    let outcome = view41::sync_view_grid(&mut terminal, &tab.pty, grid, fonts);
-    handle_sync_outcome(tab, outcome);
-    tab.startup_grid = Some(StartupTabGrid {
-        grid,
-        fonts: font_state.clone(),
-        terminal: terminal.grid_metrics_stamp(),
-        pty: pty_geometry(&terminal),
-    });
-}
 
 pub(crate) fn resize_tab_to_grid(
     tab: &Tab,
@@ -64,7 +17,7 @@ pub(crate) fn resize_tab_to_grid(
     handle_sync_outcome(tab, outcome);
 }
 
-pub(super) fn update_terminal_cell_dimensions(
+pub(crate) fn update_terminal_cell_dimensions(
     tab: &Tab,
     fonts: &FontSystem,
 ) {
@@ -86,7 +39,7 @@ fn finish_tab_resize(
     tab.terminal_thread.wake.notify_one();
 }
 
-pub(super) fn retry_tab_pty_size(
+pub(crate) fn retry_tab_pty_size(
     tab: &Tab,
     fonts: &FontSystem,
 ) {
@@ -116,9 +69,35 @@ pub(crate) fn apply_tab_settings(
     config: &Config,
     allow_scrollback_trim: bool,
 ) {
+    let approved_trim_limit = allow_scrollback_trim.then_some(config.scrollback_lines);
+    apply_tab_settings_for_pane(tab, config, approved_trim_limit, false);
+}
+
+pub(crate) fn apply_tab_permissions(
+    tab: &Tab,
+    config: &Config,
+    is_split: bool,
+) {
+    let mut permissions = config.feature_permissions.clone();
+    permissions.host_resize &= !is_split;
+    tab.terminal.lock().set_feature_permissions(permissions);
+}
+
+pub(crate) fn apply_tab_settings_for_pane(
+    tab: &Tab,
+    config: &Config,
+    approved_trim_limit: Option<u32>,
+    is_split: bool,
+) {
+    let allow_host_resize = config.feature_permissions.host_resize && !is_split;
     let mut terminal = tab.terminal.lock();
     let before = (terminal.viewport().cols, terminal.viewport().rows);
-    apply_terminal_settings(&mut terminal, config, allow_scrollback_trim);
+    apply_terminal_settings(&mut terminal, config, approved_trim_limit);
+    if terminal.pane().protocol.feature_permissions.host_resize != allow_host_resize {
+        terminal.with_pane_mut(|pane| {
+            pane.protocol.feature_permissions.host_resize = allow_host_resize;
+        });
+    }
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {
@@ -129,10 +108,11 @@ pub(crate) fn apply_tab_settings(
 fn apply_terminal_settings(
     terminal: &mut Terminal,
     config: &Config,
-    allow_scrollback_trim: bool,
+    approved_trim_limit: Option<u32>,
 ) {
-    let settings = RuntimeSettings::from(config);
-    if allow_scrollback_trim {
+    let mut settings = RuntimeSettings::from(config);
+    if let Some(approved) = approved_trim_limit {
+        settings.scrollback_lines = settings.scrollback_lines.max(approved);
         terminal.apply_settings(settings);
     } else {
         terminal.apply_settings_preserving_scrollback(settings);
@@ -156,14 +136,14 @@ fn apply_terminal_settings_trims_existing_scrollback_only_when_allowed() {
         scrollback_lines: 5,
         ..Config::default()
     };
-    apply_terminal_settings(&mut term.inner, &config, false);
+    apply_terminal_settings(&mut term.inner, &config, None);
     assert_eq!(rows(&term), initial_rows);
 
-    apply_terminal_settings(&mut term.inner, &config, true);
+    apply_terminal_settings(&mut term.inner, &config, Some(config.scrollback_lines));
     assert_eq!(rows(&term), 7);
 
     config.scrollback_lines = 3;
-    apply_terminal_settings(&mut term.inner, &config, true);
+    apply_terminal_settings(&mut term.inner, &config, Some(config.scrollback_lines));
     assert_eq!(rows(&term), 5);
 }
 
@@ -184,79 +164,8 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::Tab;
-    use super::fit_startup_grid;
-    use super::pty_geometry;
     use super::resize_tab_to_grid;
-    use crate::renderer::test_support::test_tab_pty;
     use crate::window_host::ViewId;
-
-    #[test]
-    fn startup_redraw_reuses_the_grid_while_the_terminal_is_busy() {
-        let (mut tab, _endpoint, _reader) = test_tab_pty(ViewId(0), "exec cat");
-        let fonts = font41::FontSystem::embedded(16.0, 1);
-        let font_state = Arc::default();
-        let grid = (80, 24);
-        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
-
-        let terminal = tab.terminal.clone();
-        let held = terminal.lock();
-        let (done, result) = mpsc::channel();
-        let redraw = std::thread::spawn(move || {
-            fit_startup_grid(&mut tab, grid, &fonts, &font_state);
-            done.send(()).unwrap();
-        });
-        let completed = result.recv_timeout(Duration::from_secs(2));
-        drop(held);
-        redraw.join().unwrap();
-        assert!(completed.is_ok());
-    }
-
-    #[test]
-    fn startup_grid_refits_after_live_changes_and_retries_pty_size() {
-        let (mut tab, _endpoint, _reader) = test_tab_pty(ViewId(0), "exec cat");
-        let fonts = font41::FontSystem::embedded(16.0, 1);
-        let font_state = Arc::default();
-        let grid = (80, 24);
-        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
-
-        // A VT status line keeps the total grid but changes the PTY text area.
-        let mut processor = TerminalProcessor::new();
-        processor.process_bytes(&mut tab.terminal.lock(), b"\x1b[2$~");
-        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
-        let applied = pty_geometry(&tab.terminal.lock());
-        assert_eq!((applied.cols, applied.rows), (80, 23));
-        assert!(tab.pty.is_current_geometry(applied));
-
-        tab.terminal.lock().resize(40, 10);
-        fit_startup_grid(&mut tab, grid, &fonts, &font_state);
-        assert_eq!(pty_geometry(&tab.terminal.lock()), applied);
-
-        // The font resolver can change independently of the cell dimensions.
-        let mut new_fonts = font41::FontSystem::embedded(20.0, 1);
-        new_fonts
-            .set_cell_dimensions(fonts.cell_width(), fonts.cell_height())
-            .unwrap();
-        let before = tab.terminal.lock().grid_metrics_stamp();
-        let new_font_state = Arc::default();
-        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
-        assert!(!before.is_current());
-        assert_eq!(pty_geometry(&tab.terminal.lock()), applied);
-
-        view41::sync::sync_font_coverage(&mut tab.terminal.lock(), &fonts);
-        let before = tab.terminal.lock().grid_metrics_stamp();
-        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
-        assert!(!before.is_current());
-
-        tab.pty
-            .resize_to(pty_pipe41::PtyGeometry {
-                cols: 40,
-                rows: 10,
-                ..applied
-            })
-            .unwrap();
-        fit_startup_grid(&mut tab, grid, &new_fonts, &new_font_state);
-        assert!(tab.pty.is_current_geometry(applied));
-    }
 
     #[test]
     fn resize_preserves_app_margins_and_tabs_when_the_grid_is_unchanged() {

@@ -19,7 +19,7 @@ pub(crate) fn move_tab<T>(
     true
 }
 
-pub(super) fn other_tab_ids(
+pub(crate) fn other_tab_ids(
     tabs: impl Iterator<Item = TabId> + Clone,
     keep: TabId,
 ) -> Option<Vec<TabId>> {
@@ -28,7 +28,7 @@ pub(super) fn other_tab_ids(
         .then(|| tabs.filter(|&tab| tab != keep).collect())
 }
 
-pub(super) fn window_close_needs_confirmation(
+pub(crate) fn window_close_needs_confirmation(
     live: &[ViewId],
     confirmed: Option<&[ViewId]>,
 ) -> bool {

@@ -42,16 +42,7 @@ use super::test_support::capture_pty_input;
 #[cfg(unix)]
 use super::test_support::ready_echo_pty;
 use super::*;
-#[cfg(unix)]
-use crate::tab_transfer::TabAttachment;
-#[cfg(unix)]
-use crate::tab_transfer::TabTransfer;
 use crate::window_host::CommandMessage;
-#[cfg(feature = "hardware-accelerated")]
-use crate::window_host::SoftwareRendererUpdate;
-#[cfg(feature = "hardware-accelerated")]
-use crate::window_host::SurfaceMessage;
-use crate::window_host::TabLifecycleMessage;
 
 #[test]
 fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
@@ -106,74 +97,67 @@ fn frame_permission_is_consumed_once_and_preserves_snapshot_wakes() {
     use winit::event::WindowEvent;
 
     let (mut host, _) = headless_host();
+    let commands = Arc::new(crate::renderer::hardware::GpuCommandQueue::new());
+    let wake = Arc::new(term41::RenderWake::default());
+    host.gpu = gpu::GpuState::test_active(commands, wake.clone());
     let ready = Arc::new(AtomicBool::new(false));
-    host.handle_message(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
-        ready.clone(),
-    )))
-    .unwrap();
-    host.render.thread_handle.notify_snapshot();
+    host.handle_message(WindowMessage::GpuRequestRedraw(ready.clone()))
+        .unwrap();
+    wake.notify_snapshot();
     assert!(!ready.load(Ordering::Acquire));
     host.handle_window_event(WindowEvent::RedrawRequested, false);
     assert!(ready.swap(false, Ordering::AcqRel));
-    assert_eq!(
-        host.render.thread_handle.take_request(),
-        term41::Redraw::Snapshot
-    );
+    assert_eq!(wake.take_request(), term41::Redraw::Snapshot);
 
     host.handle_window_event(WindowEvent::RedrawRequested, false);
     assert!(!ready.load(Ordering::Acquire));
-    assert_eq!(
-        host.render.thread_handle.take_request(),
-        term41::Redraw::Immediate
-    );
+    assert_eq!(wake.take_request(), term41::Redraw::Immediate);
 }
 
 #[test]
 #[cfg(feature = "hardware-accelerated")]
 fn software_fallback_cancels_an_outstanding_hardware_redraw() {
+    use std::sync::Arc;
+
     let (mut host, _) = headless_host();
-    host.handle_message(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
-        Default::default(),
-    )))
-    .unwrap();
-    let fonts = font41::FontSystem::new(None, 16.0, 1);
+    let commands = Arc::new(crate::renderer::hardware::GpuCommandQueue::new());
+    host.gpu = gpu::GpuState::test_active(commands, Arc::new(term41::RenderWake::default()));
+    host.handle_message(WindowMessage::GpuRequestRedraw(Default::default()))
+        .unwrap();
     // A headless host cannot create the replacement surface.
-    assert!(
-        host.handle_message(WindowMessage::Software(SoftwareRendererUpdate::Restore(
-            Box::new(fonts)
-        )))
-        .is_err()
-    );
+    assert!(host.handle_message(WindowMessage::GpuLost(None)).is_err());
     assert!(host.render.frame_ready.is_none());
 }
 
+#[cfg(feature = "hardware-accelerated")]
 #[test]
 fn becoming_visible_wakes_the_parked_renderer() {
+    use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
 
     let (mut host, _) = headless_host();
-    let (woke, wake) = mpsc::channel();
+    let (woke, wake_rx) = mpsc::channel();
     let renderer = thread::spawn(move || {
         thread::park();
         woke.send(()).unwrap();
     });
-    host.render
-        .thread_handle
-        .set(renderer.thread().clone())
-        .unwrap();
+    let commands = Arc::new(crate::renderer::hardware::GpuCommandQueue::new());
+    let gpu_wake = Arc::new(term41::RenderWake::default());
+    gpu_wake.set(renderer.thread().clone()).unwrap();
+    host.gpu = gpu::GpuState::test_active(commands, gpu_wake.clone());
     host.handle_window_event(winit::event::WindowEvent::Occluded(true), false);
-    assert!(!host.render.thread_handle.redraw_requested());
+    assert!(!gpu_wake.redraw_requested());
     host.handle_window_event(winit::event::WindowEvent::Occluded(false), false);
-    let result = wake.recv_timeout(Duration::from_secs(5));
+    let result = wake_rx.recv_timeout(Duration::from_secs(5));
     renderer.thread().unpark();
     renderer.join().unwrap();
     result.unwrap();
     // Consuming the park token must not lose the redraw if a swapchain
     // completion wakes the same thread.
-    assert!(host.render.thread_handle.take_redraw());
-    assert!(!host.render.thread_handle.redraw_requested());
+    assert!(gpu_wake.take_redraw());
+    assert!(!gpu_wake.redraw_requested());
 }
 
 #[cfg(unix)]
@@ -189,17 +173,13 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     use winit::keyboard::PhysicalKey;
 
     use super::test_support::press_test_key;
-    use crate::app_events::AppEvent;
     use crate::output_recording::RecorderControl;
     use crate::output_recording::RecordingEnd;
-    use crate::renderer::test_support::connect_renderer;
-    use crate::renderer::test_support::deliver_window_messages;
     use crate::renderer::test_support::test_tab_pty;
 
-    let (mut host, messages) = headless_host();
+    let (mut host, _messages) = headless_host();
     let first = crate::session::next_view_id();
     let second = crate::session::next_view_id();
-    let mut renderer = connect_renderer(&mut host, first);
     let (first_tab, mut first_endpoint, _first_reader) = test_tab_pty(first, "exec cat");
     let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
     let dir = tempfile::tempdir().unwrap();
@@ -223,13 +203,11 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     recorder.write_chunk(b"before the close request");
     host.input.endpoints.insert(first, first_endpoint);
     host.input.endpoints.insert(second, second_endpoint);
-    renderer.accept_startup_tabs(vec![first_tab, second_tab]);
+    host.install_test_tabs(vec![first_tab, second_tab]);
     host.handle_window_event(
         WindowEvent::Resized(winit::dpi::PhysicalSize::new(800, 600)),
         false,
     );
-    renderer.drain_render_events();
-    deliver_window_messages(&mut host, &messages);
     assert_eq!(host.input.active_tab, Some(first));
 
     let tap = |host: &mut WindowHost, key, code| {
@@ -246,8 +224,6 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         Action::ToggleOutputRecording
     );
     host.handle_window_event(WindowEvent::CloseRequested, false);
-    renderer.drain_render_events();
-    deliver_window_messages(&mut host, &messages);
     {
         let state = host.render.input_state.lock();
         let geometry = consent_geometry(&state, host.metrics.window_size);
@@ -264,8 +240,6 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         );
     }
     tap(&mut host, NamedKey::Enter, KeyCode::Enter);
-    renderer.drain_render_events();
-    deliver_window_messages(&mut host, &messages);
     assert_eq!(modal_input_owner(&host), Some(ModalInput::Recording));
     assert!(matches!(
         host.render.input_state.lock().overlays().dialog,
@@ -278,8 +252,6 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
         RecordingModalState::PendingClose(session) if session.tabs() == [first, second]
     ));
     tap(&mut host, NamedKey::Escape, KeyCode::Escape);
-    renderer.drain_render_events();
-    deliver_window_messages(&mut host, &messages);
     assert!(host.render.input_state.lock().modals.recording.is_none());
     assert!(recorder.is_capturing());
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
@@ -288,29 +260,17 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     tap(&mut host, NamedKey::Enter, KeyCode::Enter);
     let timeout = Duration::from_secs(5);
     let deadline = Instant::now() + timeout;
-    let opened = loop {
-        renderer.drain_render_events();
-        if let Some(message) = messages.try_iter().find_map(|event| match event {
-            AppEvent::Window(_, message @ WindowMessage::Tab(TabLifecycleMessage::Open { .. })) => {
-                Some(message)
-            }
-            AppEvent::Window(
-                _,
-                WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { error, .. }),
-            ) => {
-                panic!("could not launch a new tab: {error}");
-            }
-            _ => None,
-        }) {
-            break message;
+    while host.input.endpoints.len() < 3 {
+        host.advance_tab_launches();
+        if let Some(toast) = &host.render.input_state.lock().toast {
+            panic!("could not launch a new tab: {}", toast.text);
         }
         assert!(
             Instant::now() < deadline,
             "new tab did not launch after Escape"
         );
-        std::thread::park_timeout(Duration::from_millis(5));
-    };
-    host.handle_message(opened).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(host.input.endpoints.len(), 3);
     let active = host.input.active_tab.unwrap();
     assert!(![first, second].contains(&active));
@@ -415,41 +375,41 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
 #[cfg(unix)]
 #[test]
 fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
-    use std::sync::mpsc;
-
-    use crate::renderer::RenderEvent;
+    use crate::renderer::test_support::tab_from_pty;
 
     let (mut host, _) = headless_host();
-    let (send, actions) = mpsc::channel();
-    host.render.event_tx = send;
     let original = ViewId(1);
     let newly_attached = ViewId(2);
     let original_tab = TabId(10);
     let attached_tab = TabId(20);
     let term = || TestTerm::new_80x24().inner;
-    let (original_endpoint, _original_pty, _original_reader) =
+    let (original_endpoint, original_pty, _original_reader) =
         test_pty(original, term(), "exec cat");
-    let (attached_endpoint, _attached_pty, _attached_reader) =
+    let (attached_endpoint, attached_pty, _attached_reader) =
         test_pty(newly_attached, term(), "exec cat");
+    let t1 = tab_from_pty(
+        original,
+        &original_endpoint,
+        original_pty,
+        Default::default(),
+    );
+    let t2 = tab_from_pty(
+        newly_attached,
+        &attached_endpoint,
+        attached_pty,
+        Default::default(),
+    );
     host.input.endpoints.insert(original, original_endpoint);
     host.input
         .endpoints
         .insert(newly_attached, attached_endpoint);
+    host.install_test_tabs_with_ids(vec![(original_tab, t1), (attached_tab, t2)]);
+    host.activate_pane_sync(newly_attached);
     host.input.active_tab = Some(newly_attached);
-    {
-        let mut state = host.render.input_state.lock();
-        state.splits.add_single_tab(original_tab, original, None);
-        state
-            .splits
-            .add_single_tab(attached_tab, newly_attached, None);
-        state.tab_order = state.splits.tab_ids();
-    }
     host.input.closing_tabs.insert(original);
     super::recording::finalize_recordings_before_close(&mut host, vec![original]);
-    assert!(matches!(
-        actions.try_recv(),
-        Ok(RenderEvent::CloseTabAfterRecordings(tab)) if tab == original_tab
-    ));
+    assert_eq!(host.session.tabs.len(), 1);
+    assert_eq!(host.session.tabs[0].id, newly_attached);
     assert_eq!(host.input.active_tab, Some(newly_attached));
     assert!(host.modals.confirmation.is_none());
 }
@@ -465,8 +425,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
     use crate::app_events::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecorderControl;
-    use crate::renderer::test_support::connect_renderer;
-    use crate::renderer::test_support::deliver_window_messages;
     use crate::renderer::test_support::tab_from_pty;
 
     let timeout = Duration::from_secs(5);
@@ -483,7 +441,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         let closing_tab = TabId(10);
         let keep_tab = TabId(20);
         let late_tab = TabId(30);
-        let mut renderer = connect_renderer(&mut host, keep);
         let worker = Arc::new(terminal41::TerminalThread::new());
         let (mut endpoint, pty, mut output) = test_pty_with_wakeup(
             closing,
@@ -525,18 +482,15 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 |_| {},
             )
             .unwrap();
-        renderer.accept_startup_tabs_with_ids(vec![
-            (
-                closing_tab,
-                tab_from_pty(closing, &endpoint, pty, worker.clone()),
-            ),
-            (
-                keep_tab,
-                tab_from_pty(keep, &keeper, keep_pty, Default::default()),
-            ),
-        ]);
+        let closing_session_tab = tab_from_pty(closing, &endpoint, pty, worker.clone());
+        let keep_session_tab = tab_from_pty(keep, &keeper, keep_pty, Default::default());
         host.input.endpoints.insert(closing, endpoint);
         host.input.endpoints.insert(keep, keeper);
+        host.install_test_tabs_with_ids(vec![
+            (closing_tab, closing_session_tab),
+            (keep_tab, keep_session_tab),
+        ]);
+        host.activate_pane_sync(keep);
         host.input.active_tab = Some(keep);
 
         // Leave the terminal worker stopped so the close request must drain the
@@ -554,8 +508,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         } else {
             super::events::request_close_tab(&mut host, closing_tab);
         }
-        renderer.drain_render_events();
-        deliver_window_messages(&mut host, &events);
         crate::window_host::recording::confirm_recording_close(&mut host);
         assert!(matches!(
             host.modals.recording,
@@ -572,8 +524,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             keeper.writer.write(b"\n").unwrap();
             read_pty_until(&mut keep_output, b"", timeout);
             assert!(keep_output.output_ended());
-            // The headless PTY fixture does not report lifecycle events to the
-            // renderer.
             keeper.route.exited.store(true, Ordering::Release);
             keeper
                 .route
@@ -582,29 +532,20 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                     pty_pipe41::PtyOutputEnd::Eof,
                 ))
                 .unwrap();
-            renderer.drain_child_exit_notifications();
-            deliver_window_messages(&mut host, &events);
+            host.drain_child_exit_notifications();
             assert!(!host.input.endpoints.contains_key(&keep));
         }
 
         let late_output = if late_arrives {
             let (attached, late_pty, late_output) =
                 ready_echo_pty(late, TestTerm::new_80x24().inner);
-            host.render
-                .transfer_tx
-                .send(TabTransfer::Attach {
-                    tab_id: late_tab,
-                    tab: Arc::new(TabAttachment::new(crate::tab_transfer::TabGroup::single(
-                        late_tab,
-                        tab_from_pty(late, &attached, late_pty, Default::default()),
-                    ))),
-                    before: None,
-                    focus_generation: None,
-                    recover_on_stop: false,
-                })
-                .unwrap();
-            renderer.drain_transfers();
-            host.input.endpoints.insert(late, attached);
+            let late_session_tab = tab_from_pty(late, &attached, late_pty, Default::default());
+            host.attach_moved_tab_sync(
+                crate::session::TabGroup::single(late_tab, late_session_tab),
+                vec![(late, attached)],
+                None,
+                None,
+            );
             Some(late_output)
         } else {
             None
@@ -633,8 +574,6 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         assert!(result.end.is_complete());
         assert_eq!(std::fs::read(path).unwrap(), b"tail");
         super::recording::settle_close_recording(&mut host, &result, &result.summary_message());
-        renderer.drain_render_events();
-        deliver_window_messages(&mut host, &events);
         assert!(!host.input.endpoints.contains_key(&closing));
         assert_eq!(
             host.render.input_state.lock().tab_order,
@@ -646,10 +585,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             .flatten()
             .collect::<Vec<_>>()
         );
-        assert_eq!(
-            renderer.is_stopping_for_test(),
-            keeper_exits && !late_arrives
-        );
+        assert_eq!(host.session.should_exit, keeper_exits && !late_arrives);
         assert_eq!(
             host.input.active_tab,
             if keeper_exits {
@@ -1354,8 +1290,10 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
 fn canceling_recording_close_resumes_pending_permissions() {
     let (mut host, _) = headless_host();
     let id = ViewId(1);
-    let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    let tab = crate::renderer::test_support::tab_from_pty(id, &endpoint, pty, Default::default());
     host.input.endpoints.insert(id, endpoint);
+    host.install_test_tabs(vec![tab]);
     host.input.active_tab = Some(id);
     recording::set_test_recording_close_prompt(&mut host, vec![id]);
     request_permission(
@@ -1379,8 +1317,7 @@ fn canceling_recording_close_resumes_pending_permissions() {
 #[test]
 fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     let (mut host, _) = headless_host();
-    let (events, actions) = std::sync::mpsc::channel();
-    host.render.event_tx = events;
+    host.session.tab_launches.pause_spawns = true;
     let tab_id = TabId(40);
     let id = ViewId(4);
     host.input.new_tab_input = Some(NewTabInput {
@@ -1392,11 +1329,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
         false,
     );
     super::events::open_input_tab(&mut host);
-    assert!(
-        actions
-            .try_iter()
-            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab { .. }))
-    );
+    assert!(host.session.tab_launches.take_queued_launch().is_none());
     host.finish_input_transfer(TabId(20), ViewId(2));
     assert!(
         host.input
@@ -1415,68 +1348,14 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     host.input.endpoints.insert(id, endpoint);
     host.finish_input_transfer(tab_id, id);
     host.finish_input_transfer(tab_id, id);
-    let launch = actions
-        .try_iter()
-        .find_map(|action| match action {
-            crate::renderer::RenderEvent::SpawnNewTab { launch, .. } => Some(launch),
-            _ => None,
-        })
-        .unwrap();
+    let (launch, _, _) = host
+        .session
+        .tab_launches
+        .take_queued_launch()
+        .expect("expected a queued tab launch");
     assert_eq!(launch.environment.as_deref(), Some(environment.as_slice()));
     let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
     assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"first|");
-}
-
-#[cfg(all(unix, feature = "hardware-accelerated"))]
-#[test]
-fn session_stops_posting_startup_redraws_at_gpu_handoff() {
-    use crate::app_events::AppEvent;
-    use crate::session::notify_snapshot_ready;
-
-    let (mut host, events) = headless_host();
-    let tab_id = ViewId(1);
-    let (endpoint, _pty, _reader) = test_pty(
-        tab_id,
-        terminal41::test_support::TestTerm::new_80x24().inner,
-        "exec cat",
-    );
-    let route = endpoint.route.clone();
-    route.view.lock().startup_redraw = Some(host.render.event_proxy.clone());
-    host.input.endpoints.insert(tab_id, endpoint);
-
-    let (release, tabs) = std::sync::mpsc::sync_channel(1);
-    host.startup.release_tx = Some(release);
-    host.handle_message(WindowMessage::Surface(SurfaceMessage::TakeStartupTabs))
-        .unwrap();
-    assert!(tabs.try_recv().unwrap().is_empty());
-
-    for _ in 0..3 {
-        notify_snapshot_ready(&route.view.lock());
-    }
-    assert_eq!(
-        events
-            .try_iter()
-            .filter(|event| matches!(
-                event,
-                AppEvent::Window(
-                    _,
-                    WindowMessage::Software(SoftwareRendererUpdate::RequestRedraw)
-                )
-            ))
-            .count(),
-        3
-    );
-
-    let (reply, released) = std::sync::mpsc::sync_channel(1);
-    host.handle_message(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
-        reply,
-    }))
-    .unwrap();
-    assert_eq!(released.try_recv(), Ok(()));
-    for _ in 0..3 {
-        notify_snapshot_ready(&route.view.lock());
-    }
-    assert!(events.try_recv().is_err());
 }
 
 #[cfg(unix)]
@@ -1715,10 +1594,10 @@ fn frame_has_hovered_link(
     let pane_sources = [crate::renderer::frame_prep::PaneFrameSource {
         source: crate::renderer::frame_prep::WindowFrameSource {
             id: tab,
+            presentation_owner: crate::session::PresenterId::next(),
             route: &endpoint.route,
             terminal: &endpoint.terminal,
             worker_failed: false,
-            startup_grid: None,
         },
         output: snapshot_output,
         rect: view41::ViewRect::new(0, tab_bar, 80 * 8, surface_h.saturating_sub(tab_bar)),
@@ -1755,7 +1634,7 @@ fn ctrl_hover_motion_only_requests_redraw_when_hovered_cell_changes() {
     let mut fx = super::test_support::HostFixture::cat(terminal.inner);
     let tab_bar = fx.configure_grid(80, 24, 0, true);
     fx.commit_presented_snapshot(fx.tab, snap, std::sync::Arc::new([]));
-    let redraw = fx.host.render.thread_handle.clone();
+    let redraw = fx.host.session.host_wake.clone();
     super::input::handle_modifiers_changed(&mut fx.host, ModifiersState::CONTROL);
     let _ = redraw.take_request();
 

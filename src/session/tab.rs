@@ -6,7 +6,6 @@ use renderer41::TabId;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
-pub(crate) use view41::ViewGridStamp as StartupTabGrid;
 use view41::ViewId;
 
 use crate::app_events::WindowAddress;
@@ -20,19 +19,6 @@ pub(crate) enum TabDestination {
         window: WindowAddress,
         before: Option<TabId>,
     },
-}
-
-pub(crate) enum TabTransfer {
-    Detach(TabId),
-    Attach {
-        tab_id: TabId,
-        tab: Arc<TabAttachment>,
-        before: Option<TabId>,
-        focus_generation: Option<u64>,
-        recover_on_stop: bool,
-    },
-    FinishDetach,
-    Close(TabId),
 }
 
 /// One tab-bar entry and all of its split-pane terminal views moving together.
@@ -66,67 +52,6 @@ impl TabGroup {
     }
 }
 
-/// Serializes the app's commit with the renderer returning a tab on shutdown.
-pub(crate) struct TabAttachment(Mutex<AttachmentState>);
-
-enum AttachmentState {
-    Available(Box<TabGroup>),
-    Attached,
-    Finished,
-}
-
-impl TabAttachment {
-    pub(crate) fn new(group: TabGroup) -> Self {
-        Self(Mutex::new(AttachmentState::Available(Box::new(group))))
-    }
-
-    pub(crate) fn attach(&self) -> Option<TabGroup> {
-        self.take_available(AttachmentState::Attached)
-    }
-
-    pub(crate) fn recover(&self) -> Option<TabGroup> {
-        self.take_available(AttachmentState::Finished)
-    }
-
-    fn take_available(
-        &self,
-        next: AttachmentState,
-    ) -> Option<TabGroup> {
-        let mut state = self.0.lock();
-        if !matches!(*state, AttachmentState::Available(_)) {
-            return None;
-        }
-        let AttachmentState::Available(group) = std::mem::replace(&mut *state, next) else {
-            unreachable!();
-        };
-        Some(*group)
-    }
-
-    pub(crate) fn commit(&self) -> bool {
-        let mut state = self.0.lock();
-        if !matches!(*state, AttachmentState::Attached) {
-            return false;
-        }
-        *state = AttachmentState::Finished;
-        true
-    }
-
-    pub(crate) fn return_from_renderer(
-        &self,
-        group: TabGroup,
-    ) {
-        let mut state = self.0.lock();
-        if matches!(*state, AttachmentState::Attached) {
-            *state = AttachmentState::Available(Box::new(group));
-        }
-    }
-}
-
-pub(crate) struct DetachedTab {
-    pub(crate) group: TabGroup,
-    pub(crate) restore: TabRestore,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct TabRestore {
     pub(crate) before: Option<TabId>,
@@ -144,8 +69,12 @@ pub(crate) struct Tab {
     pub(crate) window_sync_epoch: Option<u64>,
     /// Last pane grid dimensions `(cols, rows)` fitted to this tab.
     pub(crate) synced_grid: Option<(u32, u32)>,
-    pub(crate) startup_grid: Option<StartupTabGrid>,
     pub(crate) route: Arc<SessionRoute>,
+    /// Unique ownership token for this tab's current window/presenter
+    /// attachment. Minted fresh on every attach or presenter handoff so a
+    /// frame prepared before detachment cannot commit after reattachment to
+    /// the same window.
+    pub(crate) presentation_owner: crate::session::PresenterId,
 }
 
 impl Tab {
@@ -158,6 +87,8 @@ impl Tab {
         window_sync_epoch: Option<u64>,
         route: Arc<SessionRoute>,
     ) -> Self {
+        let presentation_owner = crate::session::PresenterId::next();
+        route.set_presenter_owner(Some(presentation_owner));
         Self {
             id,
             terminal,
@@ -166,9 +97,20 @@ impl Tab {
             pty,
             window_sync_epoch,
             synced_grid: None,
-            startup_grid: None,
             route,
+            presentation_owner,
         }
+    }
+
+    pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
+        let owner = crate::session::PresenterId::next();
+        self.presentation_owner = owner;
+        self.route.set_presenter_owner(Some(owner));
+        owner
+    }
+
+    pub(crate) fn clear_presentation_owner(&self) {
+        self.route.set_presenter_owner(None);
     }
 }
 

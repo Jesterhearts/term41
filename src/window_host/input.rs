@@ -1,7 +1,5 @@
 #[cfg(test)]
 use crate::window_host::CommandMessage;
-#[cfg(test)]
-use crate::window_host::TabLifecycleMessage;
 use crate::window_host::interaction::PtyWriteKind;
 pub(super) mod editor;
 mod modal;
@@ -171,17 +169,7 @@ pub(super) fn apply_window_effects(
         request_window_grid_size(host, cols, rows);
     }
     if bell {
-        let bell_visible = host.input.active_tab == Some(tab_id)
-            || host
-                .render
-                .input_state
-                .lock()
-                .visible_panes
-                .contains(&tab_id);
-        if bell_visible {
-            host.render.input_state.lock().pending_bell = Some(tab_id);
-            host.render.thread_handle.notify();
-        }
+        host.handle_terminal_bell(tab_id);
     }
     if let Some(exit) = command_finished {
         super::notifications::command_finished(host, tab_id, Some(exit.into()));
@@ -1403,8 +1391,6 @@ mod tests {
     use super::*;
     use crate::app_events::AppEvent;
     use crate::history_runtime;
-    use crate::renderer::RenderEvent;
-    use crate::window_host::interaction::send;
     #[cfg(unix)]
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
@@ -1722,6 +1708,10 @@ mod tests {
         host.input.active_tab = Some(tab);
         host.handle_window_event(WindowEvent::Focused(true), false);
         host.metrics.window_size = (640, 360);
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -1854,27 +1844,18 @@ mod tests {
     #[test]
     fn pressing_control_while_holding_page_down_in_find_does_not_switch_tabs() {
         let (mut host, _) = headless_host();
-        let (sender, actions) = mpsc::channel();
-        host.render.event_tx = sender;
         let first_tab = crate::window_host::TabId(10);
         let second_tab = crate::window_host::TabId(20);
         let first = ViewId(1);
         let second = ViewId(2);
-        let mut term = TestTerm::new_80x24();
-        term.update_search(SearchAction::Open);
-        let (first_endpoint, _first_pty, _first_reader) = test_pty(first, term.inner, "exec cat");
-        let (second_endpoint, _second_pty, _second_reader) =
-            test_pty(second, TestTerm::new_80x24().inner, "exec cat");
-        host.input.endpoints.insert(first, first_endpoint);
-        host.input.endpoints.insert(second, second_endpoint);
+        let (t1, e1, _r1) = crate::renderer::test_support::test_tab_pty(first, "exec cat");
+        e1.terminal.lock().update_search(SearchAction::Open);
+        let (t2, e2, _r2) = crate::renderer::test_support::test_tab_pty(second, "exec cat");
+        host.input.endpoints.insert(first, e1);
+        host.input.endpoints.insert(second, e2);
+        host.install_test_tabs_with_ids(vec![(first_tab, t1), (second_tab, t2)]);
         host.input.active_tab = Some(first);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(first_tab, first, None);
-            state.splits.add_single_tab(second_tab, second, None);
-            state.tab_order = state.splits.tab_ids();
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-        }
+        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
         let press = |host: &mut WindowHost, repeat| {
             press_test_key(
                 host,
@@ -1888,18 +1869,12 @@ mod tests {
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         press(&mut host, true);
         assert_eq!(host.input.active_tab, Some(first));
-        assert!(actions.try_recv().is_err());
+        assert_eq!(host.session.active_tab_id, first);
 
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::PageDown));
         press(&mut host, false);
         assert_eq!(host.input.active_tab, Some(second));
-        assert_eq!(
-            actions.try_recv().ok().map(|event| matches!(
-                event,
-                RenderEvent::SetActiveTab(id, _) if id == second_tab
-            )),
-            Some(true)
-        );
+        assert_eq!(host.session.active_tab_id, second);
     }
 
     #[cfg(unix)]
@@ -2720,6 +2695,10 @@ mod tests {
             )
             .unwrap();
         }
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -2804,6 +2783,10 @@ mod tests {
                 path,
                 crate::app_events::WindowEventSender::discarded_for_test(),
             );
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -3091,6 +3074,10 @@ mod tests {
         };
         store("cargo build");
         let (mut host, events) = headless_host();
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -3179,7 +3166,11 @@ mod tests {
         reviewed.acknowledge_if_reviewable(geometry, Instant::now());
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_some());
-        crate::window_host::modals::open_close_window_confirmation(&mut host, vec![id]);
+        crate::window_host::modals::open_close_window_confirmation(
+            &mut host,
+            vec![id],
+            crate::window_host::state::CloseConfirmationScope::Window,
+        );
         assert!(host.modals.pending_close_confirmation.is_some());
         store("cargo test --workspace");
         assert!(matches!(
@@ -3986,17 +3977,13 @@ mod tests {
     fn reloaded_completion_sources_invalidate_candidates_on_both_tabs() {
         use config41::Config;
 
-        use crate::renderer::test_support::apply_config;
-        use crate::renderer::test_support::connect_renderer;
-        use crate::renderer::test_support::deliver_window_messages;
         use crate::renderer::test_support::tab_from_pty;
         use crate::window_host::command_runtime::toggle_command_editor;
         use crate::window_host::events::activate_input_tab;
 
-        let (mut host, messages) = headless_host();
+        let (mut host, _messages) = headless_host();
         let active = ViewId(1);
         let background = ViewId(2);
-        let mut renderer = connect_renderer(&mut host, active);
         let mut tabs = Vec::new();
         let mut readers = Vec::new();
         for id in [active, background] {
@@ -4008,12 +3995,11 @@ mod tests {
             host.input.endpoints.insert(id, endpoint);
             readers.push(reader);
         }
-        renderer.accept_startup_tabs(tabs);
+        host.install_test_tabs(tabs);
         let mut config = Config::default();
         config.command_editor.completions =
             ["review41-first".into(), "review41-second".into()].into();
-        apply_config(&mut renderer, config.clone());
-        deliver_window_messages(&mut host, &messages);
+        host.apply_config(config.clone(), true);
         toggle_command_editor(&mut host);
 
         let press = |host: &mut WindowHost, key: NamedKey, code| {
@@ -4046,9 +4032,7 @@ mod tests {
             }
         };
         config.command_editor.completions = Default::default();
-        apply_config(&mut renderer, config);
-        assert_candidates_cleared(&host);
-        deliver_window_messages(&mut host, &messages);
+        host.apply_config(config, true);
         assert_candidates_cleared(&host);
 
         let timeout = Duration::from_secs(5);
@@ -4924,9 +4908,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn canceling_close_other_tabs_waits_for_the_renderer_before_routing_input() {
+    fn canceling_close_other_tabs_restores_input_routing_to_the_original_tab() {
         use crate::output_recording::PreparedRecording;
-        use crate::renderer::RenderHost;
 
         let original = ViewId(2);
         let keeper = ViewId(3);
@@ -4948,38 +4931,23 @@ mod tests {
         };
 
         for with_confirmation in [false, true] {
-            let (mut host, events) = headless_host();
-            let (render_tx, actions) = mpsc::channel();
-            host.render.event_tx = render_tx;
-            let (_transfer, transfers) = mpsc::channel();
-            let mut renderer = RenderHost::new(
-                actions,
-                transfers,
-                Default::default(),
-                host.render.event_proxy.clone(),
-                font41::FontSystem::new(None, 16.0, 1),
-                Default::default(),
-                host.render.input_state.clone(),
-                Default::default(),
-                original,
-                None,
-            );
+            let (mut host, _events) = headless_host();
             let mut readers = Vec::new();
             let mut tabs = Vec::new();
             for id in [ViewId(1), original, keeper] {
                 let (mut endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
                 let terminal_thread = Arc::new(terminal41::TerminalThread::new());
                 endpoint.terminal_worker = Arc::downgrade(&terminal_thread);
-                tabs.push(crate::tab_transfer::Tab {
+                tabs.push(crate::session::Tab {
                     id,
                     terminal: endpoint.terminal.clone(),
                     snapshot_output: endpoint.snapshot_output.clone(),
                     pty,
                     window_sync_epoch: None,
                     synced_grid: None,
-                    startup_grid: None,
                     terminal_thread,
                     route: endpoint.route.clone(),
+                    presentation_owner: crate::session::PresenterId::next(),
                 });
                 host.input.endpoints.insert(id, endpoint);
                 readers.push((id, reader));
@@ -4991,14 +4959,12 @@ mod tests {
             // Leave the recording terminal worker unstarted so its drain is
             // pending.
             recorder.start(prepared, |_| {}).unwrap();
-            renderer.accept_startup_tabs(tabs);
+            host.install_test_tabs(tabs);
+            host.activate_pane_sync(original);
             host.input.active_tab = Some(original);
 
             if with_confirmation {
-                send(
-                    &host.render,
-                    RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
-                );
+                host.request_close_window_sync(None);
             }
             let keeper_tab = host
                 .render
@@ -5008,12 +4974,6 @@ mod tests {
                 .tab_id_for_pane(keeper)
                 .unwrap();
             super::super::events::request_close_other_tabs(&mut host, keeper_tab);
-            renderer.drain_render_events();
-            for event in events.try_iter() {
-                if let AppEvent::Window(_, message) = event {
-                    host.handle_message(message).unwrap();
-                }
-            }
             assert!(host.render.input_state.lock().modals.recording.is_some());
             assert_eq!(host.modals.confirmation.is_some(), with_confirmation);
             if with_confirmation {
@@ -5025,13 +4985,6 @@ mod tests {
 
             press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
             assert!(host.render.input_state.lock().modals.recording.is_none());
-            press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
-            renderer.drain_render_events();
-            for event in events.try_iter() {
-                if let AppEvent::Window(_, message) = event {
-                    host.handle_message(message).unwrap();
-                }
-            }
             assert_eq!(host.input.active_tab, Some(original));
             press(&mut host, Key::Character("y".into()), KeyCode::KeyY);
             for (id, mut reader) in readers {
@@ -5045,26 +4998,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_tab_close_blocks_new_input_until_the_renderer_selects_a_successor() {
+    fn a_tab_close_blocks_new_input_until_the_successor_is_active_and_ignores_held_repeats() {
         let (mut host, _) = headless_host();
-        let (send, actions) = mpsc::channel();
-        host.render.event_tx = send;
         let tab_1 = crate::window_host::TabId(10);
         let tab_2 = crate::window_host::TabId(20);
-        {
-            let mut state = host.render.input_state.lock();
-            state.keybindings = config41::keybindings::Keybindings::defaults();
-            state.splits.add_single_tab(tab_1, ViewId(1), None);
-            state.splits.add_single_tab(tab_2, ViewId(2), None);
-            state.tab_order = state.splits.tab_ids();
-        }
-        let mut ptys = Vec::new();
         let timeout = Duration::from_secs(5);
-        for id in [ViewId(1), ViewId(2)] {
-            let (endpoint, pty, reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
-            host.input.endpoints.insert(id, endpoint);
-            ptys.push((pty, reader));
-        }
+        let (ep1, pty1, reader1) = ready_echo_pty(ViewId(1), TestTerm::new_80x24().inner);
+        let (ep2, pty2, mut reader2) = ready_echo_pty(ViewId(2), TestTerm::new_80x24().inner);
+        let t1 =
+            crate::renderer::test_support::tab_from_pty(ViewId(1), &ep1, pty1, Default::default());
+        let t2 =
+            crate::renderer::test_support::tab_from_pty(ViewId(2), &ep2, pty2, Default::default());
+        host.input.endpoints.insert(ViewId(1), ep1);
+        host.input.endpoints.insert(ViewId(2), ep2);
+        host.install_test_tabs_with_ids(vec![(tab_1, t1), (tab_2, t2)]);
+        host.render.input_state.lock().keybindings = config41::keybindings::Keybindings::defaults();
         host.input.active_tab = Some(ViewId(1));
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let press = |host: &mut WindowHost, repeat| {
@@ -5079,40 +5027,13 @@ mod tests {
             );
         };
         press(&mut host, false);
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::CloseTab(request)) if request.tab_id == tab_1
-        ));
-        assert!(host.input.active_tab.is_none());
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
-            tab_id: Some(ViewId(1)),
-            focus_request: None,
-        }))
-        .unwrap();
-        press(&mut host, false);
-        assert!(actions.try_recv().is_err());
-        host.keyboard.modifiers = ModifiersState::empty();
-        handle_ime_commit(&mut host, "hidden");
-        handle_key_press(
-            &mut host,
-            Key::Character("x".into()),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::KeyX),
-            false,
-            Key::Character("x".into()),
-            Some("x".into()),
-        );
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
-            tab_id: Some(ViewId(2)),
-            focus_request: None,
-        }))
-        .unwrap();
-        host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(host.session.tabs.len(), 1);
+        assert_eq!(host.input.active_tab, Some(ViewId(2)));
         for _ in 0..3 {
             press(&mut host, true);
         }
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyW));
-        assert!(actions.try_recv().is_err());
+        assert_eq!(host.session.tabs.len(), 1);
         assert!(host.keyboard.forwarded_keys.is_empty());
         host.keyboard.modifiers = ModifiersState::empty();
         press_test_key(
@@ -5132,13 +5053,9 @@ mod tests {
                 Some("x".into()),
             );
         }
-        let writer = &mut host.input.endpoints.get_mut(&ViewId(1)).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut ptys[0].1, timeout), b"|");
         let writer = &mut host.input.endpoints.get_mut(&ViewId(2)).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut ptys[1].1, timeout),
-            b"\rxxx|"
-        );
+        assert_eq!(capture_pty_input(writer, &mut reader2, timeout), b"\rxxx|");
+        drop(reader1);
     }
 
     #[test]
@@ -5155,8 +5072,6 @@ mod tests {
     #[test]
     fn control_y_cannot_confirm_window_close() {
         let (mut host, _) = super::super::test_support::headless_host();
-        let (send, actions) = mpsc::channel();
-        host.render.event_tx = send;
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -5164,7 +5079,11 @@ mod tests {
             state.tab_count = 2;
         }
         let tabs = vec![ViewId(1), ViewId(2)];
-        crate::window_host::modals::open_close_window_confirmation(&mut host, tabs.clone());
+        crate::window_host::modals::open_close_window_confirmation(
+            &mut host,
+            tabs,
+            crate::window_host::state::CloseConfirmationScope::Window,
+        );
         {
             let state = host.render.input_state.lock();
             let geometry =
@@ -5186,7 +5105,7 @@ mod tests {
         );
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
         assert!(host.modals.confirmation.is_some());
-        assert!(actions.try_recv().is_err());
+        assert!(!host.session.should_exit);
 
         host.keyboard.modifiers = ModifiersState::empty();
         let enter = Key::Named(NamedKey::Enter);
@@ -5200,10 +5119,7 @@ mod tests {
             None,
         );
         assert!(host.modals.confirmation.is_none());
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(RenderEvent::CloseWindowConfirmed(closed)) if closed == tabs
-        ));
+        assert!(host.session.should_exit);
     }
 
     #[cfg(unix)]
@@ -5270,8 +5186,6 @@ mod tests {
     #[test]
     fn close_confirmation_requires_a_readable_presented_frame() {
         let (mut host, _) = super::super::test_support::headless_host();
-        let (send, events) = std::sync::mpsc::channel();
-        host.render.event_tx = send;
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -5279,7 +5193,11 @@ mod tests {
             state.tab_count = 2;
         }
         let tabs = vec![ViewId(1), ViewId(2)];
-        super::super::modals::open_close_window_confirmation(&mut host, tabs.clone());
+        super::super::modals::open_close_window_confirmation(
+            &mut host,
+            tabs,
+            super::super::state::CloseConfirmationScope::Window,
+        );
         let enter = |host: &mut WindowHost| {
             let key = Key::Named(NamedKey::Enter);
             let physical = PhysicalKey::Code(KeyCode::Enter);
@@ -5307,11 +5225,7 @@ mod tests {
         };
         host.metrics.window_size = (640, 480);
         enter(&mut host);
-        assert!(
-            events
-                .try_iter()
-                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
-        );
+        assert!(!host.session.should_exit);
         acknowledge(&host);
         let stale = host
             .render
@@ -5325,11 +5239,7 @@ mod tests {
         enter(&mut host);
         acknowledge(&host);
         enter(&mut host);
-        assert!(
-            events
-                .try_iter()
-                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
-        );
+        assert!(!host.session.should_exit);
         host.handle_resize(winit::dpi::PhysicalSize::new(640, 480));
         {
             let state = host.render.input_state.lock();
@@ -5338,16 +5248,10 @@ mod tests {
             stale.acknowledge_if_readable(geometry, Instant::now());
         }
         enter(&mut host);
-        assert!(
-            events
-                .try_iter()
-                .all(|event| !matches!(event, RenderEvent::CloseWindowConfirmed(_)))
-        );
+        assert!(!host.session.should_exit);
         acknowledge(&host);
         enter(&mut host);
-        assert!(events.try_iter().any(
-            |event| matches!(event, RenderEvent::CloseWindowConfirmed(closed) if closed == tabs)
-        ));
+        assert!(host.session.should_exit);
     }
 
     #[cfg(unix)]
@@ -5358,6 +5262,10 @@ mod tests {
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
 
+        host.session
+            .splits
+            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;

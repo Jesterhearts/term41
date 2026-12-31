@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(feature = "hardware-accelerated")]
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -12,7 +13,8 @@ use crate::window_host::WindowHost;
 #[derive(Default)]
 pub(super) struct WindowTable {
     pub(super) windows: HashMap<WindowId, WindowHost>,
-    pub(super) running_renderers: HashSet<WindowAddress>,
+    #[cfg(feature = "hardware-accelerated")]
+    pub(super) running_gpu_presenters: HashSet<WindowAddress>,
     next_window_generation: u64,
     pub(super) last_focused: Option<WindowId>,
     pub(super) focus_serial: u64,

@@ -125,10 +125,6 @@ use super::selection::terminal_output_is_synchronized;
 #[cfg(test)]
 use super::selection::terminal_scene_is_frozen;
 use crate::app_events::WindowLifecycleEvent;
-#[cfg(test)]
-use crate::renderer::RenderEvent;
-#[cfg(test)]
-use crate::renderer::TabReorderDestination;
 use crate::session::PresentedTerminalScene;
 use crate::window_host::geometry::LayoutMetrics;
 #[cfg(test)]
@@ -185,14 +181,7 @@ pub(crate) fn handle_cursor_moved(
             chrome.pane_divider_width,
         );
         let ratio = term41::split::divider_ratio_at(divider, x, y, constraints);
-        super::interaction::send(
-            &host.render,
-            crate::renderer::RenderEvent::SetDividerRatio {
-                tab_id,
-                node_id: divider.node_id,
-                ratio,
-            },
-        );
+        host.queue_divider_ratio(tab_id, divider.node_id, ratio);
         host.set_cursor_icon(divider_cursor_icon(divider.axis));
         return;
     }
@@ -392,6 +381,7 @@ pub(crate) fn handle_mouse_input(
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
         if button == MouseButton::Left && host.mouse.divider_drag.take().is_some() {
+            host.flush_pending_divider_reconcile();
             update_pointer(host);
             return;
         }
@@ -970,11 +960,12 @@ mod tab_drag_tests {
         use crate::renderer::tab_presentation::PresentedTabBar;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let (sender, events) = std::sync::mpsc::channel();
-        host.render.event_tx = sender;
         host.metrics.window_size = (400, 120);
         let [a, b, c] = [TabId(10), TabId(20), TabId(30)];
         let [a_view, b_view, c_view] = [ViewId(1), ViewId(2), ViewId(3)];
+        host.session.splits.add_single_tab(b, b_view, None);
+        host.session.splits.add_single_tab(c, c_view, None);
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -983,9 +974,6 @@ mod tab_drag_tests {
             let (slots, entries) = FramePresentationState::capture(&mut state, None, false)
                 .entries([a, b, c].into_iter().map(|id| (id, None, None)), a, None);
             state.presented_tab_bar = Some(PresentedTabBar::new(400, 8, 16, slots, &entries));
-            state.splits.add_single_tab(b, b_view, None);
-            state.splits.add_single_tab(c, c_view, None);
-            state.tab_order = vec![b, c];
             state.tab_count = 2;
         }
         let old_b = build_tab_bar_layout(3, 400.0, 8.0).tabs[1];
@@ -1003,9 +991,6 @@ mod tab_drag_tests {
         handle_cursor_moved(&mut host, f64::from(x), 10.0, false);
         handle_mouse_input(&mut host, true, MouseButton::Middle, false);
         handle_mouse_input(&mut host, false, MouseButton::Middle, false);
-        assert!(
-            matches!(events.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == b)
-        );
         assert!(host.input.closing_tabs.contains(&b_view));
         assert!(!host.input.closing_tabs.contains(&c_view));
     }
@@ -1016,23 +1001,19 @@ mod tab_drag_tests {
         let view = ViewId(1);
         for height in [120, 48] {
             let (mut host, _) = super::super::test_support::headless_host();
-            let (sender, events) = std::sync::mpsc::channel();
-            host.render.event_tx = sender;
+            host.session.tab_launches.pause_spawns = true;
+            host.session.splits.add_single_tab(tab, view, None);
+            host.sync_input_state();
             {
                 let mut state = host.render.input_state.lock();
                 state.cell_width = 8;
                 state.cell_height = 16;
-                state.splits.add_single_tab(tab, view, None);
-                state.tab_order = vec![tab];
                 state.tab_count = 1;
                 state.last_presented_tab = Some(view);
             }
             host.metrics.window_size = (400, height);
             super::super::events::open_input_tab(&mut host);
-            assert!(matches!(
-                events.try_recv(),
-                Ok(RenderEvent::SpawnNewTab { .. })
-            ));
+            assert!(host.session.tab_launches.take_queued_launch().is_some());
             assert!(host.input.active_tab.is_none());
 
             handle_cursor_moved(&mut host, 20.0, 10.0, false);
@@ -1058,9 +1039,7 @@ mod tab_drag_tests {
             handle_mouse_input(&mut host, true, MouseButton::Left, false);
 
             assert!(host.render.input_state.lock().tab_context_menu.is_none());
-            assert!(
-                matches!(events.try_recv(), Ok(RenderEvent::CloseTab(request)) if request.tab_id == tab)
-            );
+            assert!(host.input.closing_tabs.contains(&view));
         }
     }
 
@@ -1069,41 +1048,40 @@ mod tab_drag_tests {
     fn tab_menu_new_tab_to_right_anchors_on_the_right_clicked_tab() {
         use terminal41::test_support::TestTerm;
 
-        use crate::renderer::NewTabPlacement;
-        use crate::window_host::TabLifecycleMessage;
-        use crate::window_host::WindowMessage;
+        use crate::renderer::test_support::tab_from_pty;
+        use crate::window_host::NewTabPlacement;
+        use crate::window_host::TabLaunchTarget;
         use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let (sender, events) = std::sync::mpsc::channel();
-        host.render.event_tx = sender;
+        host.session.tab_launches.pause_spawns = true;
         host.metrics.window_size = (400, 120);
 
         let [tab_a, tab_b, tab_c] = [TabId(10), TabId(20), TabId(30)];
         let [view_a, view_b, view_c] = [ViewId(1), ViewId(2), ViewId(3)];
-        let (mut endpoint_a, _pty_a, _reader_a) =
+        let (mut endpoint_a, pty_a, _reader_a) =
             ready_echo_pty(view_a, TestTerm::new_80x24().inner);
-        let (mut endpoint_b, _pty_b, _reader_b) =
+        let (mut endpoint_b, pty_b, _reader_b) =
             ready_echo_pty(view_b, TestTerm::new_80x24().inner);
-        let (mut endpoint_c, _pty_c, _reader_c) =
+        let (mut endpoint_c, pty_c, _reader_c) =
             ready_echo_pty(view_c, TestTerm::new_80x24().inner);
         endpoint_a.launch.umask = Some(0o011);
         endpoint_b.launch.umask = Some(0o022);
         endpoint_c.launch.umask = Some(0o033);
+        let ta = tab_from_pty(view_a, &endpoint_a, pty_a, Default::default());
+        let tb = tab_from_pty(view_b, &endpoint_b, pty_b, Default::default());
+        let tc = tab_from_pty(view_c, &endpoint_c, pty_c, Default::default());
         host.input.endpoints.insert(view_a, endpoint_a);
         host.input.endpoints.insert(view_b, endpoint_b);
         host.input.endpoints.insert(view_c, endpoint_c);
+        host.install_test_tabs_with_ids(vec![(tab_a, ta), (tab_b, tb), (tab_c, tc)]);
         // Keep tab_c active while right-clicking tab_a.
+        host.activate_pane_sync(view_c);
         host.input.active_tab = Some(view_c);
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
-            state.splits.add_single_tab(tab_a, view_a, None);
-            state.splits.add_single_tab(tab_b, view_b, None);
-            state.splits.add_single_tab(tab_c, view_c, None);
-            state.tab_order = vec![tab_a, tab_b, tab_c];
-            state.tab_count = 3;
             state.last_presented_tab = Some(view_c);
         }
 
@@ -1132,44 +1110,47 @@ mod tab_drag_tests {
         // Right-clicking non-active tab_a opens after tab_a using tab_a's
         // launch settings.
         click_menu_new_tab(&mut host, 0);
-        let RenderEvent::SpawnNewTab {
-            launch: first_launch,
-            focus_request: first_request,
-            placement: first_placement,
-        } = events.try_recv().unwrap()
-        else {
-            panic!("expected a SpawnNewTab event for tab_a");
-        };
-        assert_eq!(first_placement, NewTabPlacement::After(tab_a));
+        let (first_launch, first_request, first_target) = host
+            .session
+            .tab_launches
+            .take_queued_launch()
+            .expect("expected a queued launch for tab_a");
+        assert_eq!(
+            first_target,
+            TabLaunchTarget::NewTab(NewTabPlacement::After(tab_a))
+        );
         assert_eq!(first_launch.umask, Some(0o011));
 
         // While the first launch is still pending, right-clicking tab_b queues
         // an open anchored after tab_b, and replays it with that placement when
         // the first tab opens.
         click_menu_new_tab(&mut host, 1);
-        assert!(events.try_recv().is_err());
+        assert!(host.session.tab_launches.take_queued_launch().is_none());
 
-        let (opened_endpoint, _pty_opened, _reader_opened) =
+        let (opened_endpoint, opened_pty, _reader_opened) =
             ready_echo_pty(ViewId(4), TestTerm::new_80x24().inner);
-        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
-            focus_request: first_request,
-            tab_id: ViewId(4),
-            endpoint: Box::new(opened_endpoint),
-            start_terminal: crate::session::PendingTerminalWorker::for_test(
-                crate::session::TestTerminalStart::Ready,
-            ),
-        }))
-        .unwrap();
+        let opened_tab = tab_from_pty(ViewId(4), &opened_endpoint, opened_pty, Default::default());
+        host.install_new_tab(
+            crate::session::Session {
+                tab: opened_tab,
+                endpoint: opened_endpoint,
+                start_terminal: crate::session::PendingTerminalWorker::for_test(
+                    crate::session::TestTerminalStart::Ready,
+                ),
+            },
+            first_request,
+            first_target,
+        );
 
-        let RenderEvent::SpawnNewTab {
-            launch: second_launch,
-            placement: second_placement,
-            ..
-        } = events.try_recv().unwrap()
-        else {
-            panic!("expected the queued SpawnNewTab event for tab_b");
-        };
-        assert_eq!(second_placement, NewTabPlacement::After(tab_b));
+        let (second_launch, _, second_target) = host
+            .session
+            .tab_launches
+            .take_queued_launch()
+            .expect("expected the queued launch for tab_b");
+        assert_eq!(
+            second_target,
+            TabLaunchTarget::NewTab(NewTabPlacement::After(tab_b))
+        );
         assert_eq!(second_launch.umask, Some(0o022));
     }
 
@@ -1196,47 +1177,36 @@ mod tab_drag_tests {
     #[test]
     fn dragging_the_last_tab_can_reorder_after_an_earlier_tab_exits() {
         let (mut host, _) = super::super::test_support::headless_host();
-        let (sender, events) = std::sync::mpsc::channel();
-        host.render.event_tx = sender;
         let first = TabId(1);
         let second = TabId(2);
         let dragged = TabId(3);
+        host.session.splits.add_single_tab(first, ViewId(1), None);
+        host.session.splits.add_single_tab(second, ViewId(2), None);
+        host.session.splits.add_single_tab(dragged, ViewId(3), None);
+        host.session.splits.remove_pane(ViewId(1));
+        host.sync_input_state();
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 10;
-            state.tab_order = vec![first, second, dragged];
             state.tab_drag = Some(TabDrag {
                 tab_id: dragged,
                 grab_offset: 8.0,
                 left: 200.0,
                 in_bar: true,
             });
-            state.tab_order.remove(0);
         }
         host.mouse.pos.0 = 8.0;
         update_tab_drag(&mut host, true);
         let state = host.render.input_state.lock();
         assert_eq!(state.tab_order, [dragged, second]);
         assert_eq!(state.tab_drag.unwrap().left_for(dragged), Some(0.0));
-        assert!(matches!(
-            events.try_recv(),
-            Ok(RenderEvent::ReorderTab {
-                tab_id,
-                destination: TabReorderDestination::Before(anchor),
-            }) if tab_id == dragged && anchor == second
-        ));
+        assert_eq!(host.session.splits.tab_ids(), [dragged, second]);
         drop(state);
 
         host.mouse.pos.0 = f64::from(host.metrics.window_size.0);
         update_tab_drag(&mut host, true);
         assert_eq!(host.render.input_state.lock().tab_order, [second, dragged]);
-        assert!(matches!(
-            events.try_recv(),
-            Ok(RenderEvent::ReorderTab {
-                tab_id,
-                destination: TabReorderDestination::After(anchor),
-            }) if tab_id == dragged && anchor == second
-        ));
+        assert_eq!(host.session.splits.tab_ids(), [second, dragged]);
     }
 }
 
@@ -1388,7 +1358,7 @@ mod tests {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready()
         };
-        let redraw = host.render.thread_handle.clone();
+        let redraw = host.session.host_wake.clone();
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size.1 = tab_bar + 24 * 16;
         // The main screen bottom-aligns its single rendered row.
@@ -1744,8 +1714,6 @@ mod tests {
     #[test]
     fn client_close_button_receives_click_at_top_edge() {
         let (mut host, _) = crate::window_host::test_support::headless_host();
-        let (tx, rx) = std::sync::mpsc::channel();
-        host.render.event_tx = tx;
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -1758,12 +1726,7 @@ mod tests {
 
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
 
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(RenderEvent::Action(
-                crate::window_host::RenderAction::CloseWindow
-            ))
-        ));
+        assert!(host.session.should_exit);
     }
 
     #[cfg(unix)]
@@ -2249,27 +2212,35 @@ mod tests {
             term.process(b"one\r\ntwo\r\nthree\x1b[?1003;1006h");
             ready_echo_pty(tab, term.inner)
         };
-        let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
-        let (second_endpoint, _second_pty, mut second_reader) = spawn(second);
+        let (first_endpoint, first_pty, mut first_reader) = spawn(first);
+        let (second_endpoint, second_pty, mut second_reader) = spawn(second);
+        let t1 = crate::renderer::test_support::tab_from_pty(
+            first,
+            &first_endpoint,
+            first_pty,
+            Default::default(),
+        );
+        let t2 = crate::renderer::test_support::tab_from_pty(
+            second,
+            &second_endpoint,
+            second_pty,
+            Default::default(),
+        );
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
+        host.session.config.gutter = false;
+        let cw = host.session.font_system.cell_width();
+        let ch = host.session.font_system.cell_height();
+        let tab_bar = renderer41::layout::tab_bar_height(ch);
+        host.metrics.window_size = (cw * 10, tab_bar + ch * 3);
+        host.install_test_tabs_with_ids(vec![(first_tab, t1), (second_tab, t2)]);
         host.input.active_tab = Some(first);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(first_tab, first, None);
-            state.splits.add_single_tab(second_tab, second, None);
-            state.tab_order = state.splits.tab_ids();
-            state.tab_count = 2;
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
-        let tab_bar = renderer41::layout::tab_bar_height(16);
-        host.metrics.window_size = (80, tab_bar + 48);
+        let y = f64::from(tab_bar + ch / 2);
 
-        handle_cursor_moved(&mut host, 10.0, f64::from(tab_bar + 8), false);
-        handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
+        handle_cursor_moved(&mut host, f64::from(cw + 2), y, false);
+        handle_cursor_moved(&mut host, f64::from(cw + 3), y, false);
         select_input_tab(&mut host, second_tab);
-        handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
+        handle_cursor_moved(&mut host, f64::from(cw + 3), y, false);
 
         for (tab, reader) in [(first, &mut first_reader), (second, &mut second_reader)] {
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -3312,8 +3283,6 @@ mod displayed_selection_tests {
         use terminal41::test_support::TestTerm;
 
         let (mut host, _) = super::super::test_support::headless_host();
-        let (tx, events) = std::sync::mpsc::channel();
-        host.render.event_tx = tx;
         let [left, right] = [ViewId(1), ViewId(2)];
         let tab_id = TabId(10);
 
@@ -3327,31 +3296,43 @@ mod displayed_selection_tests {
         }
         right_term.process(b"\x1b[?1000h\x1b[?1006h");
 
-        let (left_ep, _left_pty, _left_worker) =
+        let (left_ep, left_pty, left_worker) =
             super::super::test_support::test_running_pty(left, left_term.inner, "exec cat");
-        let (right_ep, _right_pty, mut right_reader) =
+        let (right_ep, right_pty, mut right_reader) =
             super::super::test_support::ready_echo_pty(right, right_term.inner);
+        let left_tab =
+            crate::renderer::test_support::tab_from_pty(left, &left_ep, left_pty, left_worker);
+        let right_tab = crate::renderer::test_support::tab_from_pty(
+            right,
+            &right_ep,
+            right_pty,
+            Default::default(),
+        );
         host.input.endpoints.insert(left, left_ep);
         host.input.endpoints.insert(right, right_ep);
-        host.input.active_tab = Some(left);
         host.metrics.window_size = (800, 400);
+        host.session.config.gutter = false;
+        host.session.tabs = vec![left_tab, right_tab];
+        host.session.splits.add_single_tab(tab_id, left, None);
+        assert!(
+            host.session
+                .splits
+                .split_pane(left, SplitAxis::Horizontal, right)
+        );
+        host.session.splits.focus_pane(left);
+        host.session.active_tab_id = left;
+        host.input.active_tab = Some(left);
+        host.sync_input_state();
 
         let bar_h = renderer41::layout::tab_bar_height(16);
         let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
         let constraints = crate::split_state::layout_constraints(8, 16, 0, 2);
-        let (divider_x, right_rect) = {
+        let divider_x = {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
             state.gutter_width = 0;
-            state.tab_count = 1;
             state.pane_divider_width = 2;
-            state.splits.add_single_tab(tab_id, left, None);
-            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
-            state.splits.focus_pane(left);
-            state.tab_order = vec![tab_id];
-            state.active_tab_bar_id = Some(tab_id);
-            state.visible_panes = vec![left, right];
             state.last_presented_tab = Some(left);
             state.active_split_layout =
                 state
@@ -3359,8 +3340,7 @@ mod displayed_selection_tests {
                     .layout_for_pane(left, content_rect, constraints);
             state.presented_split_layout = state.active_split_layout.clone();
             let div = state.active_split_layout.dividers[0];
-            let right_rect = state.active_split_layout.pane_rect(right).unwrap();
-            (f64::from(div.rect.x), right_rect)
+            f64::from(div.rect.x)
         };
 
         // Hovering the vertical divider sets the column-resize cursor.
@@ -3370,21 +3350,28 @@ mod displayed_selection_tests {
             Some(winit::window::CursorIcon::ColResize)
         );
 
-        // Dragging the divider emits SetDividerRatio and ends cleanly on
+        // Dragging the divider updates the split ratio and ends cleanly on
         // release.
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         assert!(host.mouse.divider_drag.is_some());
         handle_cursor_moved(&mut host, divider_x + 120.0, f64::from(bar_h + 40), false);
-        let dragged_ratio = events
-            .try_iter()
-            .find_map(|event| match event {
-                RenderEvent::SetDividerRatio { ratio, .. } => Some(ratio),
-                _ => None,
-            })
-            .expect("divider drag emits SetDividerRatio");
-        assert!(dragged_ratio > 0.6);
+        let dragged_x = host
+            .session
+            .splits
+            .layout_for_pane(left, content_rect, constraints)
+            .dividers[0]
+            .rect
+            .x;
+        assert!(f64::from(dragged_x) > divider_x + 80.0);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(host.mouse.divider_drag.is_none());
+
+        // Refresh presented split layout before clicking into the right pane.
+        let right_rect = {
+            let mut state = host.render.input_state.lock();
+            state.presented_split_layout = state.active_split_layout.clone();
+            state.presented_split_layout.pane_rect(right).unwrap()
+        };
 
         // Wheel over the unfocused `left` pane after focusing `right` scrolls
         // `left` without stealing keyboard focus from `right`.
@@ -3394,10 +3381,7 @@ mod displayed_selection_tests {
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert_eq!(host.input.active_tab, Some(right));
-        assert!(events.try_iter().any(|event| matches!(
-            event,
-            RenderEvent::FocusPane(id, _) if id == right
-        )));
+        assert_eq!(host.session.active_tab_id, right);
 
         // The click on `right` reported local pane coordinates (col 2, row 1),
         // not window-global coordinates offset by `right_rect.x`.
@@ -3452,6 +3436,8 @@ mod displayed_selection_tests {
         use terminal41::test_support::TestTerm;
 
         let (mut host, _) = super::super::test_support::headless_host();
+        host.session.tab_launches.pause_spawns = true;
+        host.session.config.gutter = false;
         let [left, right] = [ViewId(1), ViewId(2)];
         let tab_id = TabId(10);
 
@@ -3469,13 +3455,35 @@ mod displayed_selection_tests {
         let mut right_term = TestTerm::new(40, 20, 100, 16, 8);
         right_term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
 
-        let (left_ep, _left_pty, mut left_reader) =
+        let (left_ep, left_pty, mut left_reader) =
             super::super::test_support::ready_echo_pty(left, left_term.inner);
-        let (right_ep, _right_pty, mut right_reader) =
+        let (right_ep, right_pty, mut right_reader) =
             super::super::test_support::ready_echo_pty(right, right_term.inner);
+        let left_tab = crate::renderer::test_support::tab_from_pty(
+            left,
+            &left_ep,
+            left_pty,
+            Default::default(),
+        );
+        let right_tab = crate::renderer::test_support::tab_from_pty(
+            right,
+            &right_ep,
+            right_pty,
+            Default::default(),
+        );
         host.input.endpoints.insert(left, left_ep);
         host.input.endpoints.insert(right, right_ep);
         host.metrics.window_size = (800, 400);
+        host.session.tabs = vec![left_tab, right_tab];
+        host.session.splits.add_single_tab(tab_id, left, None);
+        assert!(
+            host.session
+                .splits
+                .split_pane(left, SplitAxis::Horizontal, right)
+        );
+        host.session.splits.focus_pane(right);
+        host.session.active_tab_id = right;
+        host.sync_input_state();
 
         let bar_h = renderer41::layout::tab_bar_height(16);
         let content_rect = view41::ViewRect::new(0, bar_h, 800, 400 - bar_h);
@@ -3485,14 +3493,7 @@ mod displayed_selection_tests {
             state.cell_width = 8;
             state.cell_height = 16;
             state.gutter_width = 0;
-            state.tab_count = 1;
             state.pane_divider_width = 2;
-            state.splits.add_single_tab(tab_id, left, None);
-            assert!(state.splits.split_pane(left, SplitAxis::Horizontal, right));
-            state.splits.focus_pane(right);
-            state.tab_order = vec![tab_id];
-            state.active_tab_bar_id = Some(tab_id);
-            state.visible_panes = vec![left, right];
             // Last presented frame was zoomed `left` (empty
             // presented_split_layout), while `active_split_layout` already
             // published unzoomed `[left, right]`.
@@ -3601,15 +3602,20 @@ mod displayed_selection_tests {
         // dragging the previous tab's presented divider.
         let other_pane = ViewId(3);
         let other_tab = TabId(20);
-        let (other_ep, _other_pty, _other_reader) =
+        let (other_ep, other_pty, _other_reader) =
             super::super::test_support::ready_echo_pty(other_pane, TestTerm::new_80x24().inner);
+        let other_session_tab = crate::renderer::test_support::tab_from_pty(
+            other_pane,
+            &other_ep,
+            other_pty,
+            Default::default(),
+        );
         host.input.endpoints.insert(other_pane, other_ep);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(other_tab, other_pane, None);
-            state.tab_order.push(other_tab);
-            state.tab_count = 2;
-        }
+        host.session.tabs.push(other_session_tab);
+        host.session
+            .splits
+            .add_single_tab(other_tab, other_pane, None);
+        host.sync_input_state();
         host.input.active_tab = Some(other_pane);
         handle_cursor_moved(&mut host, divider_x, f64::from(bar_h + 40), false);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);

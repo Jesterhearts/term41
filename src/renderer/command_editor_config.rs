@@ -1,12 +1,12 @@
 use config41::CommandEditorConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CommandEditorConfigSync {
+pub(crate) enum CommandEditorConfigSync {
     PreserveRuntimeEnabled,
     ApplyConfiguredEnabled,
 }
 
-pub(super) fn synced_command_editor_config(
+pub(crate) fn synced_command_editor_config(
     configured: &CommandEditorConfig,
     runtime: &CommandEditorConfig,
     sync: CommandEditorConfigSync,

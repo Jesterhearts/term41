@@ -12,18 +12,9 @@ use super::StartupState;
 use super::ToastView;
 use super::ViewId;
 use super::WindowHost;
-use crate::renderer::RenderEvent;
 
 pub(super) fn layout_snapshot(render: &RenderRuntime) -> super::geometry::LayoutMetrics {
     super::geometry::LayoutMetrics::from(&*render.input_state.lock())
-}
-
-pub(crate) fn send(
-    render: &RenderRuntime,
-    ev: RenderEvent,
-) {
-    let _ = render.event_tx.send(ev);
-    render.thread_handle.notify();
 }
 
 pub(crate) fn update_preedit(
@@ -89,7 +80,9 @@ impl WindowHost {
     ) {
         redraw_interaction(
             &self.input,
-            &self.render,
+            &self.session.host_wake,
+            #[cfg(feature = "hardware-accelerated")]
+            &self.gpu,
             &self.startup,
             self.window.as_ref(),
             snapshot_tab,
@@ -104,7 +97,7 @@ impl WindowHost {
         &self,
         snapshot_tab: Option<ViewId>,
     ) {
-        // Echo wakes the renderer when the terminal publishes it. Only local
+        // Echo wakes the presenter when the terminal publishes it. Only local
         // changes need a frame before then, including for keys with no echo.
         let removed_editor =
             remove_inactive_editors(&self.input, &mut self.render.input_state.lock());
@@ -113,7 +106,9 @@ impl WindowHost {
         }
         redraw_interaction(
             &self.input,
-            &self.render,
+            &self.session.host_wake,
+            #[cfg(feature = "hardware-accelerated")]
+            &self.gpu,
             &self.startup,
             self.window.as_ref(),
             snapshot_tab,
@@ -121,23 +116,9 @@ impl WindowHost {
     }
 
     pub(super) fn notify_interaction_changed(&self) {
-        notify_interaction_changed(
-            &self.input,
-            &self.render,
-            &self.startup,
-            self.window.as_ref(),
-        );
+        remove_inactive_editors(&self.input, &mut self.render.input_state.lock());
+        self.redraw_interaction(self.input.active_tab);
     }
-}
-
-pub(crate) fn notify_interaction_changed(
-    input: &InputRuntime,
-    render: &RenderRuntime,
-    startup: &StartupState,
-    window: Option<&Arc<Window>>,
-) {
-    remove_inactive_editors(input, &mut render.input_state.lock());
-    redraw_interaction(input, render, startup, window, input.active_tab);
 }
 
 pub(super) fn remove_inactive_editors(
@@ -157,7 +138,8 @@ pub(super) fn remove_inactive_editors(
 
 fn redraw_interaction(
     input: &InputRuntime,
-    render: &RenderRuntime,
+    host_wake: &term41::RenderWake,
+    #[cfg(feature = "hardware-accelerated")] gpu: &super::gpu::GpuState,
     startup: &StartupState,
     window: Option<&Arc<Window>>,
     snapshot_tab: Option<ViewId>,
@@ -165,7 +147,11 @@ fn redraw_interaction(
     if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
         target.terminal_thread.notify();
     }
-    render.thread_handle.notify();
+    #[cfg(feature = "hardware-accelerated")]
+    if gpu.notify() {
+        return;
+    }
+    host_wake.notify();
     if startup.presenter.is_some()
         && let Some(window) = window
     {
@@ -239,7 +225,9 @@ impl WindowHost {
         }
         if !matches!(scope, InteractionResetScope::CursorLeft) {
             super::selection::stop_selection_drag(&mut self.mouse);
-            self.mouse.divider_drag = None;
+            if self.mouse.divider_drag.take().is_some() {
+                self.flush_pending_divider_reconcile();
+            }
         }
         if !matches!(scope, InteractionResetScope::ModalOpen) {
             self.mouse.last_motion_position = None;

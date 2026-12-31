@@ -10,16 +10,14 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
 
 use super::tab_lifecycle::sync_window_visibility;
-use crate::renderer::RenderEvent;
 use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::interaction::layout_snapshot;
-use crate::window_host::interaction::send;
 use crate::window_host::interaction::update_hovered_tab_bar_button;
 
-pub(super) fn initial_window_dimensions(
+pub(in crate::window_host) fn initial_window_dimensions(
     dimensions: config41::WindowDimensions,
     cell_width: u32,
     cell_height: u32,
@@ -238,10 +236,41 @@ impl WindowHost {
         }
     }
 
+    pub(crate) fn queue_resize(
+        &mut self,
+        size: PhysicalSize<u32>,
+    ) {
+        if self
+            .metrics
+            .initial_size
+            .is_some_and(|initial| initial != size.into())
+        {
+            self.metrics.initial_size = None;
+        }
+        if self.metrics.window_size != size.into() {
+            // Invalidate modal consent immediately so an A -> B -> A resize
+            // burst before flush cannot accept a pre-resize frame.
+            crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
+            self.render
+                .input_state
+                .lock()
+                .invalidate_consent_presentations();
+        }
+        self.metrics.pending_resize = Some(size);
+    }
+
+    pub(crate) fn flush_pending_resize(&mut self) {
+        if let Some(size) = self.metrics.pending_resize.take() {
+            self.update_monitor_size(false);
+            self.handle_resize(size);
+        }
+    }
+
     pub(in crate::window_host) fn handle_resize(
         &mut self,
         size: PhysicalSize<u32>,
     ) {
+        self.metrics.pending_resize = None;
         if self
             .metrics
             .initial_size
@@ -259,7 +288,8 @@ impl WindowHost {
         }
         sync_window_visibility(self);
         update_hovered_tab_bar_button(&self.render, None);
-        if self.metrics.window_size != size.into() {
+        let size_changed = self.metrics.window_size != size.into();
+        if size_changed {
             self.startup.present_failures = 0;
             crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             self.render
@@ -271,13 +301,7 @@ impl WindowHost {
         let in_resize_border = crate::window_host::mouse::pointer_on_window_resize_border(self);
         self.render.input_state.lock().pointer_in_resize_border = in_resize_border;
         refresh_command_editor_view(self);
-        send(
-            &self.render,
-            RenderEvent::Resized {
-                width: size.width,
-                height: size.height,
-            },
-        );
+        self.handle_session_resize(size.width, size.height, size_changed);
     }
 }
 
@@ -297,7 +321,7 @@ pub(crate) fn request_window_grid_size(
     {
         // Refit the active split layout in case an in-flight DECSCPP mutated
         // the pane grid before split host-resize suppression took effect.
-        send(&host.render, RenderEvent::ReconcileActiveGrid);
+        host.reconcile_active_tab_grid();
         return;
     }
     let layout = layout_snapshot(&host.render);

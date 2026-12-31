@@ -576,17 +576,17 @@ mod destination_tests {
         };
 
         handle_mouse_wheel(&mut host, 0.5, 0.5, false);
-        assert_eq!(host.render.thread_handle.take_request(), Redraw::None);
+        assert_eq!(host.session.host_wake.take_request(), Redraw::None);
         assert!(!took_snapshot_wake());
         assert_eq!(viewport_offset(&host, tab), 0);
 
         handle_mouse_wheel(&mut host, 0.5, 0.0, false);
-        assert_eq!(host.render.thread_handle.take_request(), Redraw::Immediate);
+        assert_eq!(host.session.host_wake.take_request(), Redraw::Immediate);
         assert!(took_snapshot_wake());
         assert_eq!(viewport_offset(&host, tab), 0);
 
         handle_mouse_wheel(&mut host, 0.0, 0.5, false);
-        assert_eq!(host.render.thread_handle.take_request(), Redraw::Immediate);
+        assert_eq!(host.session.host_wake.take_request(), Redraw::Immediate);
         assert!(took_snapshot_wake());
         assert_eq!(viewport_offset(&host, tab), 1);
     }
@@ -1004,20 +1004,33 @@ mod destination_tests {
         let second_tab = crate::window_host::TabId(20);
         let first = ViewId(1);
         let second = ViewId(2);
-        let (first_endpoint, _first_pty, _first_reader) =
+        let (first_endpoint, first_pty, _first_reader) =
             test_pty(first, scrollback().inner, "exec cat");
-        let (second_endpoint, _second_pty, _second_reader) =
+        let (second_endpoint, second_pty, _second_reader) =
             test_pty(second, scrollback().inner, "exec cat");
+        let t1 = crate::renderer::test_support::tab_from_pty(
+            first,
+            &first_endpoint,
+            first_pty,
+            Default::default(),
+        );
+        let t2 = crate::renderer::test_support::tab_from_pty(
+            second,
+            &second_endpoint,
+            second_pty,
+            Default::default(),
+        );
         host.input.endpoints.insert(first, first_endpoint);
         host.input.endpoints.insert(second, second_endpoint);
+        host.session.config.gutter = false;
+        let cw = host.session.font_system.cell_width();
+        let ch = host.session.font_system.cell_height();
+        let tab_bar = renderer41::layout::tab_bar_height(ch);
+        host.metrics.window_size = (cw * 10, tab_bar + ch * 3);
+        host.install_test_tabs_with_ids(vec![(first_tab, t1), (second_tab, t2)]);
         host.input.active_tab = Some(first);
-        {
-            let mut state = host.render.input_state.lock();
-            state.splits.add_single_tab(first_tab, first, None);
-            state.splits.add_single_tab(second_tab, second, None);
-            state.tab_order = vec![first_tab, second_tab];
-            state.tab_count = 2;
-        }
+        let terminal_y = f64::from(tab_bar + ch);
+        host.mouse.pos = (12.0, terminal_y);
         let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 0.5, false);
 
         half_line_up(&mut host);
@@ -1028,7 +1041,7 @@ mod destination_tests {
 
         host.mouse.pos.1 = 2.0;
         half_line_up(&mut host);
-        host.mouse.pos.1 = 40.0;
+        host.mouse.pos.1 = terminal_y;
         half_line_up(&mut host);
         assert_eq!(viewport_offset(&host, second), 0);
         half_line_up(&mut host);

@@ -1,8 +1,11 @@
 use std::borrow::Cow;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use parking_lot::Mutex;
 use terminal41::TerminalOutputEnd;
@@ -11,10 +14,21 @@ use terminal41::selection::CapturedSelection;
 use view41::ViewId;
 
 use super::effects::PendingPermissions;
-use crate::app_events::WindowProxy;
 use crate::output_recording::RecorderControl;
-use crate::window_host::SoftwareRendererUpdate;
-use crate::window_host::WindowMessage;
+
+/// Monotonic identity of the presenter instance currently allowed to commit
+/// terminal frames onto a [`SessionRoute`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresenterId(NonZeroU64);
+
+static NEXT_PRESENTER_ID: AtomicU64 = AtomicU64::new(1);
+
+impl PresenterId {
+    pub(crate) fn next() -> Self {
+        let id = NEXT_PRESENTER_ID.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(id).expect("presenter id counter wrapped"))
+    }
+}
 
 /// The terminal and child watcher outlive changes in render ownership.
 pub(crate) struct SessionRoute {
@@ -64,6 +78,7 @@ impl ActiveMetadata {
 
 #[derive(Default)]
 struct PresentationState {
+    owner: Option<PresenterId>,
     // The last complete scene survives surface replacement and tab moves.
     scene: Option<PresentedTerminalScene>,
     selection: Option<Arc<CapturedSelection>>,
@@ -94,7 +109,6 @@ impl SessionRoute {
             view: Mutex::new(SessionView {
                 host_wake,
                 gpu_wake: None,
-                startup_redraw: None,
             }),
             snapshot_watch: Mutex::default(),
             presentation: Mutex::default(),
@@ -109,13 +123,6 @@ impl SessionRoute {
 
     pub(crate) fn presented_scene(&self) -> Option<PresentedTerminalScene> {
         self.presentation.lock().scene.clone()
-    }
-
-    pub(crate) fn set_startup_redraw(
-        &self,
-        proxy: Option<WindowProxy>,
-    ) {
-        self.view.lock().startup_redraw = proxy;
     }
 
     pub(crate) fn captured_selection(&self) -> Option<Arc<CapturedSelection>> {
@@ -159,8 +166,21 @@ impl SessionRoute {
             scene,
             selection,
             completion_popup,
+            ..
         } = &mut *presentation;
         update(scene.as_ref(), selection, *completion_popup)
+    }
+
+    pub(crate) fn set_presenter_owner(
+        &self,
+        owner: Option<PresenterId>,
+    ) {
+        self.presentation.lock().owner = owner;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn presenter_owner(&self) -> Option<PresenterId> {
+        self.presentation.lock().owner
     }
 
     #[cfg(test)]
@@ -177,6 +197,20 @@ impl SessionRoute {
         recorder.finish_session(end);
         let _ = self.output_end.set(end);
         self.view.lock().host_wake.notify();
+    }
+
+    pub(crate) fn set_view(
+        &self,
+        view: SessionView,
+        snapshots: &Mutex<terminal41::TermSnapshotOutput>,
+    ) {
+        let mut watch = self.snapshot_watch.lock();
+        let mut current = self.view.lock();
+        let entering_gpu = current.gpu_wake.is_none() && view.gpu_wake.is_some();
+        *current = view;
+        if entering_gpu && let SnapshotWatch::Foreground(metadata) = &mut *watch {
+            *metadata = ActiveMetadata::from_snapshot(snapshots.lock().read());
+        }
     }
 
     pub(crate) fn set_snapshot_foreground(
@@ -208,7 +242,7 @@ impl SessionRoute {
         let mut watch = self.snapshot_watch.lock();
         let view = self.view.lock();
         match (&mut *watch, &view.gpu_wake) {
-            (SnapshotWatch::Background(previous), _) if view.startup_redraw.is_none() => {
+            (SnapshotWatch::Background(previous), _) => {
                 let mut output = snapshots.lock();
                 let snapshot = output.read();
                 if previous.title == snapshot.current_title
@@ -235,7 +269,7 @@ impl SessionRoute {
                 }
                 gpu.notify_snapshot();
             }
-            _ => {
+            (SnapshotWatch::Foreground(_), None) => {
                 notify_snapshot_ready(&view);
             }
         }
@@ -246,14 +280,6 @@ impl SessionRoute {
         &self,
         scene: PresentedTerminalScene,
     ) {
-        self.commit_presentation_with_completion_popup(scene, None);
-    }
-
-    pub(crate) fn commit_presentation_with_completion_popup(
-        &self,
-        scene: PresentedTerminalScene,
-        completion_popup: Option<(f32, f32, f32, f32)>,
-    ) {
         let mut presentation = self.presentation.lock();
         if presentation
             .selection
@@ -263,14 +289,42 @@ impl SessionRoute {
             presentation.selection.take();
         }
         presentation.scene = Some(scene);
-        presentation.completion_popup = completion_popup;
+        presentation.completion_popup = None;
     }
 
-    pub(crate) fn set_completion_popup(
+    pub(crate) fn commit_presentation_if_owner(
         &self,
+        owner: PresenterId,
+        scene: PresentedTerminalScene,
         completion_popup: Option<(f32, f32, f32, f32)>,
-    ) {
-        self.presentation.lock().completion_popup = completion_popup;
+    ) -> bool {
+        let mut presentation = self.presentation.lock();
+        if presentation.owner != Some(owner) {
+            return false;
+        }
+        if presentation
+            .selection
+            .as_ref()
+            .is_some_and(|selected| !selected.matches_scene(&scene.snapshot))
+        {
+            presentation.selection.take();
+        }
+        presentation.scene = Some(scene);
+        presentation.completion_popup = completion_popup;
+        true
+    }
+
+    pub(crate) fn set_completion_popup_if_owner(
+        &self,
+        owner: PresenterId,
+        completion_popup: Option<(f32, f32, f32, f32)>,
+    ) -> bool {
+        let mut presentation = self.presentation.lock();
+        if presentation.owner != Some(owner) {
+            return false;
+        }
+        presentation.completion_popup = completion_popup;
+        true
     }
 }
 
@@ -392,7 +446,6 @@ pub(crate) struct SessionView {
     /// Direct thread-unpark wake for an active GPU presenter. When `None`,
     /// snapshot redraws wake `host_wake` instead.
     pub(crate) gpu_wake: Option<Arc<term41::RenderWake>>,
-    pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
 pub(crate) struct TabHeader {
@@ -410,11 +463,6 @@ impl TabHeader {
 }
 
 pub(crate) fn notify_snapshot_ready(view: &SessionView) {
-    if let Some(proxy) = &view.startup_redraw {
-        proxy.send_event(WindowMessage::Software(
-            SoftwareRendererUpdate::RequestRedraw,
-        ));
-    }
     if let Some(gpu) = &view.gpu_wake {
         gpu.notify_snapshot();
     } else {

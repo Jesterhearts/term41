@@ -542,7 +542,7 @@ mod tests {
         history.load = HistoryDeletionLoad::Stale;
         host.modals.history_deletion.open(history);
         publish_history_deletion(&mut host);
-        host.render.thread_handle.take_redraw();
+        host.session.host_wake.take_redraw();
 
         refresh_history_deletion(&mut host);
         assert!(matches!(
@@ -552,7 +552,7 @@ mod tests {
                 .map(|history| history.load),
             Some(HistoryDeletionLoad::Pending(_))
         ));
-        assert!(host.render.thread_handle.take_redraw());
+        assert!(host.session.host_wake.take_redraw());
         host.command.history_writer.drain_and_join_for_test();
     }
 

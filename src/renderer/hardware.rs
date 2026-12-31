@@ -1,16 +1,19 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+#[cfg(all(test, unix))]
 use std::sync::mpsc;
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
 use config41::ColorPalette;
 use config41::Config;
 use config41::CursorStyle;
+use config41::PowerPreference;
+use config41::VSync;
 use parking_lot::Mutex;
 use renderer_hw41::AcquiredFrame;
 use renderer_hw41::PreparedRenderer;
@@ -32,10 +35,6 @@ use view41::ViewRect;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
-use super::FrameTarget;
-use super::RenderHost;
-use super::SessionState;
-use super::apply_render_updates;
 #[cfg(all(test, unix))]
 use super::frame_prep::FrameRowPitch;
 use super::frame_prep::PaneFrameSource;
@@ -51,25 +50,18 @@ use super::frame_prep::empty_window_snapshot;
 use super::frame_prep::prepare_terminal_frame;
 use super::frame_prep::prepare_window_frame;
 use super::pasted_background::PreparedWallpaperPaste;
-use super::pasted_background::ResolvedBackground;
-use super::pasted_background::effective_background;
-use super::run_session_tick;
+use super::script_status::ScriptDisplay;
 use super::startup_background;
 #[cfg(all(test, unix))]
 use super::tab_presentation::PresentedTabBar;
 #[cfg(all(test, unix))]
 use super::test_support;
-use super::wait_for_work;
 use crate::app_events::WindowProxy;
-use crate::scripting::StatusText;
 use crate::session::SessionRoute;
+use crate::session::Tab;
 use crate::split_state::TabSplits;
 use crate::split_state::layout_constraints;
-use crate::tab_transfer::Tab;
 use crate::window_host::InputState;
-use crate::window_host::SoftwareRendererUpdate;
-#[cfg(feature = "hardware-accelerated")]
-use crate::window_host::SurfaceMessage;
 use crate::window_host::ViewId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]
@@ -87,27 +79,30 @@ pub(crate) struct PaneRenderHandle {
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal_thread: Weak<TerminalThread>,
     pub(crate) route: Arc<SessionRoute>,
+    pub(crate) presentation_owner: crate::session::PresenterId,
 }
 
 impl PaneRenderHandle {
-    fn from_tab(tab: &Tab) -> Self {
+    pub(crate) fn from_tab(tab: &Tab) -> Self {
         Self {
             id: tab.id,
             terminal: tab.terminal.clone(),
             snapshot_output: tab.snapshot_output.clone(),
             terminal_thread: Arc::downgrade(&tab.terminal_thread),
             route: tab.route.clone(),
+            presentation_owner: tab.presentation_owner,
         }
     }
 }
 
-/// Authoritative scene snapshot pushed from the session owner to the GPU
-/// presenter whenever tabs, splits, focus, or render config change.
+/// Authoritative scene snapshot pushed from `WindowHost` to `GpuPresenter`
+/// whenever tabs, splits, focus, script display, or render config change.
 #[derive(Clone)]
 pub(crate) struct GpuSceneState {
     pub(crate) panes: Vec<PaneRenderHandle>,
     pub(crate) splits: TabSplits,
     pub(crate) active_pane_id: ViewId,
+    pub(crate) script: ScriptDisplay,
     pub(crate) gutter: bool,
     pub(crate) divider_width: u32,
     pub(crate) inactive_dim: f32,
@@ -117,14 +112,18 @@ pub(crate) struct GpuSceneState {
 }
 
 impl GpuSceneState {
-    fn from_config(
-        config: &Config,
+    pub(crate) fn from_parts(
+        tabs: &[Tab],
+        splits: &TabSplits,
         active_pane_id: ViewId,
+        config: &Config,
+        script: ScriptDisplay,
     ) -> Self {
         Self {
-            panes: Vec::new(),
-            splits: TabSplits::default(),
+            panes: tabs.iter().map(PaneRenderHandle::from_tab).collect(),
+            splits: splits.clone(),
             active_pane_id,
+            script,
             gutter: config.gutter,
             divider_width: config.panes.divider_width,
             inactive_dim: config.panes.inactive_dim,
@@ -134,42 +133,18 @@ impl GpuSceneState {
         }
     }
 
-    pub(super) fn from_session(session: &SessionState) -> Self {
-        Self {
-            panes: session
-                .tabs
-                .iter()
-                .map(PaneRenderHandle::from_tab)
-                .collect(),
-            splits: session.splits.clone(),
-            active_pane_id: session.active_tab_id,
-            gutter: session.config.gutter,
-            divider_width: session.config.panes.divider_width,
-            inactive_dim: session.config.panes.inactive_dim,
-            new_tab_text: session.config.new_tab_text.clone(),
-            palette: session.config.palette.clone(),
-            cursor_style: session.config.cursor_style,
-        }
-    }
-
-    fn matches_session(
-        &self,
-        session: &SessionState,
-    ) -> bool {
-        self.active_pane_id == session.active_tab_id
-            && self.gutter == session.config.gutter
-            && self.divider_width == session.config.panes.divider_width
-            && self.inactive_dim.to_bits() == session.config.panes.inactive_dim.to_bits()
-            && self.new_tab_text == session.config.new_tab_text
-            && self.cursor_style == session.config.cursor_style
-            && self.palette == session.config.palette
-            && self.splits == session.splits
-            && self.panes.len() == session.tabs.len()
-            && self
-                .panes
-                .iter()
-                .zip(&session.tabs)
-                .all(|(pane, tab)| pane.id == tab.id && Arc::ptr_eq(&pane.route, &tab.route))
+    #[cfg(test)]
+    fn from_config(
+        config: &Config,
+        active_pane_id: ViewId,
+    ) -> Self {
+        Self::from_parts(
+            &[],
+            &TabSplits::default(),
+            active_pane_id,
+            config,
+            ScriptDisplay::default(),
+        )
     }
 
     fn active_pane(&self) -> Option<&PaneRenderHandle> {
@@ -219,12 +194,13 @@ impl GpuSceneState {
     }
 }
 
-/// Active-tab script title and status text sent to the GPU presenter.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct ScriptDisplay {
-    pub(crate) title: Option<String>,
-    pub(crate) status: Option<StatusText>,
-    pub(crate) generation: u64,
+/// Distinguishes ordinary background updates from clear broadcasts so the GPU
+/// presenter never lets a stale cache read or stale clear overwrite a newer
+/// committed wallpaper paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundUpdateKind {
+    Resolved { pasted_generation: Option<u64> },
+    Clear { clear_generation: u64 },
 }
 
 /// Commands accepted by the pure GPU presenter. Dropping the sender signals
@@ -236,11 +212,11 @@ pub(crate) enum RenderCommand {
     },
     SyncScene(Box<GpuSceneState>),
     SetFonts(Box<font41::FontSystem>),
-    SetScriptOutput(ScriptDisplay),
     SetBackground {
         path: Option<PathBuf>,
         opacity: f32,
         replace: bool,
+        kind: BackgroundUpdateKind,
     },
     CommitWallpaperPaste {
         paste: PreparedWallpaperPaste,
@@ -253,152 +229,149 @@ pub(crate) enum RenderCommand {
 }
 
 #[derive(Default)]
-pub(super) struct CommandDrain {
-    pub(super) disconnected: bool,
-    pub(super) changed: bool,
-    pub(super) wallpaper_paste_results: Vec<std::io::Result<Option<u64>>>,
+struct CommandDrain {
+    disconnected: bool,
+    changed: bool,
+}
+
+/// Shared command queue between the UI thread and a `GpuPresenter` thread.
+/// Closing atomically rejects future sends and returns unprocessed commands so
+/// `GpuLost` fallback never drops an in-flight wallpaper paste.
+pub(crate) struct GpuCommandQueue {
+    commands: Mutex<Option<VecDeque<RenderCommand>>>,
+}
+
+impl GpuCommandQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            commands: Mutex::new(Some(VecDeque::new())),
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        command: RenderCommand,
+    ) -> Result<(), RenderCommand> {
+        let mut guard = self.commands.lock();
+        let Some(queue) = guard.as_mut() else {
+            return Err(command);
+        };
+        // Replace superseded state snapshots and idempotent signals before
+        // enqueueing so a busy GPU cannot accumulate an unbounded backlog or
+        // retain handles to closed tabs, while preserving side-effect order
+        // for background and wallpaper paste commands.
+        let superseded = match &command {
+            RenderCommand::Resize { .. } => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::Resize { .. })),
+            RenderCommand::SyncScene(_) => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::SyncScene(_))),
+            RenderCommand::SetFonts(_) => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::SetFonts(_))),
+            RenderCommand::SetShaders(_) => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::SetShaders(_))),
+            RenderCommand::Bell => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::Bell)),
+            RenderCommand::InvalidateFrame => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::InvalidateFrame)),
+            RenderCommand::InvalidateImeCursorArea => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::InvalidateImeCursorArea)),
+            RenderCommand::CommitWallpaperPaste { .. } => queue
+                .iter()
+                .position(|queued| matches!(queued, RenderCommand::CommitWallpaperPaste { .. })),
+            RenderCommand::SetBackground { .. } => None,
+        }
+        .and_then(|index| queue.remove(index));
+        queue.push_back(command);
+        drop(guard);
+        if let Some(RenderCommand::CommitWallpaperPaste { paste, .. }) = superseded {
+            crate::renderer::pasted_background::discard_wallpaper_paste_off_ui_thread(paste);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain(&self) -> Option<VecDeque<RenderCommand>> {
+        self.commands.lock().as_mut().map(std::mem::take)
+    }
+
+    pub(crate) fn close_and_drain(&self) -> VecDeque<RenderCommand> {
+        self.commands.lock().take().unwrap_or_default()
+    }
+}
+
+fn take_latest_wallpaper_paste(
+    commands: VecDeque<RenderCommand>
+) -> Option<Box<PreparedWallpaperPaste>> {
+    let mut latest = None;
+    for command in commands {
+        if let RenderCommand::CommitWallpaperPaste { paste, .. } = command {
+            latest = Some(Box::new(paste));
+        }
+    }
+    latest
+}
+
+pub(crate) fn discard_queued_pastes_off_ui_thread(commands: VecDeque<RenderCommand>) {
+    let pastes: Vec<PreparedWallpaperPaste> = commands
+        .into_iter()
+        .filter_map(|command| match command {
+            RenderCommand::CommitWallpaperPaste { paste, .. } => Some(paste),
+            _ => None,
+        })
+        .collect();
+    if !pastes.is_empty() {
+        let _ = runtime41::spawn_blocking(move || drop(pastes));
+    }
+}
+
+pub(crate) struct GpuPresenterInit {
+    pub(crate) prepared: PreparedRenderer,
+    #[cfg(target_os = "macos")]
+    pub(crate) surface: renderer_hw41::PreparedSurface,
+    pub(crate) window: Arc<Window>,
+    pub(crate) scene: GpuSceneState,
+    pub(crate) font_system: font41::FontSystem,
+    pub(crate) input_state: Arc<Mutex<InputState>>,
+    pub(crate) proxy: WindowProxy,
+    pub(crate) wake: Arc<term41::RenderWake>,
+    pub(crate) commands: Arc<GpuCommandQueue>,
+    pub(crate) start_time: Instant,
+    pub(crate) app_started: Instant,
+    pub(crate) opacity: f32,
+    pub(crate) gutter: bool,
+    pub(crate) vsync: VSync,
+    pub(crate) background_path: Option<PathBuf>,
+    pub(crate) background_generation: Option<u64>,
+    pub(crate) background_opacity: f32,
+    pub(crate) startup_background: Option<startup_background::StartupBackground>,
+    pub(crate) shaders: Vec<config41::ShaderSource>,
 }
 
 /// Pure GPU presenter state. Consumes `RenderCommand`s, terminal snapshots,
 /// and shared overlay presentation state without accessing session logic.
-pub(super) struct GpuPresenter {
-    pub(super) renderer: Option<Renderer>,
+pub(crate) struct GpuPresenter {
+    renderer: Option<Renderer>,
     scene: GpuSceneState,
     font_system: Option<font41::FontSystem>,
-    script: ScriptDisplay,
     input_state: Arc<Mutex<InputState>>,
     proxy: WindowProxy,
     wake: Arc<term41::RenderWake>,
     pending_tab: Option<PendingWindowFrame>,
-    pub(super) last_rendered_tab_id: Option<ViewId>,
+    last_rendered_tab_id: Option<ViewId>,
     // Whether the last presented scene freezes focused terminal contents.
-    pub(super) terminal_area_suspended: bool,
+    terminal_area_suspended: bool,
     all_panes_suspended: bool,
     tab_spark_visible: bool,
     last_visible_images: Arc<[VisibleImage]>,
     ime_cursor: renderer_sw41::ImeCursorTracker,
+    pasted_background: Option<(u64, PathBuf)>,
     launch_presented: bool,
-}
-
-pub(super) struct HardwareDriver {
-    pub(super) presenter: GpuPresenter,
-    cmd_tx: mpsc::Sender<RenderCommand>,
-    cmd_rx: mpsc::Receiver<RenderCommand>,
-}
-
-impl HardwareDriver {
-    pub(super) fn new(
-        scene: GpuSceneState,
-        input_state: Arc<Mutex<InputState>>,
-        proxy: WindowProxy,
-        wake: Arc<term41::RenderWake>,
-    ) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        Self {
-            presenter: GpuPresenter::new(scene, input_state, proxy, wake),
-            cmd_tx,
-            cmd_rx,
-        }
-    }
-
-    pub(super) fn from_session(session: &SessionState) -> Self {
-        Self::new(
-            GpuSceneState::from_config(&session.config, session.active_tab_id),
-            session.input_state.clone(),
-            session.proxy.clone(),
-            session.render_thread_handle.clone(),
-        )
-    }
-
-    pub(super) fn send(
-        &self,
-        command: RenderCommand,
-    ) {
-        let _ = self.cmd_tx.send(command);
-    }
-
-    pub(super) fn drain_and_apply(
-        &mut self,
-        session: &mut SessionState,
-    ) -> CommandDrain {
-        let mut drain = self.presenter.drain_commands(&self.cmd_rx);
-        for result in drain.wallpaper_paste_results.drain(..) {
-            match result {
-                Ok(Some(generation)) => session.pasted_background_generation = Some(generation),
-                Ok(None) => {}
-                Err(error) => {
-                    warn!("paste-as-background: {error}");
-                    session.fire_ui_bell();
-                }
-            }
-        }
-        drain
-    }
-
-    fn sync_from_session(
-        &mut self,
-        session: &mut SessionState,
-    ) -> CommandDrain {
-        // Drain queued commands first so scene and font updates already sent by
-        // `apply_render_updates` are not duplicated below.
-        let mut drain = self.drain_and_apply(session);
-        let mut queued = false;
-        if !self.presenter.scene.matches_session(session) {
-            self.send(RenderCommand::SyncScene(Box::new(
-                GpuSceneState::from_session(session),
-            )));
-            queued = true;
-        }
-        if self
-            .presenter
-            .font_system
-            .as_ref()
-            .map(font41::FontSystem::font_generation)
-            != Some(session.font_system.font_generation())
-        {
-            self.send(RenderCommand::SetFonts(Box::new(
-                session.font_system.fork(),
-            )));
-            queued = true;
-        }
-        if queued {
-            let synced = self.drain_and_apply(session);
-            drain.disconnected |= synced.disconnected;
-            drain.changed |= synced.changed;
-        }
-        drain
-    }
-
-    fn sync_active_script(
-        &mut self,
-        session: &mut SessionState,
-        snapshot: &terminal41::TermSnapshot,
-    ) {
-        let Some(active_idx) = session
-            .tabs
-            .iter()
-            .position(|tab| tab.id == session.active_tab_id)
-        else {
-            return;
-        };
-        let tab_position = session.active_tab_position(active_idx);
-        let output = session.script_presentation.sync_active_tab_script(
-            active_idx,
-            &session.tabs,
-            tab_position,
-            snapshot,
-            &session.proxy,
-        );
-        let display = ScriptDisplay {
-            title: output.title,
-            status: output.status_text,
-            generation: session.script_presentation.status_generation(),
-        };
-        if self.presenter.script != display {
-            self.send(RenderCommand::SetScriptOutput(display));
-            self.drain_and_apply(session);
-        }
-    }
 }
 
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
@@ -415,174 +388,134 @@ fn acquire_with_background(renderer: &mut Renderer) -> Option<(AcquiredFrame, Du
 
 static GPU_PREPARATION_WORKERS: runtime41::BoundedSlots = runtime41::BoundedSlots::new(8);
 
-struct GpuPreparationWorker {
-    slot: Option<runtime41::SlotPermit<'static>>,
-    waiter: Thread,
-}
-
-impl Drop for GpuPreparationWorker {
-    fn drop(&mut self) {
-        drop(self.slot.take());
-        self.waiter.unpark();
-    }
-}
-
-fn start_gpu_preparation<T: Send + 'static>(
-    prepare: impl FnOnce() -> Option<T> + Send + 'static
-) -> std::io::Result<mpsc::Receiver<Option<T>>> {
+/// Prepare a `SharedGpu` / `PreparedRenderer` off the UI thread and report the
+/// result back to `proxy` as `WindowMessage::GpuPrepared`.
+pub(crate) fn spawn_gpu_preparation(
+    display: OwnedDisplayHandle,
+    power_preference: PowerPreference,
+    proxy: WindowProxy,
+) -> std::io::Result<()> {
     let slot = GPU_PREPARATION_WORKERS
         .try_acquire()
         .ok_or_else(|| std::io::Error::other("too many GPU preparations are still running"))?;
-    let worker = GpuPreparationWorker {
-        slot: Some(slot),
-        waiter: std::thread::current(),
-    };
-    let (finished, result) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("gpu-prepare".into())
         .spawn(move || {
-            let _worker = worker;
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare)).unwrap_or(None);
-            let _ = finished.send(result);
+            let _slot = slot;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                tracing::debug_span!("prepare_renderer")
+                    .in_scope(|| Renderer::prepare(display, power_preference))
+            }))
+            .unwrap_or(None);
+            proxy.send_event(WindowMessage::GpuPrepared(result.map(Box::new)));
         })?;
-    Ok(result)
+    Ok(())
 }
 
-impl RenderHost {
-    pub(super) fn run_hardware_loop(
-        &mut self,
-        window: Arc<Window>,
-        display: OwnedDisplayHandle,
-        startup_release_rx: mpsc::Receiver<Vec<Tab>>,
-        start_time: Instant,
-        app_started: Instant,
-        background: Option<startup_background::StartupBackground>,
-    ) -> Result<(), &'static str> {
-        let power_preference = self.session.config.power_preference;
-        let prepared = self.prepare_gpu(&startup_release_rx, move || {
-            tracing::debug_span!("prepare_renderer")
-                .in_scope(|| Renderer::prepare(display, power_preference))
-        });
-        if self.session.should_exit {
-            return Ok(());
-        }
-        let Some(prepared) = prepared else {
-            drop(background);
-            self.hardware.presenter.release_resources();
-            error!("gpu: initialization failed; continuing with software rendering");
-            if !self.session.config.shaders.is_empty() {
-                warn!(
-                    "shaders require hardware acceleration; ignoring configured shaders in \
-                     software rendering"
-                );
-            }
-            self.session
-                .proxy
-                .send_event(WindowMessage::Software(SoftwareRendererUpdate::Use));
-            self.run_software_frames();
-            return Ok(());
-        };
-
-        let (renderer, generation) = match GpuPresenter::initialize(
+impl GpuPresenter {
+    pub(crate) fn run(init: GpuPresenterInit) {
+        let GpuPresenterInit {
             prepared,
-            &window,
-            &self.session.config,
-            &self.session.proxy,
-            &self.session.render_thread_handle,
-            app_started,
-            background,
-        ) {
-            Ok(initialized) => initialized,
-            Err(HardwareStartupFailure::WindowClosed) => return Ok(()),
             #[cfg(target_os = "macos")]
-            Err(HardwareStartupFailure::KeepSoftware) => {
-                self.hardware.presenter.release_resources();
-                self.session
-                    .proxy
-                    .send_event(WindowMessage::Software(SoftwareRendererUpdate::Use));
-                self.run_software_frames();
-                return Ok(());
-            }
-            Err(HardwareStartupFailure::RestoreSoftware) => {
-                self.restore_software_renderer();
-                return Ok(());
+            surface,
+            window,
+            scene,
+            font_system,
+            input_state,
+            proxy,
+            wake,
+            commands,
+            start_time,
+            app_started,
+            opacity,
+            gutter,
+            vsync,
+            background_path,
+            background_generation,
+            background_opacity,
+            startup_background,
+            shaders,
+        } = init;
+        let _ = wake.set(std::thread::current());
+        prepared.subscribe_device_loss(wake.thread_handle());
+        let mut renderer = match tracing::debug_span!("create_renderer").in_scope(|| {
+            #[cfg(not(target_os = "macos"))]
+            let surface = prepared.surface_factory().create(window.clone())?;
+            Renderer::from_prepared(
+                prepared,
+                surface,
+                window.inner_size(),
+                opacity,
+                gutter,
+                vsync,
+                app_started,
+            )
+        }) {
+            Some(renderer) => renderer,
+            None => {
+                let unprocessed_paste = take_latest_wallpaper_paste(commands.close_and_drain());
+                proxy.send_event(WindowMessage::GpuLost(unprocessed_paste));
+                return;
             }
         };
-        self.software.background_load = None;
-        self.hardware.presenter.renderer = Some(renderer);
-        self.session.pasted_background_generation = generation;
-        self.hardware.sync_from_session(&mut self.session);
-        if !self
-            .hardware
-            .run_frames(&mut self.session, &window, start_time)
+        if let Some(background) = startup_background
+            .filter(|bg| bg.matches(background_path.as_deref()) && bg.playback.is_usable())
         {
-            self.restore_software_renderer();
-        }
-        Ok(())
-    }
-
-    fn restore_software_renderer(&mut self) {
-        warn!("GPU surface or device unavailable; continuing with software rendering");
-        if !self.session.config.shaders.is_empty() {
-            warn!(
-                "shaders require hardware acceleration; ignoring configured shaders in software \
-                 rendering"
+            renderer.set_startup_background(
+                background.path,
+                background_opacity,
+                background.playback,
+                background.preview,
             );
+        } else {
+            renderer.set_background(background_path.as_deref(), background_opacity);
         }
-        self.hardware.presenter.release_resources();
-        self.session
-            .proxy
-            .send_event(WindowMessage::Software(SoftwareRendererUpdate::Restore(
-                Box::new(self.session.font_system.fork()),
-            )));
-        self.run_software_frames();
+        let shader_warnings = renderer.set_shaders(&shaders);
+        if let Some(first) = shader_warnings.first() {
+            proxy.send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
+        }
+
+        let mut presenter = Self::new(scene, input_state, proxy.clone(), wake);
+        presenter.font_system = Some(font_system);
+        presenter.pasted_background = background_generation.zip(background_path);
+        presenter.renderer = Some(renderer);
+        let kept_surface = presenter.run_loop(&window, &commands, start_time);
+        presenter.release_resources();
+        if !kept_surface {
+            let unprocessed_paste = take_latest_wallpaper_paste(commands.close_and_drain());
+            proxy.send_event(WindowMessage::GpuLost(unprocessed_paste));
+        }
     }
 
-    pub(super) fn prepare_gpu<T: Send + 'static>(
-        &mut self,
-        startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
-        prepare: impl FnOnce() -> Option<T> + Send + 'static,
-    ) -> Option<T> {
-        let preparation = start_gpu_preparation(prepare);
-        self.session
-            .proxy
-            .send_event(WindowMessage::Surface(SurfaceMessage::TakeStartupTabs));
-        let Ok(tabs) = startup_release_rx.recv() else {
-            self.session.should_exit = true;
-            return None;
-        };
-        self.session.accept_startup_tabs(tabs);
-        self.session.send_software_layout();
-        let preparation = preparation
-            .inspect_err(|error| warn!("gpu: cannot start initialization: {error}"))
-            .ok()?;
-        while self.software_tick() {
-            if !self.session.close.blocks_gpu_startup() {
-                match preparation.try_recv() {
-                    Ok(result) => return result,
-                    Err(mpsc::TryRecvError::Disconnected) => return None,
-                    Err(mpsc::TryRecvError::Empty) => {}
-                }
-            }
-            wait_for_work(&self.session, self.software.background_wait());
+    fn new(
+        scene: GpuSceneState,
+        input_state: Arc<Mutex<InputState>>,
+        proxy: WindowProxy,
+        wake: Arc<term41::RenderWake>,
+    ) -> Self {
+        Self {
+            renderer: None,
+            scene,
+            font_system: None,
+            input_state,
+            proxy,
+            wake,
+            pending_tab: None,
+            last_rendered_tab_id: None,
+            terminal_area_suspended: false,
+            all_panes_suspended: false,
+            tab_spark_visible: false,
+            last_visible_images: Arc::new([]),
+            ime_cursor: renderer_sw41::ImeCursorTracker::default(),
+            pasted_background: None,
+            launch_presented: false,
         }
-        None
     }
-}
 
-enum HardwareStartupFailure {
-    WindowClosed,
-    #[cfg(target_os = "macos")]
-    KeepSoftware,
-    RestoreSoftware,
-}
-
-impl HardwareDriver {
-    fn run_frames(
+    fn run_loop(
         &mut self,
-        session: &mut SessionState,
         window: &Window,
+        commands: &GpuCommandQueue,
         start_time: Instant,
     ) -> bool {
         let frame_ready = Arc::new(AtomicBool::new(false));
@@ -592,35 +525,33 @@ impl HardwareDriver {
         let mut last_frame_time = Instant::now();
         loop {
             if !first_frame {
-                let mut wait = self.presenter.next_render_wait(last_frame_time.elapsed());
-                if session.render_thread_handle.redraw_requested()
-                    || (self.presenter.presentation_ready()
-                        && (!self.presenter.scene.panes.is_empty()
-                            || self.presenter.can_present_empty_window()))
+                let mut wait = self.next_render_wait(last_frame_time.elapsed());
+                if self.wake.redraw_requested()
+                    || (self.presentation_ready()
+                        && (!self.scene.panes.is_empty() || self.can_present_empty_window()))
                 {
                     wait = Some(Duration::ZERO);
                 }
-                wait_for_work(session, wait);
-                if self.presenter.take_frame_wait() && !self.wait_for_redraw(session, &frame_ready)
-                {
-                    break;
+                park_for_wait(wait);
+                if self.take_frame_wait() && !self.wait_for_redraw(commands, &frame_ready) {
+                    return !self.lost_device_or_surface();
                 }
             }
             let start = Instant::now();
             first_frame = false;
-            let request = session.render_thread_handle.take_request();
-            let fonts_changed = session.sync_loaded_font_metrics();
-            apply_render_updates(session, &mut FrameTarget::Hardware(self));
-            let drain = self.sync_from_session(session);
-            let font_fit_expired = session.initial_font_fit_expired();
-            if !fonts_changed
-                && !drain.changed
-                && !font_fit_expired
-                && !session.config_reload.is_pending()
-                && session.tab_launch_wait() != Some(Duration::ZERO)
-                && let Some(ready) = self
-                    .presenter
-                    .pending_surface_ready(last_frame_time.elapsed())
+            if self.lost_device_or_surface() {
+                return false;
+            }
+            let request = self.wake.take_request();
+            let drain = self.drain_commands(commands);
+            if drain.disconnected {
+                return true;
+            }
+            if self.lost_device_or_surface() {
+                return false;
+            }
+            if !drain.changed
+                && let Some(ready) = self.pending_surface_ready(last_frame_time.elapsed())
             {
                 match pending_frame_action(request, deferred_snapshot, ready) {
                     PendingFrameAction::Wait => {
@@ -631,7 +562,7 @@ impl HardwareDriver {
                         continue;
                     }
                     PendingFrameAction::Present => {
-                        self.presenter.finish_pending_frame(Some(window));
+                        self.finish_pending_frame(Some(window));
                         continue;
                     }
                     PendingFrameAction::Rebuild => {}
@@ -640,23 +571,9 @@ impl HardwareDriver {
             let redraw = request != term41::Redraw::None || deferred_snapshot;
             deferred_snapshot = false;
             last_frame_time = start;
-            let wallpaper_only = !redraw
-                && !fonts_changed
-                && !drain.changed
-                && !font_fit_expired
-                && self.presenter.pending_tab.is_none()
-                && !session.config_reload.is_pending()
-                && !session.tab_launches.has_pending();
-            self.presenter.discard_pending_frame();
+            let wallpaper_only = !redraw && !drain.changed && self.pending_tab.is_none();
+            self.discard_pending_frame();
 
-            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
-                break;
-            }
-            let tick_drain = self.sync_from_session(session);
-            let wallpaper_only = wallpaper_only && !tick_drain.changed;
-            if self.presenter.lost_device_or_surface() {
-                return false;
-            }
             let _frame = tracing::trace_span!(
                 target: "term41_render",
                 "hardware_frame",
@@ -668,17 +585,13 @@ impl HardwareDriver {
             let render_start = timing.then(Instant::now);
             let background = tracing::trace_span!(target: "term41_render", "render_frame")
                 .in_scope(|| {
-                    if let Some(elapsed) =
-                        self.presenter.render_wallpaper_if_unchanged(wallpaper_only)
-                    {
+                    if let Some(elapsed) = self.render_wallpaper_if_unchanged(wallpaper_only) {
                         return Some(elapsed);
                     }
-                    let Some(snapshots) = self.presenter.collect_snapshots() else {
-                        return self.presenter.render_empty_window_if_presentable();
+                    let Some(snapshots) = self.collect_snapshots() else {
+                        return self.render_empty_window_if_presentable();
                     };
-                    self.sync_active_script(session, snapshots.active());
-                    self.presenter
-                        .render_frame_with_snapshots(Some(window), snapshots)
+                    self.render_frame_with_snapshots(Some(window), snapshots)
                 })
                 .unwrap_or_default();
             if let Some(render) = render_start {
@@ -700,151 +613,46 @@ impl HardwareDriver {
                 );
             }
         }
-
-        true
     }
 
-    // A covered window can wait indefinitely. Keep handling session events,
-    // but leave redraw requests queued until winit releases the frame.
-    pub(super) fn wait_for_redraw(
+    // A covered window can wait indefinitely. Keep draining commands so resize,
+    // wallpaper paste, or shutdown disconnects are never stalled, while leaving
+    // redraw requests queued until winit releases the frame.
+    fn wait_for_redraw(
         &mut self,
-        session: &mut SessionState,
+        commands: &GpuCommandQueue,
         ready: &Arc<AtomicBool>,
     ) -> bool {
         ready.store(false, Ordering::Relaxed);
-        session
-            .proxy
-            .send_event(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
-                ready.clone(),
-            )));
+        self.proxy
+            .send_event(WindowMessage::GpuRequestRedraw(ready.clone()));
         loop {
-            if !run_session_tick(session, &mut FrameTarget::Hardware(self)) {
-                return false;
-            }
-            self.sync_from_session(session);
-            if ready.load(Ordering::Acquire) || self.presenter.lost_device_or_surface() {
+            if self.lost_device_or_surface() {
                 return true;
             }
-            wait_for_work(session, None);
-        }
-    }
-}
-
-impl GpuPresenter {
-    pub(super) fn new(
-        scene: GpuSceneState,
-        input_state: Arc<Mutex<InputState>>,
-        proxy: WindowProxy,
-        wake: Arc<term41::RenderWake>,
-    ) -> Self {
-        Self {
-            renderer: None,
-            scene,
-            font_system: None,
-            script: ScriptDisplay::default(),
-            input_state,
-            proxy,
-            wake,
-            pending_tab: None,
-            last_rendered_tab_id: None,
-            terminal_area_suspended: false,
-            all_panes_suspended: false,
-            tab_spark_visible: false,
-            last_visible_images: Arc::new([]),
-            ime_cursor: renderer_sw41::ImeCursorTracker::default(),
-            launch_presented: false,
+            let drain = self.drain_commands(commands);
+            if drain.disconnected {
+                return false;
+            }
+            if ready.load(Ordering::Acquire) || self.lost_device_or_surface() {
+                return true;
+            }
+            std::thread::park();
         }
     }
 
-    fn initialize(
-        prepared: PreparedRenderer,
-        window: &Arc<Window>,
-        config: &Config,
-        proxy: &WindowProxy,
-        wake: &term41::RenderWake,
-        app_started: Instant,
-        background: Option<startup_background::StartupBackground>,
-    ) -> Result<(Renderer, Option<u64>), HardwareStartupFailure> {
-        prepared.subscribe_device_loss(wake.thread_handle());
-        #[cfg(target_os = "macos")]
-        let surface = {
-            let (reply, result) = mpsc::sync_channel(1);
-            proxy.send_event(WindowMessage::Surface(SurfaceMessage::PrepareStartup {
-                factory: prepared.surface_factory(),
-                reply,
-            }));
-            result
-                .recv()
-                .map_err(|_| HardwareStartupFailure::WindowClosed)?
-                .ok_or(HardwareStartupFailure::KeepSoftware)?
-        };
-        let wallpaper = effective_background(config);
-        if let ResolvedBackground::Pasted { path, .. } = &wallpaper
-            && config.background_image.is_some()
-        {
-            info!(
-                "background: pasted image at {} overrides config background_image; clear it via \
-                 Ctrl+Shift+Backspace to revert",
-                path.display()
-            );
-        }
-        let (reply, released) = mpsc::sync_channel(1);
-        proxy.send_event(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
-            reply,
-        }));
-        released
-            .recv()
-            .map_err(|_| HardwareStartupFailure::WindowClosed)?;
-        let mut renderer = tracing::debug_span!("create_renderer")
-            .in_scope(|| {
-                #[cfg(not(target_os = "macos"))]
-                let surface = prepared.surface_factory().create(window.clone())?;
-                Renderer::from_prepared(
-                    prepared,
-                    surface,
-                    window.inner_size(),
-                    config.opacity,
-                    config.gutter,
-                    config.vsync,
-                    app_started,
-                )
-            })
-            .ok_or(HardwareStartupFailure::RestoreSoftware)?;
-        let (path, generation) = wallpaper.into_path_and_generation();
-        if let Some(background) =
-            background.filter(|bg| bg.matches(path.as_deref()) && bg.playback.is_usable())
-        {
-            renderer.set_startup_background(
-                background.path,
-                config.background_opacity,
-                background.playback,
-                background.preview,
-            );
-        } else {
-            renderer.set_background(path.as_deref(), config.background_opacity);
-        }
-        let shader_warnings = renderer.set_shaders(&config.shaders);
-        if let Some(first) = shader_warnings.first() {
-            proxy.send_event(WindowMessage::ShowToast(format!("Shader error: {first}")));
-        }
-        Ok((renderer, generation))
-    }
-
-    pub(super) fn drain_commands(
+    fn drain_commands(
         &mut self,
-        cmd_rx: &mpsc::Receiver<RenderCommand>,
+        commands: &GpuCommandQueue,
     ) -> CommandDrain {
         let mut drain = CommandDrain::default();
         let mut pending_resize = None;
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(command) => self.apply_command(command, &mut pending_resize, &mut drain),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    drain.disconnected = true;
-                    break;
-                }
-            }
+        let Some(queued) = commands.drain() else {
+            drain.disconnected = true;
+            return drain;
+        };
+        for command in queued {
+            self.apply_command(command, &mut pending_resize, &mut drain);
         }
         if let Some((width, height)) = pending_resize {
             if let Some(renderer) = &mut self.renderer {
@@ -879,32 +687,72 @@ impl GpuPresenter {
                 }
                 drain.changed = true;
             }
-            RenderCommand::SetScriptOutput(script) => {
-                if self.script != script {
-                    self.script = script;
-                    drain.changed = true;
-                }
-            }
             RenderCommand::SetBackground {
                 path,
                 opacity,
                 replace,
+                kind,
             } => {
-                if let Some(renderer) = &mut self.renderer {
-                    if replace {
-                        renderer.replace_background(path.as_deref(), opacity);
-                    } else {
-                        renderer.set_background(path.as_deref(), opacity);
+                match kind {
+                    BackgroundUpdateKind::Clear { clear_generation } => {
+                        if self
+                            .pasted_background
+                            .as_ref()
+                            .is_some_and(|(saved, _)| *saved > clear_generation)
+                        {
+                            return;
+                        }
+                        self.pasted_background = None;
+                        if let Some(renderer) = &mut self.renderer {
+                            if replace {
+                                renderer.replace_background(path.as_deref(), opacity);
+                            } else {
+                                renderer.set_background(path.as_deref(), opacity);
+                            }
+                        }
+                    }
+                    BackgroundUpdateKind::Resolved { pasted_generation } => {
+                        if let Some((saved_gen, saved_path)) = &self.pasted_background
+                            && pasted_generation.is_none_or(|resolved| resolved < *saved_gen)
+                        {
+                            // A newer paste was committed on the presenter
+                            // before this background update arrived; keep the
+                            // pasted image and apply only the updated opacity.
+                            if let Some(renderer) = &mut self.renderer {
+                                renderer.set_background(Some(saved_path.as_path()), opacity);
+                            }
+                            drain.changed = true;
+                            return;
+                        }
+                        if let (Some(generation), Some(path)) = (pasted_generation, &path) {
+                            self.pasted_background = Some((generation, path.clone()));
+                        }
+                        if let Some(renderer) = &mut self.renderer {
+                            if replace {
+                                renderer.replace_background(path.as_deref(), opacity);
+                            } else {
+                                renderer.set_background(path.as_deref(), opacity);
+                            }
+                        }
                     }
                 }
                 drain.changed = true;
             }
             RenderCommand::CommitWallpaperPaste { paste, opacity } => {
-                let result = self.commit_wallpaper_paste(paste, opacity);
-                if matches!(result, Ok(Some(_))) {
-                    drain.changed = true;
-                }
-                drain.wallpaper_paste_results.push(result);
+                let result = match self.commit_wallpaper_paste(paste, opacity) {
+                    Ok(Some((generation, revision, path))) => {
+                        self.pasted_background = Some((generation, path));
+                        drain.changed = true;
+                        Ok(Some((generation, revision)))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => {
+                        warn!("paste-as-background: {error}");
+                        Err(())
+                    }
+                };
+                self.proxy
+                    .send_event(WindowMessage::WallpaperPasteResult(result));
             }
             RenderCommand::SetShaders(shaders) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -937,7 +785,7 @@ impl GpuPresenter {
         &mut self,
         paste: PreparedWallpaperPaste,
         opacity: f32,
-    ) -> std::io::Result<Option<u64>> {
+    ) -> std::io::Result<Option<(u64, u64, PathBuf)>> {
         let Some(renderer) = self.renderer.as_mut() else {
             return Err(std::io::Error::other("GPU renderer unavailable"));
         };
@@ -953,9 +801,9 @@ impl GpuPresenter {
             playback.clone(),
             first,
         )?;
-        if file.save(&playback)?.is_some() {
+        if let Some((saved_path, revision)) = file.save(&playback)? {
             background.install();
-            Ok(Some(generation))
+            Ok(Some((generation, revision, saved_path)))
         } else {
             Ok(None)
         }
@@ -986,7 +834,7 @@ impl GpuPresenter {
         }
     }
 
-    pub(super) fn release_resources(&mut self) {
+    fn release_resources(&mut self) {
         self.renderer = None;
         self.font_system = None;
         self.pending_tab = None;
@@ -1017,7 +865,7 @@ impl GpuPresenter {
         }
     }
 
-    pub(super) fn next_render_wait(
+    fn next_render_wait(
         &self,
         last_frame_duration: Duration,
     ) -> Option<Duration> {
@@ -1139,7 +987,7 @@ impl GpuPresenter {
         }
     }
 
-    pub(super) fn can_present_empty_window(&self) -> bool {
+    fn can_present_empty_window(&self) -> bool {
         // A software frame may have been shown before the GPU took over.
         self.launch_presented || self.input_state.lock().last_presented_tab.is_some()
     }
@@ -1172,7 +1020,7 @@ impl GpuPresenter {
         Some(background)
     }
 
-    pub(super) fn record_empty_presentation(&mut self) {
+    fn record_empty_presentation(&mut self) {
         self.terminal_area_suspended = false;
         self.all_panes_suspended = false;
         self.last_rendered_tab_id = None;
@@ -1182,7 +1030,7 @@ impl GpuPresenter {
         self.input_state.lock().clear_terminal_presentation();
     }
 
-    pub(super) fn invalidate_ime_cursor_area(&mut self) {
+    fn invalidate_ime_cursor_area(&mut self) {
         self.ime_cursor.clear();
     }
 
@@ -1244,10 +1092,11 @@ impl GpuPresenter {
             self.scene.layout_constraints(font_system),
         );
         let script_status = self
+            .scene
             .script
             .status
             .as_ref()
-            .map(|status| (status, self.script.generation));
+            .map(|status| (status, self.scene.script.generation));
 
         let pane_sources: Vec<_> = split_layout
             .panes
@@ -1264,7 +1113,7 @@ impl GpuPresenter {
                             .terminal_thread
                             .upgrade()
                             .is_some_and(|worker| worker.has_failed()),
-                        startup_grid: None,
+                        presentation_owner: pane.presentation_owner,
                     },
                     output: &pane.snapshot_output,
                     rect: slot.rect,
@@ -1293,7 +1142,7 @@ impl GpuPresenter {
         let overlays = std::mem::take(&mut frame.interaction.overlays);
         let (tab_bar, tabs) = frame.tabs(
             &self.scene.splits,
-            self.script.title.as_deref(),
+            self.scene.script.title.as_deref(),
             surface_width,
             (cell_width, cell_height),
         );
@@ -1323,7 +1172,7 @@ impl GpuPresenter {
         Some(background)
     }
 
-    pub(super) fn record_tab_presentation(
+    fn record_tab_presentation(
         &mut self,
         window: Option<&Window>,
         tab: PendingWindowFrame,
@@ -1344,6 +1193,13 @@ impl GpuPresenter {
         if let Some(window) = window {
             self.ime_cursor.update(window, presented.frame.ime_anchor);
         }
+    }
+}
+
+fn park_for_wait(wait: Option<Duration>) {
+    match wait {
+        Some(duration) => std::thread::park_timeout(duration),
+        None => std::thread::park(),
     }
 }
 
@@ -1445,31 +1301,36 @@ fn gpu_presenter_drains_commands_and_coalesces_resizes() {
     let (host, _) = headless_host();
     let config = Config::default();
     let initial_fonts = font41::FontSystem::embedded(16.0, 1);
+    let wake = Arc::new(term41::RenderWake::default());
     let mut presenter = GpuPresenter::new(
         GpuSceneState::from_config(&config, ViewId(1)),
         host.render.input_state.clone(),
         host.render.event_proxy.clone(),
-        host.render.thread_handle.clone(),
+        wake,
     );
-    let (tx, rx) = mpsc::channel();
+    let commands = Arc::new(GpuCommandQueue::new());
 
     // Empty drain reports no changes and connected sender.
-    let empty = presenter.drain_commands(&rx);
+    let empty = presenter.drain_commands(&commands);
     assert!(!empty.changed);
     assert!(!empty.disconnected);
 
     // Consecutive resizes mark changed; identical script output does not.
-    tx.send(RenderCommand::Resize {
-        width: 800,
-        height: 600,
-    })
-    .unwrap();
-    tx.send(RenderCommand::Resize {
-        width: 1024,
-        height: 768,
-    })
-    .unwrap();
-    let resized = presenter.drain_commands(&rx);
+    commands
+        .send(RenderCommand::Resize {
+            width: 800,
+            height: 600,
+        })
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::Resize {
+            width: 1024,
+            height: 768,
+        })
+        .ok()
+        .unwrap();
+    let resized = presenter.drain_commands(&commands);
     assert!(resized.changed);
     assert!(!resized.disconnected);
 
@@ -1477,38 +1338,223 @@ fn gpu_presenter_drains_commands_and_coalesces_resizes() {
     let mut larger_fonts = initial_fonts.fork();
     larger_fonts.set_scale_factor(2.0);
     let expected_cell_height = larger_fonts.cell_height();
-    tx.send(RenderCommand::SetFonts(Box::new(larger_fonts)))
+    commands
+        .send(RenderCommand::SetFonts(Box::new(larger_fonts)))
+        .ok()
         .unwrap();
-    let font_drain = presenter.drain_commands(&rx);
+    let font_drain = presenter.drain_commands(&commands);
     assert!(font_drain.changed);
     assert_eq!(
         presenter.font_system.as_ref().unwrap().cell_height(),
         expected_cell_height
     );
 
-    // Script output deduplicates identical updates.
-    let script = ScriptDisplay {
+    // SyncScene updates scene and script display together.
+    let mut updated_scene = GpuSceneState::from_config(&config, ViewId(2));
+    updated_scene.script = ScriptDisplay {
         title: Some("Build".to_owned()),
-        status: Some(StatusText::Append("ok".to_owned())),
+        status: Some(crate::scripting::StatusText::Append("ok".to_owned())),
         generation: 3,
     };
-    tx.send(RenderCommand::SetScriptOutput(script.clone()))
+    commands
+        .send(RenderCommand::SyncScene(Box::new(updated_scene)))
+        .ok()
         .unwrap();
-    assert!(presenter.drain_commands(&rx).changed);
-    tx.send(RenderCommand::SetScriptOutput(script)).unwrap();
-    assert!(!presenter.drain_commands(&rx).changed);
+    assert!(presenter.drain_commands(&commands).changed);
+    assert_eq!(presenter.scene.active_pane_id, ViewId(2));
+    assert_eq!(presenter.scene.script.title.as_deref(), Some("Build"));
 
     // InvalidateFrame clears last_rendered_tab_id.
     presenter.last_rendered_tab_id = Some(ViewId(1));
-    tx.send(RenderCommand::InvalidateFrame).unwrap();
-    assert!(presenter.drain_commands(&rx).changed);
+    commands.send(RenderCommand::InvalidateFrame).ok().unwrap();
+    assert!(presenter.drain_commands(&commands).changed);
     assert_eq!(presenter.last_rendered_tab_id, None);
 
-    // Dropping the sender signals disconnect cleanly.
-    drop(tx);
-    let closed = presenter.drain_commands(&rx);
+    // Closing the queue signals disconnect cleanly and rejects late sends.
+    commands.close_and_drain();
+    let closed = presenter.drain_commands(&commands);
     assert!(closed.disconnected);
     assert!(!closed.changed);
+    assert!(commands.send(RenderCommand::InvalidateFrame).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn closing_gpu_command_queue_recovers_latest_wallpaper_paste_for_software_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("pasted_background.png");
+    let first = crate::renderer::pasted_background::test_prepared_wallpaper_paste(1, &destination);
+    let second = crate::renderer::pasted_background::test_prepared_wallpaper_paste(2, &destination);
+    let late = crate::renderer::pasted_background::test_prepared_wallpaper_paste(3, &destination);
+
+    let commands = GpuCommandQueue::new();
+    commands
+        .send(RenderCommand::CommitWallpaperPaste {
+            paste: first,
+            opacity: 0.5,
+        })
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::CommitWallpaperPaste {
+            paste: second,
+            opacity: 0.8,
+        })
+        .ok()
+        .unwrap();
+
+    // Closing atomically drains queued pastes (bounded to the latest pending
+    // paste) and rejects any subsequent send so neither in-flight nor late
+    // pastes can be dropped on GPU loss.
+    let drained = commands.close_and_drain();
+    assert_eq!(drained.len(), 1);
+    let recovered = take_latest_wallpaper_paste(drained).expect("expected recovered paste");
+    assert_eq!(recovered.file.generation(), 2);
+    assert!(matches!(
+        commands.send(RenderCommand::CommitWallpaperPaste {
+            paste: late,
+            opacity: 1.0,
+        }),
+        Err(RenderCommand::CommitWallpaperPaste { paste, .. }) if paste.file.generation() == 3
+    ));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn gpu_command_queue_coalesces_superseded_scenes_and_resizes_and_releases_closed_tabs() {
+    let config = Config::default();
+    let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
+    let route = Arc::downgrade(&tab.route);
+    let commands = GpuCommandQueue::new();
+
+    let mut first_scene = GpuSceneState::from_config(&config, tab.id);
+    first_scene.panes.push(PaneRenderHandle::from_tab(&tab));
+    commands
+        .send(RenderCommand::SyncScene(Box::new(first_scene)))
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::Resize {
+            width: 800,
+            height: 600,
+        })
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::SetBackground {
+            path: None,
+            opacity: 0.5,
+            replace: false,
+            kind: BackgroundUpdateKind::Clear {
+                clear_generation: 1,
+            },
+        })
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::Resize {
+            width: 1024,
+            height: 768,
+        })
+        .ok()
+        .unwrap();
+
+    drop(endpoint);
+    drop(tab);
+    assert!(route.upgrade().is_some());
+
+    // Enqueueing a newer SyncScene immediately drops the superseded scene and
+    // releases handles to closed tabs before the presenter drains.
+    let second_scene = GpuSceneState::from_config(&config, ViewId(2));
+    commands
+        .send(RenderCommand::SyncScene(Box::new(second_scene)))
+        .ok()
+        .unwrap();
+    assert!(route.upgrade().is_none());
+
+    let drained = commands.drain().unwrap();
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        drained[0],
+        RenderCommand::SetBackground {
+            kind: BackgroundUpdateKind::Clear {
+                clear_generation: 1
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        drained[1],
+        RenderCommand::Resize {
+            width: 1024,
+            height: 768
+        }
+    ));
+    assert!(matches!(
+        &drained[2],
+        RenderCommand::SyncScene(scene) if scene.active_pane_id == ViewId(2)
+    ));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stale_resolved_background_preserves_newer_gpu_pasted_wallpaper() {
+    let (host, _) = headless_host();
+    let config = Config::default();
+    let wake = Arc::new(term41::RenderWake::default());
+    let mut presenter = GpuPresenter::new(
+        GpuSceneState::from_config(&config, ViewId(1)),
+        host.render.input_state.clone(),
+        host.render.event_proxy.clone(),
+        wake,
+    );
+    let pasted_path = PathBuf::from("/tmp/pasted_background.png");
+    presenter.pasted_background = Some((5, pasted_path.clone()));
+
+    let commands = GpuCommandQueue::new();
+    // Stale config reload resolved before paste generation 5 saved must not
+    // replace the committed pasted wallpaper.
+    commands
+        .send(RenderCommand::SetBackground {
+            path: Some(PathBuf::from("/tmp/configured.png")),
+            opacity: 0.4,
+            replace: false,
+            kind: BackgroundUpdateKind::Resolved {
+                pasted_generation: None,
+            },
+        })
+        .ok()
+        .unwrap();
+    // Stale clear with generation < 5 must also be ignored.
+    commands
+        .send(RenderCommand::SetBackground {
+            path: None,
+            opacity: 0.4,
+            replace: false,
+            kind: BackgroundUpdateKind::Clear {
+                clear_generation: 4,
+            },
+        })
+        .ok()
+        .unwrap();
+    assert!(presenter.drain_commands(&commands).changed);
+    assert_eq!(presenter.pasted_background, Some((5, pasted_path)));
+
+    // A clear at generation >= 5 (including external removal of generation 5)
+    // clears the pasted wallpaper.
+    commands
+        .send(RenderCommand::SetBackground {
+            path: None,
+            opacity: 0.4,
+            replace: false,
+            kind: BackgroundUpdateKind::Clear {
+                clear_generation: 5,
+            },
+        })
+        .ok()
+        .unwrap();
+    assert!(presenter.drain_commands(&commands).changed);
+    assert_eq!(presenter.pasted_background, None);
 }
 
 #[cfg(all(test, unix))]
@@ -1519,21 +1565,27 @@ fn release_resources_drops_retained_pane_handles_and_fonts() {
     let (tab, endpoint, _reader) = test_support::test_tab_pty(ViewId(1), "exec cat");
     let worker = Arc::downgrade(&tab.terminal_thread);
     let route = Arc::downgrade(&tab.route);
+    let wake = Arc::new(term41::RenderWake::default());
     let mut presenter = GpuPresenter::new(
         GpuSceneState::from_config(&config, ViewId(1)),
         host.render.input_state.clone(),
         host.render.event_proxy.clone(),
-        host.render.thread_handle.clone(),
+        wake,
     );
-    let (tx, rx) = mpsc::channel();
+    let commands = Arc::new(GpuCommandQueue::new());
     let mut scene = GpuSceneState::from_config(&config, tab.id);
     scene.panes.push(PaneRenderHandle::from_tab(&tab));
-    tx.send(RenderCommand::SyncScene(Box::new(scene))).unwrap();
-    tx.send(RenderCommand::SetFonts(Box::new(
-        font41::FontSystem::embedded(16.0, 1),
-    )))
-    .unwrap();
-    assert!(presenter.drain_commands(&rx).changed);
+    commands
+        .send(RenderCommand::SyncScene(Box::new(scene)))
+        .ok()
+        .unwrap();
+    commands
+        .send(RenderCommand::SetFonts(Box::new(
+            font41::FontSystem::embedded(16.0, 1),
+        )))
+        .ok()
+        .unwrap();
+    assert!(presenter.drain_commands(&commands).changed);
     assert!(presenter.font_system.is_some());
 
     // Dropping the tab stops the terminal worker immediately even before the
@@ -1547,6 +1599,64 @@ fn release_resources_drops_retained_pane_handles_and_fonts() {
     assert!(presenter.scene.panes.is_empty());
     assert!(presenter.font_system.is_none());
     assert!(route.upgrade().is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_redraw_releases_the_waiting_presenter_without_consuming_input() {
+    let (mut host, messages) = headless_host();
+    let config = Config::default();
+    let wake = Arc::new(term41::RenderWake::default());
+    let commands = Arc::new(GpuCommandQueue::new());
+    let input = host.render.input_state.clone();
+    let proxy = host.render.event_proxy.clone();
+    let worker_wake = wake.clone();
+    let worker_commands = commands.clone();
+    let (done, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        worker_wake.set(std::thread::current()).unwrap();
+        let mut presenter = GpuPresenter::new(
+            GpuSceneState::from_config(&config, ViewId(1)),
+            input,
+            proxy,
+            worker_wake,
+        );
+        let ready = Arc::new(AtomicBool::new(false));
+        done.send(presenter.wait_for_redraw(&worker_commands, &ready))
+            .unwrap();
+    });
+    let timeout = Duration::from_secs(5);
+    let crate::app_events::AppEvent::Window(_, request @ WindowMessage::GpuRequestRedraw(_)) =
+        messages.recv_timeout(timeout).unwrap()
+    else {
+        panic!("expected a GPU redraw request");
+    };
+    host.gpu = crate::window_host::gpu::GpuState::test_active(commands, wake.clone());
+    host.handle_message(request).unwrap();
+    wake.notify();
+    host.handle_window_event(winit::event::WindowEvent::RedrawRequested, false);
+    assert!(result.recv_timeout(timeout).unwrap());
+    worker.join().unwrap();
+    assert!(wake.take_redraw());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_covered_window_can_exit_without_a_frame_callback() {
+    let (host, _messages) = headless_host();
+    let config = Config::default();
+    let wake = Arc::new(term41::RenderWake::default());
+    let commands = Arc::new(GpuCommandQueue::new());
+    let mut presenter = GpuPresenter::new(
+        GpuSceneState::from_config(&config, ViewId(1)),
+        host.render.input_state.clone(),
+        host.render.event_proxy.clone(),
+        wake,
+    );
+    commands.close_and_drain();
+    let ready = Arc::new(AtomicBool::new(false));
+    assert!(!presenter.wait_for_redraw(&commands, &ready));
+    assert!(!ready.load(Ordering::Acquire));
 }
 
 #[cfg(all(test, unix))]
@@ -1594,10 +1704,16 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
     for software_first in [false, true] {
         let (mut window, _) = headless_host();
         let tab_id = ViewId(1);
-        let mut renderer = test_support::connect_renderer(&mut window, tab_id);
         let (tab, _, _reader) = test_support::test_tab_pty(tab_id, "exec cat");
         let shared = window.render.input_state.clone();
         shared.lock().first_paint_started_at = Some(Instant::now());
+        let wake = Arc::new(term41::RenderWake::default());
+        let mut presenter = GpuPresenter::new(
+            GpuSceneState::from_config(&Config::default(), tab_id),
+            shared.clone(),
+            window.render.event_proxy.clone(),
+            wake,
+        );
 
         let trace = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -1629,21 +1745,17 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
             } else {
                 window.startup.present_failures = crate::window_host::MAX_PRESENT_FAILURES;
             }
-            let (reply, released) = mpsc::sync_channel(1);
-            window
-                .handle_message(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
-                    reply,
-                }))
-                .unwrap();
-            assert_eq!(released.try_recv(), Ok(()));
+            window.startup.presenter = None;
+            window.startup.next_redraw = None;
             assert_eq!(samples(), usize::from(software_first));
-            renderer.hardware.presenter.record_tab_presentation(
+            presenter.record_tab_presentation(
                 None,
                 PendingWindowFrame {
                     id: tab_id,
                     panes: vec![PendingPaneFrame {
                         id: tab_id,
                         route: tab.route.clone(),
+                        presentation_owner: tab.presentation_owner,
                         terminal: prepare_terminal_frame(
                             &snapshot,
                             &tab.route,

@@ -20,11 +20,10 @@ use winit::window::WindowId;
 use crate::instance::LaunchId;
 use crate::instance::ShellLaunch;
 use crate::session::LaunchFailure;
+use crate::session::TabDestination;
 use crate::session::{
     self,
 };
-use crate::tab_transfer::DetachedTab;
-use crate::tab_transfer::TabDestination;
 use crate::window_host::TabMessage;
 use crate::window_host::WindowMessage;
 
@@ -49,6 +48,7 @@ pub(crate) enum AppEvent {
     HistoryChanged,
     #[cfg(target_os = "linux")]
     X11OutputStarted,
+    PastedBackgroundDiscovered,
     PastedBackgroundCleared(u64),
     LogToast,
 }
@@ -62,15 +62,9 @@ pub(crate) enum WindowLifecycleEvent {
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),
     PickTabDestination(TabId),
-    TabDetached(TabId, Option<DetachedTab>),
-    TabAttached {
-        id: TabId,
-        views: Vec<ViewId>,
-        focused_view: ViewId,
-        activated_at: Option<u64>,
-    },
-    TabReturned(TabId),
-    RenderStopped(Result<(), &'static str>),
+    CloseWindow(Result<(), &'static str>),
+    #[cfg(feature = "hardware-accelerated")]
+    GpuPresenterStopped(Result<(), &'static str>),
     QuitWindowCanceled,
     QuitWindowApproved,
 }

@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::time::Instant;
 
 use commands41::CommandEditor;
@@ -21,7 +20,6 @@ use renderer41::PermissionModal;
 use renderer41::PreeditState;
 use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabId;
-use smol_str::SmolStr;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalThread;
@@ -48,95 +46,30 @@ use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::SharedHistoryWriter;
 use crate::output_recording::RecorderControl;
 use crate::renderer;
-use crate::renderer::RenderEvent;
 use crate::session::LaunchEnvironment;
 use crate::session::SessionRoute;
-use crate::tab_transfer::Tab;
-use crate::tab_transfer::TabTransfer;
 
 /// Messages handled by a live window host on the event loop thread.
 pub(crate) enum WindowMessage {
-    Software(SoftwareRendererUpdate),
+    HostWake,
     #[cfg(feature = "hardware-accelerated")]
-    Surface(SurfaceMessage),
-    Tab(TabLifecycleMessage),
+    GpuPrepared(Option<Box<renderer_hw41::PreparedRenderer>>),
+    #[cfg(feature = "hardware-accelerated")]
+    GpuRequestRedraw(Arc<AtomicBool>),
+    #[cfg(feature = "hardware-accelerated")]
+    GpuLost(Option<Box<crate::renderer::pasted_background::PreparedWallpaperPaste>>),
+    #[cfg(feature = "hardware-accelerated")]
+    WallpaperPasteResult(Result<Option<(u64, u64)>, ()>),
+    WallpaperClearFailed(String),
+    SoftwareWallpaperSaved(
+        Result<Option<Box<crate::renderer::pasted_background::SavedWallpaperPaste>>, String>,
+    ),
     Command(CommandMessage),
-    Close(CloseMessage),
-    SetTitle(String),
-    RequestUserAttention,
-    InitialFontMetrics {
-        cell_width: u32,
-        cell_height: u32,
-        gutter: bool,
-    },
     ShowToast(String),
     DownloadFinished(
         Arc<AtomicBool>,
         std::io::Result<super::downloads::SaveOutcome>,
     ),
-}
-
-pub(crate) enum SoftwareRendererUpdate {
-    PreparedBackground {
-        path: PathBuf,
-        opacity: f32,
-        playback: image41::background::BackgroundPlayback,
-        first: Arc<image41::background::BackgroundFrame>,
-        replace: bool,
-    },
-    RequestRedraw,
-    Use,
-    #[cfg(feature = "hardware-accelerated")]
-    Restore(Box<font41::FontSystem>),
-    ScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
-    Background {
-        background: Option<(PathBuf, Option<image41::background::BackgroundPlayback>)>,
-        opacity: f32,
-        replace: bool,
-    },
-    Bell,
-    Layout {
-        fonts: Box<font41::FontSystem>,
-        gutter: bool,
-        new_tab_text: SmolStr,
-    },
-}
-
-#[cfg(feature = "hardware-accelerated")]
-pub(crate) enum SurfaceMessage {
-    #[cfg(feature = "hardware-accelerated")]
-    RequestRedraw(Arc<AtomicBool>),
-    #[cfg(all(feature = "hardware-accelerated", target_os = "macos"))]
-    PrepareStartup {
-        factory: renderer_hw41::SurfaceFactory,
-        reply: mpsc::SyncSender<Option<renderer_hw41::PreparedSurface>>,
-    },
-    #[cfg(feature = "hardware-accelerated")]
-    TakeStartupTabs,
-    #[cfg(feature = "hardware-accelerated")]
-    ReleaseStartup { reply: mpsc::SyncSender<()> },
-}
-
-pub(crate) enum TabLifecycleMessage {
-    Open {
-        focus_request: u64,
-        tab_id: ViewId,
-        endpoint: Box<InputEndpoint>,
-        start_terminal: crate::session::PendingTerminalWorker,
-    },
-    Remove {
-        view_id: ViewId,
-        closed_tab: Option<TabId>,
-    },
-    SetActive {
-        tab_id: Option<ViewId>,
-        focus_request: Option<u64>,
-    },
-    LaunchFailed {
-        focus_request: u64,
-        tab_id: Option<ViewId>,
-        error: crate::session::LaunchFailure,
-    },
 }
 
 pub(crate) enum CommandMessage {
@@ -151,21 +84,11 @@ pub(crate) enum CommandMessage {
     HistoryDeletionFiltered(u64, super::history_deletion::HistoryFilterResult),
     HistoryMutationFinished(Result<String, String>),
     CatalogLoaded(CommandCatalog),
-    EditorConfigChanged,
     PathCompletionLoaded {
         tab_id: ViewId,
         generation: u64,
         result: commands41::PathCompletionResult,
     },
-}
-
-pub(crate) enum CloseMessage {
-    CancelTabClosures(Vec<ViewId>),
-    ShowWindowConfirmation(Vec<ViewId>),
-    ReviewQuitRecordings(Vec<ViewId>),
-    FinalizeQuitRecordings(Vec<ViewId>),
-    FinalizeWindowRecordings { tabs: Vec<ViewId> },
-    FinalizeTabRecordings(TabRecordingClose),
 }
 
 /// Worker replies addressed to a session follow it across window moves.
@@ -197,7 +120,7 @@ pub(crate) enum TabMessage {
     },
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RecordingStart {
     #[default]
     Idle,
@@ -570,7 +493,6 @@ pub(crate) struct InputState {
     pub(crate) modals: ModalViews,
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
-    pub(crate) pending_bell: Option<ViewId>,
 }
 
 impl InputState {
@@ -697,6 +619,11 @@ pub(crate) struct WindowHost {
     pub(crate) window: Option<Arc<Window>>,
     pub(in crate::window_host) window_occluded: bool,
     pub(crate) startup: StartupState,
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) gpu: super::gpu::GpuState,
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) gpu_presenter_spawned: bool,
+    pub(crate) session: super::session::WindowSession,
     pub(crate) input: InputRuntime,
     pub(in crate::window_host) command: CommandRuntime,
     pub(crate) render: RenderRuntime,
@@ -710,6 +637,7 @@ pub(crate) struct WindowHostInit {
     pub(crate) backdrop: super::WindowBackdrop,
     pub(crate) window: Option<Arc<Window>>,
     pub(crate) startup: StartupState,
+    pub(crate) session: super::session::WindowSessionInit,
     pub(crate) endpoints: HashMap<ViewId, InputEndpoint>,
     pub(crate) active_tab: Option<ViewId>,
     pub(crate) transferring_tab: Option<TabId>,
@@ -727,6 +655,11 @@ impl WindowHost {
             window: init.window,
             window_occluded: false,
             startup: init.startup,
+            #[cfg(feature = "hardware-accelerated")]
+            gpu: super::gpu::GpuState::SoftwareOnly,
+            #[cfg(feature = "hardware-accelerated")]
+            gpu_presenter_spawned: false,
+            session: super::session::WindowSession::new(init.session),
             input: InputRuntime {
                 job_monitor: Default::default(),
                 reset_job_watches: false,
@@ -758,10 +691,7 @@ pub(crate) struct StartupState {
     pub(crate) software_only: bool,
     pub(crate) presenter: Option<StartupPresenter>,
     pub(crate) present_failures: u8,
-    pub(crate) tabs: Vec<Tab>,
     pub(crate) next_redraw: Option<Instant>,
-    pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
-    pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
     #[cfg(feature = "hardware-accelerated")]
     pub(crate) start_time: Instant,
     #[cfg(feature = "hardware-accelerated")]
@@ -819,11 +749,17 @@ pub(crate) enum NewTabEvent {
     ImeCommit(String),
     Open {
         launch: crate::session::SessionLaunch,
-        placement: crate::renderer::NewTabPlacement,
+        placement: super::NewTabPlacement,
     },
     OpenFromActiveTab,
     OpenFromShortcut,
     Split(term41::split::SplitAxis),
+    #[cfg(test)]
+    TestKey {
+        key: Key,
+        code: winit::keyboard::KeyCode,
+        modifiers: ModifiersState,
+    },
 }
 
 impl NewTabEvent {
@@ -879,11 +815,7 @@ pub(crate) struct RenderRuntime {
     #[cfg(feature = "hardware-accelerated")]
     pub(crate) frame_ready: Option<Arc<AtomicBool>>,
     pub(crate) input_state: Arc<Mutex<InputState>>,
-    pub(crate) event_tx: mpsc::Sender<RenderEvent>,
-    pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,
-    pub(crate) thread_handle: Arc<term41::RenderWake>,
     pub(crate) event_proxy: WindowProxy,
-    pub(crate) config_reload: Arc<renderer::PendingConfigReload>,
 }
 
 #[derive(Default)]
@@ -1020,9 +952,9 @@ impl TabDrag {
 pub(crate) struct WindowMetrics {
     pub(crate) monitor_pixels: Option<(u32, u32)>,
     pub(crate) window_size: (u32, u32),
+    pub(crate) pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
     pub(crate) initial_size: Option<(u32, u32)>,
     pub(crate) initial_grid: config41::WindowDimensions,
-    pub(crate) new_tab_text: SmolStr,
 }
 
 pub(crate) enum PaletteModal {
@@ -1151,6 +1083,13 @@ impl HistoryDeletionRuntime {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CloseConfirmationScope {
+    #[default]
+    Window,
+    Tab,
+}
+
 #[derive(Default)]
 pub(crate) struct ModalRuntime {
     pub(crate) history_deletion: HistoryDeletionRuntime,
@@ -1159,6 +1098,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) permissions: super::permissions::PermissionQueue,
     pub(crate) pending_download: Option<super::downloads::PendingDownload>,
     pub(crate) confirmation: Option<Confirmation>,
+    pub(super) close_confirmation_scope: CloseConfirmationScope,
     pub(super) pending_close_confirmation: Option<PendingCloseConfirmation>,
 
     pub(crate) toast_deadline: Option<Instant>,
@@ -1166,6 +1106,7 @@ pub(crate) struct ModalRuntime {
 
 pub(super) struct PendingCloseConfirmation {
     pub(super) tabs: Vec<ViewId>,
+    pub(super) scope: CloseConfirmationScope,
     pub(super) after_history_review: bool,
 }
 

@@ -731,12 +731,12 @@ mod tests {
         term.process(b"\x1b[>11u");
         let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        fx.host.render.thread_handle.take_redraw();
+        fx.host.session.host_wake.take_redraw();
         let mut redraws = 0;
         for _ in 0..100 {
             for repeat in [false, true] {
                 fx.press_key(Key::Character("a".into()), KeyCode::KeyA, repeat);
-                redraws += usize::from(fx.host.render.thread_handle.take_redraw());
+                redraws += usize::from(fx.host.session.host_wake.take_redraw());
             }
             assert!(
                 fx.host
@@ -745,7 +745,7 @@ mod tests {
                     .contains_key(&PhysicalKey::Code(KeyCode::KeyA))
             );
             fx.release_key(KeyCode::KeyA);
-            redraws += usize::from(fx.host.render.thread_handle.take_redraw());
+            redraws += usize::from(fx.host.session.host_wake.take_redraw());
         }
         eprintln!("{redraws} redraw requests for 300 forwarded events before echo");
         assert_eq!(redraws, 0);
@@ -758,13 +758,13 @@ mod tests {
         term.process(b"\x1b[>11u");
         let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        let _ = fx.host.render.thread_handle.take_redraw();
+        let _ = fx.host.session.host_wake.take_redraw();
         for repeat in [false, true] {
             fx.press_key(Key::Character("a".into()), KeyCode::KeyA, repeat);
-            assert!(!fx.host.render.thread_handle.take_redraw());
+            assert!(!fx.host.session.host_wake.take_redraw());
         }
         fx.release_key(KeyCode::KeyA);
-        assert!(!fx.host.render.thread_handle.take_redraw());
+        assert!(!fx.host.session.host_wake.take_redraw());
         assert_eq!(fx.capture_pty(), b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|");
     }
 
@@ -776,7 +776,7 @@ mod tests {
 
         let (mut host, _messages) = headless_host();
         let id = ViewId(1);
-        let wake = host.render.thread_handle.clone();
+        let wake = host.session.host_wake.clone();
         wake.set(std::thread::current()).unwrap();
         let session = spawn_session(
             SessionRequest {
@@ -831,9 +831,9 @@ mod tests {
         assert_eq!(term.inner.scroll_viewport_up(12), 12);
         let mut fx = super::super::test_support::HostFixture::echo(term.inner);
 
-        fx.host.render.thread_handle.take_redraw();
+        fx.host.session.host_wake.take_redraw();
         fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
-        assert!(fx.host.render.thread_handle.take_redraw());
+        assert!(fx.host.session.host_wake.take_redraw());
         let view = commands41::CommandEditor::new().view(&Default::default());
         fx.host
             .render
@@ -842,7 +842,7 @@ mod tests {
             .command_editor_views
             .insert(fx.tab, view);
         fx.press_key(Key::Character("a".into()), KeyCode::KeyA, true);
-        assert!(fx.host.render.thread_handle.take_redraw());
+        assert!(fx.host.session.host_wake.take_redraw());
         assert!(
             fx.host
                 .render

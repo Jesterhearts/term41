@@ -50,9 +50,9 @@ impl Drop for PendingPreview {
 }
 
 pub(crate) struct StartupBackground {
-    pub(super) path: PathBuf,
-    pub(super) playback: BackgroundPlayback,
-    pub(super) preview: Option<Arc<BackgroundFrame>>,
+    pub(crate) path: PathBuf,
+    pub(crate) playback: BackgroundPlayback,
+    pub(crate) preview: Option<Arc<BackgroundFrame>>,
 }
 
 pub(crate) struct StartupWallpaper {
@@ -216,7 +216,6 @@ fn publish_preview(
 }
 
 impl StartupBackground {
-    #[cfg(any(feature = "hardware-accelerated", all(test, feature = "oxideav")))]
     pub(crate) fn matches(
         &self,
         path: Option<&Path>,

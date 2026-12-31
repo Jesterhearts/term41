@@ -7,11 +7,7 @@ mod tests;
 use std::time::Instant;
 
 pub(crate) use sizing::create_window;
-use sizing::initial_window_dimensions;
 pub(crate) use sizing::initial_window_size;
-#[cfg(test)]
-pub(crate) use sizing::request_window_grid_size;
-#[cfg(test)]
 pub(crate) use tab_lifecycle::activate_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab;
 pub(crate) use tab_lifecycle::open_input_tab_after;
@@ -23,6 +19,7 @@ pub(crate) use tab_lifecycle::request_split_pane;
 pub(crate) use tab_lifecycle::select_input_pane;
 pub(crate) use tab_lifecycle::select_input_tab;
 use tab_lifecycle::set_window_focus;
+pub(super) use tab_lifecycle::sync_all_tab_visibilities;
 use tab_lifecycle::sync_window_visibility;
 use winit::event::ElementState;
 use winit::event::MouseScrollDelta;
@@ -50,14 +47,12 @@ use super::kitty_files::finish_kitty_file_request;
 use super::permission_dispatch::receive_permission_requests;
 use super::present_startup_frame;
 use super::request_due_startup_redraw;
-use crate::renderer::RenderEvent;
 use crate::window_host::input::apply_window_effects;
 use crate::window_host::input::handle_key_event;
 use crate::window_host::input::handle_modifiers_changed;
 use crate::window_host::input::sync_modifier_key_from_keyboard_event;
 use crate::window_host::interaction::InteractionResetScope;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::send;
 use crate::window_host::interaction::show_toast;
 use crate::window_host::interaction::update_hovered_tab_bar_button;
 use crate::window_host::interaction::update_toast_view;
@@ -103,18 +98,6 @@ impl WindowHost {
                 self.command.catalogs.finish(catalog);
                 refresh_command_editor_view(self);
             }
-            CommandMessage::EditorConfigChanged => {
-                for endpoint in self.input.endpoints.values_mut() {
-                    endpoint.shell_editor.editor.invalidate_completions();
-                }
-                // An input event may have published a view using the old config
-                // after the renderer cleared the candidates.
-                self.render
-                    .input_state
-                    .lock()
-                    .invalidate_command_editor_completion_views();
-                refresh_command_editor_view(self);
-            }
             CommandMessage::PathCompletionLoaded {
                 tab_id,
                 generation,
@@ -145,6 +128,9 @@ impl WindowHost {
     ) {
         match message {
             TabMessage::NotificationReply { group, bytes } => {
+                if !self.session.config.feature_permissions.notifications {
+                    return;
+                }
                 let Some(endpoint) = self.input.endpoints.get(&id) else {
                     return;
                 };
@@ -225,6 +211,7 @@ impl WindowHost {
 
     pub(crate) fn tick(&mut self) -> Option<Instant> {
         let now = Instant::now();
+        let session_deadline = self.tick_session(now);
         request_due_startup_redraw(&mut self.startup, self.window.as_ref(), now);
         run_selection_autoscroll(self, now);
         let clipboard_deadline = expire_local_pastes(self, now);
@@ -242,6 +229,7 @@ impl WindowHost {
         self.startup
             .next_redraw
             .into_iter()
+            .chain(session_deadline)
             .chain(self.mouse.selection_autoscroll_next)
             .chain(self.modals.toast_deadline)
             .chain(clipboard_deadline)
@@ -257,7 +245,10 @@ impl WindowHost {
                 window.request_redraw();
             }
         } else {
-            self.render.thread_handle.notify();
+            #[cfg(feature = "hardware-accelerated")]
+            {
+                self.gpu.notify();
+            }
         }
     }
 
@@ -288,53 +279,34 @@ impl WindowHost {
         event: WindowMessage,
     ) -> Result<(), &'static str> {
         match event {
-            WindowMessage::SetTitle(title) => {
-                if let Some(w) = &self.window {
-                    w.set_title(&title);
-                }
-            }
-            WindowMessage::RequestUserAttention => {
-                if let Some(w) = &self.window {
-                    w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
-                }
-            }
-            WindowMessage::Software(message) => self.handle_software_message(message)?,
+            WindowMessage::HostWake => self.handle_host_wake(),
             #[cfg(feature = "hardware-accelerated")]
-            WindowMessage::Surface(message) => self.handle_surface_message(message),
-            WindowMessage::Tab(message) => self.handle_tab_lifecycle_message(message),
-            WindowMessage::Command(message) => self.handle_command_message(message),
-            WindowMessage::Close(message) => self.handle_close_message(message),
-            WindowMessage::InitialFontMetrics {
-                cell_width,
-                cell_height,
-                gutter,
-            } => {
-                let mut requested_resize = false;
-                if let Some(initial) = self.metrics.initial_size.take()
-                    && let Some(window) = &self.window
-                    && <(u32, u32)>::from(window.inner_size()) == initial
-                    && !window.is_maximized()
-                    && window.fullscreen().is_none()
-                {
-                    let (width, height) = initial_window_dimensions(
-                        self.metrics.initial_grid,
-                        cell_width,
-                        cell_height,
-                        gutter,
-                    );
-                    let target = Self::fit_window_size(
-                        window,
-                        (width, height).into(),
-                        window.scale_factor(),
-                    );
-                    if target != window.inner_size() {
-                        requested_resize = self.request_inner_size(target);
-                    }
-                }
-                if !requested_resize {
-                    super::interaction::send(&self.render, RenderEvent::InitialFontResizeDeclined);
+            WindowMessage::GpuPrepared(prepared) => self.handle_gpu_prepared(prepared)?,
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::GpuRequestRedraw(ready) => {
+                // Arm on the event loop so a redraw already in dispatch
+                // cannot release a later frame.
+                self.render.frame_ready = Some(ready);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::GpuLost(unprocessed_paste) => {
+                self.handle_gpu_lost(unprocessed_paste)?;
+            }
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::WallpaperPasteResult(result) => {
+                self.handle_wallpaper_paste_result(result);
+            }
+            WindowMessage::WallpaperClearFailed(error) => {
+                tracing::warn!("could not clear pasted wallpaper: {error}");
+                self.fire_ui_bell();
+            }
+            WindowMessage::SoftwareWallpaperSaved(result) => {
+                self.handle_software_wallpaper_saved(result);
+            }
+            WindowMessage::Command(message) => self.handle_command_message(message),
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
             }
@@ -431,13 +403,9 @@ impl WindowHost {
             }
             return;
         }
-        let ev = match event {
+        match event {
             WindowEvent::CloseRequested => {
-                send(
-                    &self.render,
-                    RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
-                );
-                return;
+                self.request_close_window_sync(None);
             }
 
             WindowEvent::Moved(_) => {
@@ -445,12 +413,10 @@ impl WindowHost {
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
-                return;
             }
             WindowEvent::Resized(size) => {
                 self.update_monitor_size(false);
                 self.handle_resize(size);
-                return;
             }
 
             WindowEvent::RedrawRequested => {
@@ -460,18 +426,26 @@ impl WindowHost {
                     // Permission to draw is not a change to the scene. Keep
                     // wallpaper-only frames eligible for replay.
                     ready.store(true, std::sync::atomic::Ordering::Release);
-                    if let Some(thread) = self.render.thread_handle.thread_handle().get() {
+                    if let Some(wake) = self.gpu.wake()
+                        && let Some(thread) = wake.thread_handle().get()
+                    {
                         thread.unpark();
                     }
                     return;
                 }
                 if let Some(window) = self.window.clone() {
                     present_startup_frame(self, &window);
+                    #[cfg(feature = "hardware-accelerated")]
+                    if self.startup.present_failures >= super::MAX_PRESENT_FAILURES {
+                        self.finish_unblocked_gpu_handoff();
+                    }
                 }
                 if self.startup.presenter.is_none() {
-                    self.render.thread_handle.notify();
+                    #[cfg(feature = "hardware-accelerated")]
+                    {
+                        self.gpu.notify();
+                    }
                 }
-                return;
             }
 
             WindowEvent::Focused(f) => {
@@ -507,16 +481,14 @@ impl WindowHost {
                     super::mouse::update_pointer(self);
                 }
                 self.notify_interaction_changed();
-                return;
             }
 
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
                 sync_window_visibility(self);
                 if !occluded {
-                    self.render.thread_handle.notify();
+                    self.request_frame_after_session_change();
                 }
-                return;
             }
 
             WindowEvent::KeyboardInput {
@@ -538,7 +510,6 @@ impl WindowHost {
                     return;
                 }
                 handle_key_event(self, event, queued_preedit);
-                return;
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -552,17 +523,15 @@ impl WindowHost {
                     self.request_surface_commit();
                 }
                 update_hovered_tab_bar_button(&self.render, None);
-                RenderEvent::ScaleFactorChanged { scale_factor }
+                self.handle_scale_factor_changed(scale_factor);
             }
 
             WindowEvent::ModifiersChanged(mods) => {
                 handle_modifiers_changed(self, mods.state());
-                return;
             }
 
             WindowEvent::CursorMoved { position, .. } => {
                 handle_cursor_moved(self, position.x, position.y, over_another_bar);
-                return;
             }
 
             WindowEvent::CursorLeft { .. } => {
@@ -577,7 +546,6 @@ impl WindowHost {
                     notify_pointer_left(self, tab);
                 }
                 self.notify_interaction_changed();
-                return;
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
@@ -590,7 +558,6 @@ impl WindowHost {
                     button,
                     over_another_bar,
                 );
-                return;
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
@@ -599,12 +566,10 @@ impl WindowHost {
                     MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y, true),
                 };
                 handle_mouse_wheel(self, x, y, pixels);
-                return;
             }
 
-            _ => return,
-        };
-        send(&self.render, ev);
+            _ => {}
+        }
     }
 }
 

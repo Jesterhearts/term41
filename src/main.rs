@@ -15,7 +15,6 @@ mod perf_ctrl_c;
 mod renderer;
 mod session;
 mod split_state;
-mod tab_transfer;
 mod window_host;
 
 use std::ffi::OsString;

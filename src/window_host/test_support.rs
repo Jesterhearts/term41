@@ -270,25 +270,39 @@ pub(crate) fn headless_host() -> (
     WindowHost,
     std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
 ) {
+    use std::sync::Arc;
     use std::sync::mpsc;
 
     let (app_tx, app_rx) = mpsc::channel();
+    let config = config41::Config::default();
+    let render_settings = crate::renderer::RenderRestartSettings::from_config(&config);
+    let proxy = crate::app_events::WindowProxy::headless(app_tx.clone());
+    let host_wake = Arc::new(term41::RenderWake::default());
     let mut host = WindowHost::new(WindowHostInit {
         backdrop: super::WindowBackdrop::inactive(1.0),
         window: None,
         startup: StartupState {
-            launch_presented: false,
+            launch_presented: true,
             software_only: true,
             presenter: None,
             present_failures: 0,
-            tabs: Vec::new(),
             next_redraw: None,
-            release_tx: None,
-            script_output: None,
             #[cfg(feature = "hardware-accelerated")]
             start_time: std::time::Instant::now(),
             #[cfg(feature = "hardware-accelerated")]
             app_started: std::time::Instant::now(),
+        },
+        session: super::WindowSessionInit {
+            tabs: Vec::new(),
+            splits: crate::split_state::TabSplits::default(),
+            active_tab_id: super::ViewId(1),
+            config,
+            render_settings,
+            font_system: font41::FontSystem::embedded(16.0, 1),
+            fit_initial_fonts: false,
+            discover_scripts: false,
+            launch_directory: None,
+            host_wake,
         },
         endpoints: Default::default(),
         active_tab: None,
@@ -296,27 +310,24 @@ pub(crate) fn headless_host() -> (
         launch_environment: None,
         launch_umask: None,
         history_writer: crate::history_runtime::SharedHistoryWriter::new(
-            crate::app_events::WindowEventSender::Headless(app_tx.clone()),
+            crate::app_events::WindowEventSender::Headless(app_tx),
         ),
         render: RenderRuntime {
             #[cfg(feature = "hardware-accelerated")]
             frame_ready: None,
             input_state: Default::default(),
-            event_tx: mpsc::channel().0,
-            transfer_tx: mpsc::channel().0,
-            thread_handle: Default::default(),
-            event_proxy: crate::app_events::WindowProxy::headless(app_tx),
-            config_reload: Default::default(),
+            event_proxy: proxy,
         },
         metrics: WindowMetrics {
             monitor_pixels: None,
             window_size: (640, 384),
+            pending_resize: None,
             initial_size: None,
             initial_grid: Default::default(),
-            new_tab_text: Default::default(),
         },
     });
     host.mouse.position_known = true;
+    host.session.host_wake.take_request();
     (host, app_rx)
 }
 

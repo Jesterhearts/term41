@@ -1,18 +1,20 @@
 //! Terminal session construction.
 //!
 //! A session has one PTY, one [`Terminal`](terminal41::Terminal), and one
-//! terminal task. The render thread owns the [`Tab`](crate::tab_transfer::Tab).
-//! The window thread owns the [`InputEndpoint`](crate::window_host::InputEndpoint).
+//! terminal task. Both [`Tab`] and [`InputEndpoint`](crate::window_host::InputEndpoint)
+//! live on [`WindowHost`](crate::window_host::WindowHost) on the UI thread.
 //! Both new windows and new tabs use this setup.
 
 mod effects;
 mod launch;
 mod route;
+mod tab;
 
 pub(crate) use effects::PendingEffects;
 pub(crate) use effects::WindowEffects;
 pub(crate) use launch::*;
 pub(crate) use route::*;
+pub(crate) use tab::*;
 
 #[cfg(test)]
 mod tests {

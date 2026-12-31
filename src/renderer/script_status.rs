@@ -5,24 +5,27 @@ use config41::Config;
 use renderer41::local_status_line_row;
 use terminal41::TermSnapshot;
 
-use crate::app_events::WindowProxy;
 use crate::scripting::ScriptInput;
 use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
-use crate::tab_transfer::Tab;
-use crate::window_host::SoftwareRendererUpdate;
+use crate::session::Tab;
 use crate::window_host::ViewId;
-use crate::window_host::WindowMessage;
 
 const SCRIPT_STATUS_GENERATION_BIT: u64 = 1 << 63;
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SoftwareScriptOutput {
-    pub tab_id: view41::ViewId,
-    pub title: Option<String>,
-    pub status: Option<StatusText>,
-    pub generation: u64,
+/// Active-tab script title and status text shared with software and GPU
+/// presenters.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ScriptDisplay {
+    pub(crate) title: Option<String>,
+    pub(crate) status: Option<StatusText>,
+    pub(crate) generation: u64,
+}
+
+pub(crate) struct ScriptSyncResult {
+    pub(crate) window_title: Option<String>,
+    pub(crate) display_changed: bool,
 }
 
 #[derive(Default)]
@@ -32,16 +35,26 @@ struct AppliedTitle {
     exit_status: Option<String>,
 }
 
-pub(super) struct ScriptPresentation {
+pub(crate) struct ScriptPresentation {
     scripts: ScriptRuntime,
     applied_title: AppliedTitle,
     last_script_status_text: Option<StatusText>,
     script_status_generation: u64,
-    last_software_script: Option<SoftwareScriptOutput>,
+    current_display: Option<(ViewId, ScriptDisplay)>,
 }
 
 impl ScriptPresentation {
-    pub(super) fn new(
+    pub(crate) fn empty() -> Self {
+        Self {
+            scripts: ScriptRuntime::default(),
+            applied_title: AppliedTitle::default(),
+            last_script_status_text: None,
+            script_status_generation: 1,
+            current_display: None,
+        }
+    }
+
+    pub(crate) fn new(
         config: &Config,
         wake: Arc<term41::RenderWake>,
     ) -> Self {
@@ -54,11 +67,11 @@ impl ScriptPresentation {
             applied_title: AppliedTitle::default(),
             last_script_status_text: None,
             script_status_generation: 1,
-            last_software_script: None,
+            current_display: None,
         }
     }
 
-    pub(super) fn reload(
+    pub(crate) fn reload(
         &mut self,
         config: &Config,
         wake: Arc<term41::RenderWake>,
@@ -72,50 +85,85 @@ impl ScriptPresentation {
         self.script_status_generation = self.script_status_generation.wrapping_add(1).max(1);
     }
 
-    pub(super) fn forget_tab(
+    pub(crate) fn forget_tab(
         &mut self,
         tab_id: ViewId,
     ) {
         self.scripts.forget_tab(tab_id.0);
+        if self
+            .current_display
+            .as_ref()
+            .is_some_and(|(id, _)| *id == tab_id)
+        {
+            self.current_display = None;
+        }
     }
 
-    #[cfg(feature = "hardware-accelerated")]
-    pub(super) fn status_generation(&self) -> u64 {
-        self.script_status_generation
+    pub(crate) fn display_for_tab(
+        &self,
+        tab_id: ViewId,
+    ) -> Option<&ScriptDisplay> {
+        self.current_display
+            .as_ref()
+            .filter(|(id, _)| *id == tab_id)
+            .map(|(_, display)| display)
+    }
+
+    #[cfg(all(test, unix, feature = "hardware-accelerated"))]
+    pub(crate) fn set_test_display(
+        &mut self,
+        tab_id: ViewId,
+        display: ScriptDisplay,
+    ) {
+        self.current_display = Some((tab_id, display));
     }
 
     #[cfg(all(test, unix))]
-    pub(super) fn status(&self) -> (Option<&StatusText>, u64) {
+    pub(crate) fn status(&self) -> (Option<&StatusText>, u64) {
         (
             self.last_script_status_text.as_ref(),
             self.script_status_generation,
         )
     }
 
-    pub(super) fn sync_software_script(
+    pub(crate) fn sync_active_tab(
         &mut self,
-        tabs: &[Tab],
         active_idx: usize,
+        tabs: &[Tab],
         tab_position: (usize, usize),
         snapshot: &TermSnapshot,
-        proxy: &WindowProxy,
-    ) {
-        let script = self.sync_active_tab_script(active_idx, tabs, tab_position, snapshot, proxy);
-        let display = SoftwareScriptOutput {
-            tab_id: tabs[active_idx].id,
-            title: script.title,
-            status: script.status_text,
+    ) -> ScriptSyncResult {
+        let output = if self.scripts.is_empty() {
+            ScriptOutput::default()
+        } else {
+            self.scripts
+                .update(script_input(tabs, active_idx, tab_position, snapshot))
+        };
+        let window_title = self.compute_window_title(
+            active_idx,
+            tabs,
+            tab_position,
+            snapshot.current_title.as_deref(),
+            &output,
+        );
+        self.update_script_status(&output.status_text);
+        let tab_id = tabs[active_idx].id;
+        let display = ScriptDisplay {
+            title: output.title,
+            status: output.status_text,
             generation: self.script_status_generation,
         };
-        if self.last_software_script.as_ref() != Some(&display) {
-            proxy.send_event(WindowMessage::Software(
-                SoftwareRendererUpdate::ScriptOutput(display.clone()),
-            ));
-            self.last_software_script = Some(display);
+        let display_changed = self.current_display.as_ref() != Some(&(tab_id, display.clone()));
+        if display_changed {
+            self.current_display = Some((tab_id, display));
+        }
+        ScriptSyncResult {
+            window_title,
+            display_changed,
         }
     }
 
-    pub(super) fn update_script_status(
+    fn update_script_status(
         &mut self,
         status: &Option<StatusText>,
     ) {
@@ -125,15 +173,14 @@ impl ScriptPresentation {
         }
     }
 
-    pub(super) fn sync_window_title(
+    fn compute_window_title(
         &mut self,
         active_idx: usize,
         tabs: &[Tab],
         tab_position: (usize, usize),
         published_title: Option<&str>,
-        proxy: &WindowProxy,
         script_output: &ScriptOutput,
-    ) {
+    ) -> Option<String> {
         use pty_pipe41::PtyOutputEnd;
         use terminal41::TerminalOutputEnd;
 
@@ -172,7 +219,7 @@ impl ScriptPresentation {
             && self.applied_title.tab_position == position
             && self.applied_title.exit_status == status
         {
-            return;
+            return None;
         }
         let current = AppliedTitle {
             title: base.map(str::to_owned),
@@ -187,38 +234,12 @@ impl ScriptPresentation {
         if let Some(status) = &current.exit_status {
             title.push_str(&format!(" - {status}"));
         }
-        proxy.send_event(WindowMessage::SetTitle(title));
         self.applied_title = current;
-    }
-
-    pub(super) fn sync_active_tab_script(
-        &mut self,
-        active_idx: usize,
-        tabs: &[Tab],
-        tab_position: (usize, usize),
-        snapshot: &TermSnapshot,
-        proxy: &WindowProxy,
-    ) -> ScriptOutput {
-        let output = if self.scripts.is_empty() {
-            ScriptOutput::default()
-        } else {
-            self.scripts
-                .update(script_input(tabs, active_idx, tab_position, snapshot))
-        };
-        self.sync_window_title(
-            active_idx,
-            tabs,
-            tab_position,
-            snapshot.current_title.as_deref(),
-            proxy,
-            &output,
-        );
-        self.update_script_status(&output.status_text);
-        output
+        Some(title)
     }
 }
 
-pub(super) fn script_input(
+fn script_input(
     tabs: &[Tab],
     active_idx: usize,
     tab_position: (usize, usize),

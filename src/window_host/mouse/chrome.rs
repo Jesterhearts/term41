@@ -14,7 +14,6 @@ use super::gutter_popup::close_gutter_popup;
 use super::gutter_popup::popup_hit_at;
 use super::pointer_hit_at;
 use crate::renderer;
-use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::InputState;
 use crate::window_host::ModalInput;
@@ -27,7 +26,6 @@ use crate::window_host::WindowMetrics;
 use crate::window_host::command_editor_view_open_for_input_tab;
 use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::interaction::layout_snapshot;
-use crate::window_host::interaction::send;
 use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::window_is_expanded;
 
@@ -164,13 +162,7 @@ pub(super) fn update_tab_drag(
         renderer::move_tab(&mut state.tab_order, from_idx, to_idx);
         (drag.tab_id, destination)
     };
-    send(
-        &host.render,
-        RenderEvent::ReorderTab {
-            tab_id,
-            destination,
-        },
-    );
+    host.reorder_tab_sync(tab_id, destination);
 }
 
 pub(crate) fn finish_tab_drag(host: &mut WindowHost) {
@@ -712,14 +704,11 @@ pub(super) fn handle_tab_bar_mouse_input(
 }
 
 fn handle_window_button(
-    host: &WindowHost,
+    host: &mut WindowHost,
     button: WindowButton,
 ) {
     match button {
-        WindowButton::Close => send(
-            &host.render,
-            RenderEvent::Action(crate::window_host::RenderAction::CloseWindow),
-        ),
+        WindowButton::Close => host.request_close_window_sync(None),
         WindowButton::Maximize => toggle_maximize(host),
         WindowButton::Minimize => {
             if let Some(window) = &host.window {

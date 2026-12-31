@@ -108,8 +108,6 @@ use crate::app_events::WindowSetup;
 use crate::app_events::WindowStart;
 use crate::instance::LaunchId;
 use crate::instance::ShellLaunch;
-#[cfg(test)]
-use crate::renderer::RenderEvent;
 use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
@@ -120,7 +118,7 @@ use crate::session::SessionSpawnGuard;
 use crate::window_host::MouseRuntime;
 use crate::window_host::SessionLaunchData;
 use crate::window_host::TabId;
-#[cfg(test)]
+#[cfg(all(test, feature = "hardware-accelerated"))]
 use crate::window_host::WindowMessage;
 
 pub(super) enum WindowRequester {
@@ -202,22 +200,6 @@ impl DesktopActivation {
     }
 }
 
-impl PreparedWindow {
-    #[cfg(all(test, unix))]
-    pub(super) fn position(&self) -> Option<WindowPosition> {
-        self.start.position()
-    }
-
-    #[cfg(all(test, unix))]
-    pub(super) fn launch_data(&self) -> SessionLaunchData {
-        SessionLaunchData {
-            directory: self.window.cwd.clone(),
-            environment: self.window.environment.clone(),
-            umask: self.window.umask,
-        }
-    }
-}
-
 impl WindowSetup {
     fn reconcile_config(
         &mut self,
@@ -291,6 +273,10 @@ fn prepare_window(
     umask: Option<u16>,
     events: WindowEventSender,
 ) -> PreparedWindow {
+    // Keep filesystem wallpaper discovery off every window launch critical path
+    // so a slow data directory or busy wallpaper lock never delays or times out
+    // window creation or tab transfers.
+    crate::renderer::pasted_background::spawn_discover_pasted_background(events.clone());
     let config = config41::config();
     let wallpaper = StartupWallpaper::new(&config, events);
     let font_system = tracing::debug_span!("init_font_system").in_scope(|| {

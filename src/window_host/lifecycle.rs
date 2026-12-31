@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use terminal41::KittyKeys;
@@ -11,9 +10,6 @@ use super::ViewId;
 use super::WindowHost;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowProxy;
-use crate::renderer::RenderEvent;
-use crate::session::SessionView;
-use crate::tab_transfer::TabTransfer;
 
 impl WindowHost {
     pub(crate) fn address(&self) -> WindowAddress {
@@ -94,26 +90,17 @@ impl WindowHost {
         self.mouse.pos
     }
 
-    pub(crate) fn install_moved_endpoint(
-        &mut self,
-        id: ViewId,
-        endpoint: InputEndpoint,
-    ) {
-        // The receiving renderer owns the tab before its first frame.
-        *endpoint.route.view.lock() = SessionView {
-            host_wake: self.render.thread_handle.clone(),
-            gpu_wake: None,
-            startup_redraw: None,
-        };
-        self.input.endpoints.insert(id, endpoint);
-    }
-
     pub(crate) fn is_launch_presented(&self) -> bool {
         self.startup.launch_presented
     }
 
     pub(crate) fn mark_launch_presented(&mut self) {
+        if self.session.should_exit {
+            return;
+        }
         self.startup.launch_presented = true;
+        self.session.awaiting_transfer_presentation = false;
+        self.drain_child_exit_notifications();
     }
 
     pub(crate) fn launch_presentation_failure(&self) -> Option<&'static str> {
@@ -163,51 +150,8 @@ impl WindowHost {
         self.keyboard.ime_preedit_active = active;
     }
 
-    pub(crate) fn queue_config_reload(
-        &self,
-        change: config41::ConfigChange,
-    ) {
-        if self.render.config_reload.queue(change) {
-            self.notify_renderer();
-        }
-    }
-
-    pub(crate) fn send_to_renderer(
-        &self,
-        event: RenderEvent,
-    ) {
-        crate::window_host::interaction::send(&self.render, event);
-    }
-
-    pub(crate) fn send_transfer(
-        &self,
-        transfer: TabTransfer,
-    ) -> bool {
-        if self.render.transfer_tx.send(transfer).is_err() {
-            return false;
-        }
-        self.notify_renderer();
-        true
-    }
-
-    pub(crate) fn renderer_wake(&self) -> &Arc<term41::RenderWake> {
-        &self.render.thread_handle
-    }
-
-    pub(crate) fn notify_renderer(&self) {
-        self.renderer_wake().notify();
-    }
-
     pub(crate) fn is_focused(&self) -> bool {
         self.input.window_focused
-    }
-
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn set_focused_for_test(
-        &mut self,
-        focused: bool,
-    ) {
-        self.input.window_focused = focused;
     }
 
     pub(crate) fn history_ui_active(&self) -> bool {

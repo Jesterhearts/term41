@@ -2,7 +2,6 @@ use super::super::quit;
 use super::super::tests::add_quit_test_window;
 use super::sizing::CONFIGURE_SETTLE_TIME;
 use super::*;
-use crate::window_host::SoftwareRendererUpdate;
 
 #[test]
 fn initial_launch_failures_write_one_diagnostic_without_tracing() {
@@ -28,7 +27,7 @@ fn closing_the_last_window_preserves_an_on_time_local_launch() {
     let (events, _) = mpsc::channel();
     let now = Instant::now();
     let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = app.window_table.windows[&source.id]
         .render
         .event_proxy
@@ -56,7 +55,7 @@ fn an_expired_local_launch_releases_shutdown_and_discards_queued_results() {
     let (events, replies) = mpsc::channel();
     let now = Instant::now();
     let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = app.window_table.windows[&source.id]
         .render
         .event_proxy
@@ -136,7 +135,7 @@ fn local_failure_diagnostic_survives_reuse_of_the_requesting_window_id() {
     let (events, _) = mpsc::channel();
     let now = Instant::now();
     let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let address = WindowAddress {
         generation: 2,
         ..source
@@ -353,8 +352,6 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
     use winit::event::MouseButton;
 
     let (mut host, _) = crate::window_host::headless_host();
-    let (tx, rx) = mpsc::channel();
-    host.render.event_tx = tx;
     {
         let mut state = host.render.input_state.lock();
         state.cell_width = 8;
@@ -386,16 +383,10 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
     }
     assert!(host.mouse.position_known);
     assert_eq!(host.mouse_pos(), (position.x, position.y));
-    let is_close = |event| {
-        matches!(
-            event,
-            RenderEvent::Action(crate::window_host::RenderAction::CloseWindow)
-        )
-    };
-    assert!(!rx.try_iter().any(is_close));
+    assert!(!host.session.should_exit);
 
     CapturedWindowEvent::capture(click(ElementState::Pressed), |_| None).deliver(&mut host, false);
-    assert!(rx.try_iter().any(is_close));
+    assert!(host.session.should_exit);
 }
 
 #[cfg(unix)]
@@ -530,6 +521,7 @@ fn native_quit_releases_blocked_preparation_and_the_worker_discards_its_result()
 #[test]
 fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
     let (mut window, _) = crate::window_host::headless_host();
+    window.startup.launch_presented = false;
     let address = window.render.event_proxy.address;
     let now = Instant::now();
     window.startup.software_only = true;
@@ -543,14 +535,20 @@ fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
     window.startup.launch_presented = false;
     window.startup.software_only = false;
     assert_eq!(window.launch_presentation_failure(), None);
-    assert!(
-        window
-            .handle_message(WindowMessage::Software(SoftwareRendererUpdate::Use))
-            .is_err()
-    );
+    #[cfg(feature = "hardware-accelerated")]
+    {
+        window.gpu = crate::window_host::gpu::GpuState::Preparing {
+            startup_background: None,
+        };
+        assert!(
+            window
+                .handle_message(WindowMessage::GpuPrepared(None))
+                .is_err()
+        );
+    }
 
     let mut app = AppHost::new(window.render.event_proxy.event_sender(), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = app.window_table.windows[&source.id]
         .render
         .event_proxy
@@ -590,9 +588,12 @@ fn software_restoration_failure_is_reported_after_the_first_frame() {
         .insert(address, PendingPresentation::Initial);
     window.startup.launch_presented = true;
     app.window_presented(address);
-    let result = window.handle_message(WindowMessage::Software(SoftwareRendererUpdate::Restore(
-        Box::new(FontSystem::new(None, 14.0, 1)),
-    )));
+    let commands = Arc::new(crate::renderer::hardware::GpuCommandQueue::new());
+    window.gpu = crate::window_host::gpu::GpuState::test_active(
+        commands,
+        Arc::new(term41::RenderWake::default()),
+    );
+    let result = window.handle_message(WindowMessage::GpuLost(None));
     app.window_table.windows.insert(address.id, window);
     app.close_window(address.id, result);
 
@@ -609,7 +610,7 @@ fn failure_before_the_first_frame_uses_the_launch_reply() {
     let address = window.render.event_proxy.address;
     let proxy = window.render.event_proxy.clone();
     let mut app = AppHost::new(proxy.event_sender(), None, None, Instant::now());
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = app.window_table.windows[&source.id]
         .render
         .event_proxy
@@ -669,6 +670,7 @@ fn a_late_first_frame_does_not_complete_the_expired_request_or_close_the_window(
     assert!(app.launch.pending_presentations.is_empty());
 }
 
+#[cfg(feature = "hardware-accelerated")]
 #[test]
 fn a_renderer_failure_after_forwarded_launch_expiry_uses_the_window_diagnostic() {
     let (window, _) = crate::window_host::headless_host();
@@ -681,7 +683,7 @@ fn a_renderer_failure_after_forwarded_launch_expiry_uses_the_window_diagnostic()
         deadline,
     );
     app.window_table.windows.insert(address.id, window);
-    app.window_table.running_renderers.insert(address);
+    app.window_table.running_gpu_presenters.insert(address);
     app.launch.pending_presentations.insert(
         address,
         PendingPresentation::Requested(WindowRequester::Broker(LaunchId::with_deadline(deadline))),
@@ -689,14 +691,14 @@ fn a_renderer_failure_after_forwarded_launch_expiry_uses_the_window_diagnostic()
 
     app.launch
         .expire_forwarded_windows(app.server.as_ref(), deadline);
-    app.renderer_stopped(address, Err("renderer stopped before its first frame"));
+    app.gpu_presenter_stopped(address, Err("gpu presenter stopped before its first frame"));
 
     assert!(app.launch.pending_presentations.is_empty());
     assert!(!app.window_table.windows.contains_key(&address.id));
     assert_eq!(app.exit_status, ExitCode::FAILURE);
     assert_eq!(
         app.window_failure_diagnostic,
-        Some("renderer stopped before its first frame")
+        Some("gpu presenter stopped before its first frame")
     );
 }
 
@@ -844,7 +846,7 @@ fn local_session_timeout_cancels_the_worker_and_reports_the_possible_start() {
     let (events, _) = mpsc::channel();
     let now = Instant::now();
     let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = app.window_table.windows[&source.id]
         .render
         .event_proxy
@@ -1235,7 +1237,7 @@ fn closing_a_configuring_window_releases_the_shell_without_publishing_it() {
     let phase = WindowLaunchPhase::Configuring(Box::new(config));
     let (events, _) = mpsc::channel();
     let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
-    let (source, _) = add_quit_test_window(&mut app, 1);
+    let source = add_quit_test_window(&mut app, 1);
     let requester = WindowRequester::Local(
         app.window_table.windows[&source.id]
             .render
