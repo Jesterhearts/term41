@@ -184,7 +184,7 @@ the same session.
 | Window and cell size reports                   | Supported   | `CSI 18 t` reports the grid. `CSI 19 t` reports monitor capacity in cells when available.         |
 | XTVERSION-style reports                        | Supported   | Coarse terminal version reporting.                                                                |
 | Synchronized output (`DECSET 2026`)            | Supported   | Buffered painting during synchronized update windows.                                             |
-| Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering and font-based widths for ambiguous characters.     |
+| Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering with deterministic cell widths.                     |
 | In-band resize (`DECSET 2048`)                 | Supported   | Reports the main text area in cells and pixels on enable and resize.                              |
 | OSC 133 shell integration                      | Supported   | Prompt, command, output, and exit-status marks.                                                   |
 | OSC 633 shell integration                      | Supported   | VS Code-compatible safe subset mapped into the prompt model.                                      |
@@ -207,9 +207,11 @@ window event arrives.
 
 [Grapheme mode](https://github.com/contour-terminal/terminal-unicode-core) is off by default. Apps
 can query it with `CSI ? 2027 $ p`, enable it with `CSI ? 2027 h`, and restore the usual text
-handling with `CSI ? 2027 l`. While enabled, it takes precedence over the legacy shell emoji
-setting. East Asian Ambiguous characters use one or two cells based on the selected font's advance.
-Box-drawing and block characters still occupy one cell so terminal artwork stays aligned.
+handling with `CSI ? 2027 l`. While enabled, it takes precedence over the `[compatibility].emoji`
+setting. Cell widths use deterministic Unicode rules and do not depend on the selected font. East
+Asian Ambiguous characters, box-drawing and block characters, and Kitty Unicode placeholders occupy
+one cell so cursor tracking and terminal artwork stay aligned. East Asian Wide and Fullwidth
+characters and wide emoji clusters occupy two cells.
 
 Tab headers show a spinner while work is running and a small bar when a percentage is available.
 Paused, blocked, done, and error states have their own icons. Hover over a tab to see its reported
