@@ -355,12 +355,14 @@ pub struct TerminalProcessor {
     remaining_macro_bytes: usize,
     remaining_macro_invocations: usize,
     repeat: Option<(bool, u16)>,
+    pending_offload: Option<Box<crate::offload::OffloadJob>>,
 }
 
 pub(crate) struct BatchBudget {
     pub deadline: Instant,
     pub remaining_repeats: u16,
     pub pace_scroll: bool,
+    pub allow_async_offload: bool,
     #[cfg(test)]
     checks_before_deadline: std::cell::Cell<Option<usize>>,
 }
@@ -376,6 +378,7 @@ impl BatchBudget {
             deadline,
             remaining_repeats,
             pace_scroll,
+            allow_async_offload: false,
             #[cfg(test)]
             checks_before_deadline: Default::default(),
         }
@@ -438,8 +441,9 @@ impl TerminalAccess<'_, '_> {
                 {
                     work()
                 }
-                // Let Tokio hand other tabs to another worker during image
-                // decoding. Tests and embedders can use a single-thread
+                // Let Tokio hand other tabs to another worker during remaining
+                // synchronous off-lock work (such as large OSC or transfer
+                // chunk decoding). Tests and embedders can use a single-thread
                 // runtime.
                 #[cfg(feature = "native-session")]
                 if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -462,6 +466,22 @@ impl TerminalAccess<'_, '_> {
     ) -> Option<T> {
         let before = token(self.pane());
         let output = self.without_lock(work);
+        (token(self.pane()) == before).then_some(output)
+    }
+
+    /// Release the shared terminal lock without invoking Tokio `block_in_place`
+    /// handoff, returning `Some(output)` only when `token(pane)` is unchanged.
+    /// Used for copying payloads before spawning async offloads.
+    pub(crate) fn unlocked_unchanged<G: PartialEq, T>(
+        &mut self,
+        token: impl Fn(&PaneCore) -> G,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let before = token(self.pane());
+        let output = match self {
+            Self::Exclusive(_) | Self::Session(_) => work(),
+            Self::Shared(guard) => MutexGuard::unlocked(guard, work),
+        };
         (token(self.pane()) == before).then_some(output)
     }
 }
@@ -561,6 +581,7 @@ impl TerminalProcessor {
             remaining_macro_bytes: 1024 * 1024,
             remaining_macro_invocations: 256,
             repeat: None,
+            pending_offload: None,
         }
     }
 
@@ -785,38 +806,23 @@ impl TerminalProcessor {
         mut budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
     ) -> usize {
-        let standalone = matches!(
-            access,
-            TerminalAccess::Exclusive(_) | TerminalAccess::Session(_)
-        );
-        let (pane, views) = access.parts();
-        if self.payload_deadline_pane(pane).is_some() {
+        let pace_scroll = budget.as_ref().is_some_and(|budget| budget.pace_scroll);
+        if self.payload_deadline_pane(access.pane()).is_some() {
+            let pane = access.pane();
             self.expire_payloads_pane(pane, Instant::now());
         }
-        let baseline = BatchBaseline {
-            standalone,
-            viewport: (pane.viewport.cols, pane.viewport.rows),
-            pointer: pane.modes.pointer,
-            input_context: crate::InputMirror::capture_pane(pane),
-            view_input: crate::snapshot_dirty::ViewInputContextBaseline::capture(pane, views),
-            scroll: pane.scroll_generation(),
-            pace_scroll: budget.as_ref().is_some_and(|budget| budget.pace_scroll),
-        };
-        // Keep committed host replies and earlier slices ahead of this slice.
-        // Commands write directly to an empty reply stream, since an earlier
-        // guarded reply or pending encoding must not affect their dispatch.
-        let mut earlier_replies = take_pty_replies(effects);
-        let mut host_effects = TerminalEffects::default();
-        drain_host_reports(pane, &mut host_effects);
-        if standalone {
-            host_effects.encode_clipboard_replies();
-        }
-        earlier_replies.extend(take_pty_replies(&mut host_effects));
-        effects.extend_in_pty_order(host_effects, &mut pane.pending_clipboard_read);
-        let earlier_resize = std::mem::take(&mut effects.text_area_changed);
+        let scope = BatchScope::begin(&mut access, effects, pace_scroll, true);
         let mut root_offset = 0;
 
         while !budget.as_ref().is_some_and(|budget| budget.exhausted()) {
+            if self.pending_offload.is_some() {
+                if budget.as_ref().is_some_and(|b| b.allow_async_offload) {
+                    break;
+                }
+                let job = self.pending_offload.take().expect("pending offload");
+                self.run_offload_inline(&mut access, job, effects);
+                continue;
+            }
             if self.repeat.is_some() {
                 let (pane, views) = access.parts();
                 self.run_repeat_slice(
@@ -824,9 +830,11 @@ impl TerminalProcessor {
                     views,
                     budget.as_deref_mut(),
                     effects,
-                    baseline.pace_scroll,
+                    scope.baseline.pace_scroll,
                 );
-                if baseline.pace_scroll && access.pane().pace_scroll_since(baseline.scroll) {
+                if scope.baseline.pace_scroll
+                    && access.pane().pace_scroll_since(scope.baseline.scroll)
+                {
                     break;
                 }
                 continue;
@@ -848,23 +856,91 @@ impl TerminalProcessor {
                 slice,
                 budget.as_deref(),
                 effects,
-                &baseline,
+                &scope.baseline,
             );
             *offset += outcome.consumed;
             let input_finished = *offset == bytes.len();
+            if let dispatch::PendingApplication::Offload(job) = outcome.pending {
+                if budget.as_ref().is_some_and(|b| b.allow_async_offload) {
+                    self.pending_offload = Some(job);
+                    break;
+                }
+                self.run_offload_inline(&mut access, job, effects);
+                if outcome.yielded {
+                    break;
+                }
+                if !input_finished {
+                    continue;
+                }
+                if !self.apply_pending_application(
+                    access.pane(),
+                    dispatch::PendingApplication::None,
+                    true,
+                ) {
+                    break;
+                }
+                continue;
+            }
             if outcome.yielded
                 || !self.apply_pending_application(access.pane(), outcome.pending, input_finished)
             {
                 break;
             }
         }
-        let (pane, views) = access.parts();
-        finalize_batch(pane, views, effects, baseline);
-        effects.text_area_changed |= earlier_resize;
-        earlier_replies.extend(take_pty_replies(effects));
-        effects.host_bytes = earlier_replies.host_bytes;
-        effects.clipboard_replies = earlier_replies.clipboard_replies;
+        scope.finish(&mut access, effects);
         root_offset
+    }
+
+    fn run_offload_inline(
+        &mut self,
+        access: &mut TerminalAccess<'_, '_>,
+        mut job: Box<crate::offload::OffloadJob>,
+        effects: &mut TerminalEffects,
+    ) {
+        loop {
+            let reply_start = effects.host_bytes.len();
+            let completed = job.run();
+            let next = crate::offload::complete_offload(access, completed, effects);
+            if effects.host_bytes.len() != reply_start {
+                access
+                    .pane()
+                    .pending_clipboard_read
+                    .defer_host_replies(effects, reply_start);
+            }
+            match next {
+                Some(follow_up) => job = follow_up,
+                None => break,
+            }
+        }
+    }
+
+    #[cfg(feature = "native-session")]
+    pub(crate) fn has_pending_offload(&self) -> bool {
+        self.pending_offload.is_some()
+    }
+
+    #[cfg(feature = "native-session")]
+    pub(crate) fn take_pending_offload(&mut self) -> Option<Box<crate::offload::OffloadJob>> {
+        self.pending_offload.take()
+    }
+
+    #[cfg(feature = "native-session")]
+    pub(crate) fn complete_offload(
+        &mut self,
+        mut access: TerminalAccess<'_, '_>,
+        completed: crate::offload::CompletedOffload,
+        effects: &mut TerminalEffects,
+    ) {
+        let scope = BatchScope::begin(&mut access, effects, false, false);
+        let reply_start = effects.host_bytes.len();
+        self.pending_offload = crate::offload::complete_offload(&mut access, completed, effects);
+        if effects.host_bytes.len() != reply_start {
+            access
+                .pane()
+                .pending_clipboard_read
+                .defer_host_replies(effects, reply_start);
+        }
+        scope.finish(&mut access, effects);
     }
 
     fn run_repeat_slice(
@@ -901,7 +977,8 @@ impl TerminalProcessor {
         let stack_depth = self.frames.len();
         let frame = self.frames.last_mut().expect("parser frame");
         match pending {
-            dispatch::PendingApplication::ResetTextEncoding => unreachable!(),
+            dispatch::PendingApplication::ResetTextEncoding
+            | dispatch::PendingApplication::Offload(_) => unreachable!(),
             dispatch::PendingApplication::Repeat {
                 status_line,
                 remaining,
@@ -952,7 +1029,8 @@ impl TerminalProcessor {
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.repeat.is_some()
+        self.pending_offload.is_some()
+            || self.repeat.is_some()
             || !self.macro_inputs.is_empty()
             || self.frames[0].parser.has_buffered_work()
     }
@@ -965,6 +1043,7 @@ impl TerminalProcessor {
         let pane = access.pane();
         self.frames[0].discard_payload();
         self.frames[0].pending_osc = None;
+        pane.images.mark_reset();
         pane.images.cancel_kitty_upload();
         pane.images.cancel_iterm_upload();
         pane.protocol.kitty_transfers.clear();
@@ -986,6 +1065,68 @@ struct BatchBaseline {
     view_input: crate::snapshot_dirty::ViewInputContextBaseline,
     scroll: u64,
     pace_scroll: bool,
+}
+
+struct BatchScope {
+    baseline: BatchBaseline,
+    earlier_replies: TerminalEffects,
+    earlier_resize: bool,
+}
+
+impl BatchScope {
+    fn begin(
+        access: &mut TerminalAccess<'_, '_>,
+        effects: &mut TerminalEffects,
+        pace_scroll: bool,
+        drain_host: bool,
+    ) -> Self {
+        let standalone = matches!(
+            access,
+            TerminalAccess::Exclusive(_) | TerminalAccess::Session(_)
+        );
+        let (pane, views) = access.parts();
+        let baseline = BatchBaseline {
+            standalone,
+            viewport: (pane.viewport.cols, pane.viewport.rows),
+            pointer: pane.modes.pointer,
+            input_context: crate::InputMirror::capture_pane(pane),
+            view_input: crate::snapshot_dirty::ViewInputContextBaseline::capture(pane, views),
+            scroll: pane.scroll_generation(),
+            pace_scroll,
+        };
+        // Keep committed host replies and earlier slices ahead of this slice.
+        // Commands write directly to an empty reply stream, since an earlier
+        // guarded reply or pending encoding must not affect their dispatch.
+        let mut earlier_replies = take_pty_replies(effects);
+        if drain_host {
+            let mut host_effects = TerminalEffects::default();
+            drain_host_reports(pane, &mut host_effects);
+            if standalone {
+                host_effects.encode_clipboard_replies();
+            }
+            earlier_replies.extend(take_pty_replies(&mut host_effects));
+            effects.extend_in_pty_order(host_effects, &mut pane.pending_clipboard_read);
+        }
+        let earlier_resize = std::mem::take(&mut effects.text_area_changed);
+        Self {
+            baseline,
+            earlier_replies,
+            earlier_resize,
+        }
+    }
+
+    fn finish(
+        mut self,
+        access: &mut TerminalAccess<'_, '_>,
+        effects: &mut TerminalEffects,
+    ) {
+        let (pane, views) = access.parts();
+        finalize_batch(pane, views, effects, self.baseline);
+        effects.text_area_changed |= self.earlier_resize;
+        self.earlier_replies.extend(take_pty_replies(effects));
+        effects.host_bytes = self.earlier_replies.host_bytes;
+        effects.clipboard_replies = self.earlier_replies.clipboard_replies;
+    }
 }
 
 struct SliceOutcome {
@@ -1067,7 +1208,7 @@ fn parse_frame_slice(
                 check_deadline = true;
                 let (pane, views) = access.parts();
                 pane.settle_scrollback_with_views(views);
-                dcs::dispatch_hook(hook, access, effects);
+                pending = dcs::dispatch_hook(hook, access, effects);
             }
             dcs::HookAccumulation::NotDcs(action) => {
                 use vtepp::Action;

@@ -99,6 +99,7 @@ impl<'a> ControlState<'a> {
         self.metadata.right_prompt = Default::default();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
+        self.images.mark_reset();
         self.images.cancel_iterm_upload();
         self.protocol.kitty_transfers.clear();
         self.protocol.notifications.clear();

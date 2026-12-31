@@ -845,13 +845,47 @@ fn restore_chunk(
     Some(result)
 }
 
+pub(crate) struct ArchiveOffload {
+    members: ArchiveMembers,
+    limit: usize,
+    id: String,
+    fid: String,
+    mode: crate::C1Mode,
+    quiet: u8,
+    reset_token: ProtocolRevision,
+}
+
+pub(crate) struct CompletedArchiveOffload {
+    download: Result<ItermDownload, &'static str>,
+    id: String,
+    fid: String,
+    mode: crate::C1Mode,
+    quiet: u8,
+    reset_token: ProtocolRevision,
+}
+
+impl ArchiveOffload {
+    pub(crate) fn run(self) -> CompletedArchiveOffload {
+        let download = archive::build(self.members, self.limit);
+        CompletedArchiveOffload {
+            download,
+            id: self.id,
+            fid: self.fid,
+            mode: self.mode,
+            quiet: self.quiet,
+            reset_token: self.reset_token,
+        }
+    }
+}
+
 pub(super) fn apply(
     parsed: TransferPacket<'_>,
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-) {
+) -> crate::dispatch::PendingApplication {
     if let Some(chunk) = Chunk::from_packet(&parsed) {
-        return apply_data_chunk(access, effects, chunk);
+        apply_data_chunk(access, effects, chunk);
+        return crate::dispatch::PendingApplication::None;
     }
     let terminal = access.pane();
     let limit = terminal.protocol.limits.inline_graphics_payload_bytes;
@@ -867,15 +901,44 @@ pub(super) fn apply(
         .kitty_transfers
         .apply(parsed, limit, mode, effects)
     else {
-        return;
+        return crate::dispatch::PendingApplication::None;
     };
 
-    let download = access.without_lock(move || archive::build(members, limit));
+    crate::dispatch::PendingApplication::Offload(Box::new(
+        crate::offload::OffloadJob::KittyTransferArchive(ArchiveOffload {
+            members,
+            limit,
+            id: id.to_owned(),
+            fid: fid.to_owned(),
+            mode,
+            quiet,
+            reset_token,
+        }),
+    ))
+}
+
+pub(crate) fn complete_archive(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: CompletedArchiveOffload,
+    effects: &mut TerminalEffects,
+) {
     let terminal = access.pane();
-    let Some(error) = offer_archive(&terminal.protocol, reset_token, effects, download) else {
+    let Some(error) = offer_archive(
+        &terminal.protocol,
+        completed.reset_token,
+        effects,
+        completed.download,
+    ) else {
         return;
     };
-    reply(effects, mode, quiet, id, fid, Err(error));
+    reply(
+        effects,
+        completed.mode,
+        completed.quiet,
+        &completed.id,
+        &completed.fid,
+        Err(error),
+    );
 }
 
 fn offer_archive(

@@ -159,19 +159,23 @@ pub(super) fn handle_osc(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
     pending: Option<&PendingOscGuard>,
-) {
+) -> crate::dispatch::PendingApplication {
     let (prefix, rest) = split_osc(payload);
     let Some(command) = osc_number(prefix).and_then(|number| OscCommand::try_from(number).ok())
     else {
-        return;
+        return crate::dispatch::PendingApplication::None;
     };
     // These handlers bind incoming data to an active write before decoding.
     match command {
         OscCommand::KittyTransfer => {
             if pending.is_none_or(|guard| guard.accepts_transfer(&access.pane().protocol)) {
-                kitty_transfer::apply(kitty_transfer::parse_transfer(rest), access, effects);
+                return kitty_transfer::apply(
+                    kitty_transfer::parse_transfer(rest),
+                    access,
+                    effects,
+                );
             }
-            return;
+            return crate::dispatch::PendingApplication::None;
         }
         OscCommand::KittyClipboard => {
             if let Some(packet) = kitty_clipboard::parse_clipboard(rest)
@@ -180,7 +184,7 @@ pub(super) fn handle_osc(
             {
                 kitty_clipboard::apply(packet, access, effects);
             }
-            return;
+            return crate::dispatch::PendingApplication::None;
         }
         _ => {}
     }
@@ -192,13 +196,14 @@ pub(super) fn handle_osc(
         if matches!(action, ParsedOscAction::Clipboard(_))
             && access.pane().protocol.feature_permissions.clipboard != permissions
         {
-            return;
+            return crate::dispatch::PendingApplication::None;
         }
         action
     } else {
         parse_osc_with_permissions(command, payload, rest, permissions)
     };
     apply_parsed_osc(action, terminator, access, effects);
+    crate::dispatch::PendingApplication::None
 }
 
 #[cfg(test)]

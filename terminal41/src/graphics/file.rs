@@ -67,12 +67,19 @@ pub(crate) fn apply_kitty_file_with_access(
         )
     };
     let mut effects = TerminalEffects::default();
-    apply_decoded_kitty_file(
+    if let Some(frame_offload) = apply_decoded_kitty_file(
         &mut access,
         file.request,
         file.image,
         &mut effects.host_bytes,
-    );
+    ) {
+        let completed = access.without_lock(|| frame_offload.run());
+        let (pane, views) = access.parts();
+        let baseline = ProtocolBaseline::capture(pane, views, false);
+        animation::commit_rendered_frame(&mut access, completed, &mut effects.host_bytes);
+        let (pane, views) = access.parts();
+        baseline.reconcile(pane, views, DirtyHint::SCREEN);
+    }
     let (pane, views) = access.parts();
     pane.settle_scrollback_with_views(views);
     let pane_mirror_changed = pane_before != crate::InputMirror::capture_pane(pane);
@@ -140,12 +147,17 @@ impl KittyFileRequest {
         self.allowed_by_pane(terminal.pane())
     }
 
+    /// Policy generation captured when this request was admitted.
+    pub(crate) fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
     /// Pane-level version of [`Self::allowed_by`].
     pub fn allowed_by_pane(
         &self,
         pane: &PaneCore,
     ) -> bool {
-        self.policy_generation == pane.protocol.kitty_file_policy_generation
+        self.policy_generation == pane.protocol.kitty_file_policy_generation()
             && self.permitted_by(&pane.protocol.feature_permissions)
     }
 
@@ -620,15 +632,17 @@ pub(super) fn apply_decoded_kitty_file(
     request: KittyFileRequest,
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
-) {
+) -> Option<animation::KittyFrameRenderOffload> {
     let preserve_reading = matches!(request.action, KittyFileAction::Transmit { .. });
     let baseline = {
         let (pane, views) = access.parts();
         ProtocolBaseline::capture(pane, views, preserve_reading)
     };
-    let hint = apply_decoded_kitty_file_request(access, request, decoded, pending_output);
+    let (hint, offload) =
+        apply_decoded_kitty_file_request(access, request, decoded, pending_output);
     let (pane, views) = access.parts();
     baseline.reconcile(pane, views, hint);
+    offload
 }
 
 fn apply_decoded_kitty_file_request(
@@ -636,11 +650,11 @@ fn apply_decoded_kitty_file_request(
     request: KittyFileRequest,
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
-) -> DirtyHint {
+) -> (DirtyHint, Option<animation::KittyFrameRenderOffload>) {
     let terminal = access.pane();
     if !request.allowed_by_pane(terminal) {
         deny_kitty_file_request(request, pending_output);
-        return DirtyHint::NONE;
+        return (DirtyHint::NONE, None);
     }
     if let Some(revision) = &request.root {
         let key = request.reply.image.image_id;
@@ -657,7 +671,7 @@ fn apply_decoded_kitty_file_request(
                 request.c1_mode,
                 pending_output,
             );
-            return DirtyHint::NONE;
+            return (DirtyHint::NONE, None);
         }
         terminal.images.pending_kitty_files.roots.remove(&key);
     }
@@ -675,7 +689,7 @@ fn apply_decoded_kitty_file_request(
             request.c1_mode,
             pending_output,
         );
-        return DirtyHint::NONE;
+        return (DirtyHint::NONE, None);
     }
     let reply = &request.reply;
     match (request.action, decoded) {
@@ -709,7 +723,7 @@ fn apply_decoded_kitty_file_request(
                     pending_output,
                 );
             } else {
-                animation::finish_frame(
+                let offload = animation::finish_frame(
                     reply,
                     &params,
                     image_id,
@@ -719,7 +733,7 @@ fn apply_decoded_kitty_file_request(
                     request.c1_mode,
                     pending_output,
                 );
-                return DirtyHint::SCREEN;
+                return (DirtyHint::NONE, offload);
             }
         }
         (KittyFileAction::Query(_), Ok(_)) => {
@@ -776,7 +790,7 @@ fn apply_decoded_kitty_file_request(
                     request.c1_mode,
                     pending_output,
                 );
-                return DirtyHint::NONE;
+                return (DirtyHint::NONE, None);
             }
             finish_kitty_transmission(
                 reply,
@@ -787,10 +801,10 @@ fn apply_decoded_kitty_file_request(
                 request.c1_mode,
                 pending_output,
             );
-            return DirtyHint::SCREEN;
+            return (DirtyHint::SCREEN, None);
         }
     }
-    DirtyHint::NONE
+    (DirtyHint::NONE, None)
 }
 
 pub(crate) fn deny_kitty_file_request(

@@ -1,5 +1,7 @@
 //! Sixel rasterizer.
 
+use std::borrow::Cow;
+
 use atoi::FromRadix10Checked;
 use palette::Srgb;
 use palette::Srgba;
@@ -45,10 +47,13 @@ impl RasterExtent {
     }
 }
 
-/// Validated raster dimensions and the immutable payload that produced them.
+/// Validated raster dimensions and the payload that produced them.
+///
+/// Borrowed rasters (`SixelRaster<'a>`) avoid copying for synchronous callers,
+/// while owned rasters (`SixelRaster<'static>`) can be sent to a worker thread.
 #[derive(Clone)]
 pub struct SixelRaster<'a> {
-    string: &'a [u8],
+    string: Cow<'a, [u8]>,
     background: Srgba<u8>,
     width: usize,
     height: usize,
@@ -56,6 +61,36 @@ pub struct SixelRaster<'a> {
     display_height: usize,
     bytes: usize,
     max_bytes: usize,
+}
+
+/// Check dimensions and paint work without allocating pixel storage, retaining
+/// ownership of `string` so rendering can run on another thread.
+pub fn measure_sixel_owned(
+    params: Params,
+    string: Vec<u8>,
+    max_bytes: usize,
+    background: Srgb<u8>,
+) -> Option<SixelRaster<'static>> {
+    let SixelRaster {
+        background,
+        width,
+        height,
+        display_width,
+        display_height,
+        bytes,
+        max_bytes,
+        ..
+    } = measure_sixel(params, &string, max_bytes, background)?;
+    Some(SixelRaster {
+        string: Cow::Owned(string),
+        background,
+        width,
+        height,
+        display_width,
+        display_height,
+        bytes,
+        max_bytes,
+    })
 }
 
 /// Parse DCS sixel parameters and payload bytes into a static RGBA image.
@@ -118,7 +153,7 @@ pub fn measure_sixel(
     let display_height = height.checked_mul(pan)?.div_ceil(short);
     let bytes = checked_size(display_width, display_height, max_bytes)?;
     Some(SixelRaster {
-        string,
+        string: Cow::Borrowed(string),
         background,
         width,
         height,
@@ -143,7 +178,7 @@ impl SixelRaster<'_> {
     }
 
     /// Paint into one RGBA buffer after the caller approves its byte cost.
-    pub fn render(self) -> Option<DecodedImage> {
+    pub fn render(&self) -> Option<DecodedImage> {
         let size = self.size();
         self.render_padded(size)
     }
@@ -151,7 +186,7 @@ impl SixelRaster<'_> {
     /// Paint at the top left of a single RGBA buffer with transparent padding.
     /// Reject a canvas smaller than the raster or beyond the measured limits.
     pub fn render_padded(
-        self,
+        &self,
         (width, height): (u32, u32),
     ) -> Option<DecodedImage> {
         let stride = width as usize;
@@ -164,7 +199,7 @@ impl SixelRaster<'_> {
         let source = &mut output[..self.width * self.height];
         source.fill(self.background);
         scan(
-            self.string,
+            &self.string,
             self.background.alpha != 0,
             self.max_bytes,
             None,

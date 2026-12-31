@@ -109,6 +109,7 @@ pub(crate) enum PendingApplication {
     ResetTextEncoding,
     Macro(u16),
     Repeat { status_line: bool, remaining: u16 },
+    Offload(Box<crate::offload::OffloadJob>),
 }
 
 pub(super) fn apply_basic_action(
@@ -204,7 +205,7 @@ pub(super) fn apply_osc_action(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
     pending: Option<&crate::osc::PendingOscGuard>,
-) {
+) -> PendingApplication {
     match action {
         OscAction::TextSizing(data) => {
             let terminal = access.pane();
@@ -220,6 +221,7 @@ pub(super) fn apply_osc_action(
                 terminal.modes.grapheme_mode,
                 terminal.ambiguous_width,
             );
+            PendingApplication::None
         }
         OscAction::Standard(data, terminator) => {
             handle_osc(data, terminator, access, effects, pending)

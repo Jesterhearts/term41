@@ -1,17 +1,22 @@
 use std::sync::Arc;
 
 use image41::DecodedImage;
+use image41::sixel::SixelRaster;
+use palette::Srgb;
 use utils41::Instant;
+use vtepp::Params;
 
 use super::layout::image_layout;
 use crate::PaneCore;
 use crate::PlacedImage;
 use crate::Screen;
+use crate::offload::OffloadJob;
 use crate::processing::TerminalAccess;
 use crate::screen;
 use crate::screen::placement::PlacementKind;
 use crate::screen::placement::SixelPlacementGeometry;
 use crate::screen::placement::advance_cursor_after_inline_image;
+use crate::screen::placement::budget::RenderCharge;
 use crate::screen::placement::budget::inline_placement_fits;
 use crate::screen::placement::budget::replacement_fits;
 use crate::screen::placement::retain_inline_replacement;
@@ -142,7 +147,7 @@ fn plan_sixel_placement(
 }
 
 pub(super) fn render_sixel(
-    raster: image41::sixel::SixelRaster<'_>,
+    raster: &image41::sixel::SixelRaster<'_>,
     plan: &SixelPlan,
 ) -> Option<DecodedImage> {
     let SixelPlan::Composite {
@@ -218,27 +223,129 @@ pub(super) fn sixel_plan(
     )
 }
 
-pub(crate) fn render_and_place_sixel(
-    access: &mut TerminalAccess<'_, '_>,
-    raster: image41::sixel::SixelRaster<'_>,
-) -> Option<(ProtocolBaseline, DirtyHint)> {
-    let mut plan = sixel_plan(access.pane(), &raster)?;
-    // Allow one retry for a resize so repeated changes cannot stall the parser.
-    for _ in 0..2 {
-        let pane = access.pane();
-        let _charge = pane.images.render_budget.reserve(
-            plan.output_bytes(&raster),
-            pane.protocol.limits.inline_graphics_decoded_bytes,
-        )?;
-        let image = access.without_lock(|| render_sixel(raster.clone(), &plan))?;
-        let (pane, views) = access.parts();
-        let baseline = ProtocolBaseline::capture(pane, views, true);
-        match try_place_sixel(pane, &raster, image, plan) {
-            Ok(hint) => return Some((baseline, hint)),
-            Err(retry) => plan = retry,
+pub(crate) struct SixelMeasureOffload {
+    params: Params,
+    payload: Vec<u8>,
+    limit: usize,
+    background: Srgb<u8>,
+}
+
+pub(crate) struct CompletedSixelMeasureOffload {
+    raster: Option<SixelRaster<'static>>,
+}
+
+impl SixelMeasureOffload {
+    pub(crate) fn new(
+        params: Params,
+        payload: Vec<u8>,
+        limit: usize,
+        background: Srgb<u8>,
+    ) -> Self {
+        Self {
+            params,
+            payload,
+            limit,
+            background,
         }
     }
-    None
+
+    pub(crate) fn run(self) -> CompletedSixelMeasureOffload {
+        let raster = image41::sixel::measure_sixel_owned(
+            self.params,
+            self.payload,
+            self.limit,
+            self.background,
+        );
+        CompletedSixelMeasureOffload { raster }
+    }
+}
+
+pub(crate) struct SixelRenderOffload {
+    raster: SixelRaster<'static>,
+    plan: SixelPlan,
+    charge: RenderCharge,
+    attempt: u8,
+}
+
+pub(crate) struct CompletedSixelRenderOffload {
+    raster: SixelRaster<'static>,
+    plan: SixelPlan,
+    image: Option<DecodedImage>,
+    charge: RenderCharge,
+    attempt: u8,
+}
+
+impl SixelRenderOffload {
+    pub(crate) fn run(self) -> CompletedSixelRenderOffload {
+        let image = render_sixel(&self.raster, &self.plan);
+        CompletedSixelRenderOffload {
+            raster: self.raster,
+            plan: self.plan,
+            image,
+            charge: self.charge,
+            attempt: self.attempt,
+        }
+    }
+}
+
+pub(crate) fn complete_sixel_measure(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: CompletedSixelMeasureOffload,
+) -> Option<Box<OffloadJob>> {
+    let raster = completed.raster?;
+    let plan = sixel_plan(access.pane(), &raster)?;
+    prepare_sixel_render(access.pane(), raster, plan, 0)
+}
+
+pub(crate) fn complete_sixel_render(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: CompletedSixelRenderOffload,
+) -> Option<Box<OffloadJob>> {
+    let CompletedSixelRenderOffload {
+        raster,
+        plan,
+        image,
+        charge,
+        attempt,
+    } = completed;
+    let image = image?;
+    let (pane, views) = access.parts();
+    let baseline = ProtocolBaseline::capture(pane, views, true);
+    match try_place_sixel(pane, &raster, image, plan) {
+        Ok(hint) => {
+            baseline.reconcile(pane, views, hint);
+            drop(charge);
+            None
+        }
+        Err(retry_plan) => {
+            drop(charge);
+            // Allow one retry for a resize so repeated changes cannot stall
+            // the parser.
+            if attempt == 0 {
+                prepare_sixel_render(access.pane(), raster, retry_plan, 1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn prepare_sixel_render(
+    pane: &PaneCore,
+    raster: SixelRaster<'static>,
+    plan: SixelPlan,
+    attempt: u8,
+) -> Option<Box<OffloadJob>> {
+    let charge = pane.images.render_budget.reserve(
+        plan.output_bytes(&raster),
+        pane.protocol.limits.inline_graphics_decoded_bytes,
+    )?;
+    Some(Box::new(OffloadJob::SixelRender(SixelRenderOffload {
+        raster,
+        plan,
+        charge,
+        attempt,
+    })))
 }
 
 /// Return a new plan when the pixels need to be rendered again.

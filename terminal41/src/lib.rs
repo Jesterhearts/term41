@@ -36,6 +36,7 @@ mod locator;
 mod metadata;
 mod mode;
 mod navigation;
+mod offload;
 mod osc;
 mod pane;
 mod pane_session;

@@ -545,6 +545,10 @@ pub(crate) fn run_planned_action(
         baseline
     };
     let pending = apply_fn(access, &mut baseline.dirty_scope, effects);
+    if matches!(pending, dispatch::PendingApplication::Offload(_)) {
+        baseline.dirty_scope = SnapshotDirtyScope::None;
+        baseline.search_scope = SearchDirtyScope::None;
+    }
     let (pane, views) = access.parts();
     finish_action(pane, views, baseline, effects);
     pending
@@ -723,14 +727,11 @@ fn apply_osc(
         plan,
         effects,
         trusted_prompt_before,
-        |access, _dirty_scope, effects| {
-            match action {
-                OscAction::ItermGraphics(data) => {
-                    graphics::handle_iterm_graphics(data.payload(), access, effects);
-                }
-                other => dispatch::apply_osc_action(other, access, effects, pending_osc),
+        |access, _dirty_scope, effects| match action {
+            OscAction::ItermGraphics(data) => {
+                graphics::handle_iterm_graphics(data.payload(), access, effects)
             }
-            dispatch::PendingApplication::None
+            other => dispatch::apply_osc_action(other, access, effects, pending_osc),
         },
     )
 }
@@ -770,10 +771,7 @@ fn apply_apc(
         ),
         effects,
         trusted_prompt_before,
-        |access, _dirty_scope, effects| {
-            graphics::handle_kitty_graphics(data, access, effects);
-            dispatch::PendingApplication::None
-        },
+        |access, _dirty_scope, effects| graphics::handle_kitty_graphics(data, access, effects),
     )
 }
 
@@ -1092,8 +1090,9 @@ fn iterm_graphics_settle_scrollback_before_the_batch_ends() {
     assert!(access.pane().metadata.command_metas.get(&prompt).is_some());
 
     let action = Action::OscDispatch(b"1337;File=:YQ==", vtepp::OscTerminator::Bell);
-    let _ = apply(&mut access, action, &mut effects, None);
+    let pending = apply(&mut access, action, &mut effects, None);
     assert!(access.pane().metadata.command_metas.get(&prompt).is_none());
+    crate::offload::run_pending_inline(&mut access, pending, &mut effects);
     assert_eq!(effects.iterm_downloads[0].bytes, b"a");
 }
 

@@ -573,11 +573,9 @@ fn shared_terminal_composes_an_approved_file_frame() {
     let effects = crate::Terminal::apply_prepared_kitty_file_shared(&mut guard, file);
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7,r=2;OK\x1b\\");
     let mut effects = crate::TerminalEffects::default();
-    super::handle_kitty_graphics(
-        b"Ga=c,i=7,r=2,c=1,C=1",
-        &mut crate::processing::TerminalAccess::Shared(&mut guard),
-        &mut effects,
-    );
+    let mut access = crate::processing::TerminalAccess::Shared(&mut guard);
+    let pending = super::handle_kitty_graphics(b"Ga=c,i=7,r=2,c=1,C=1", &mut access, &mut effects);
+    crate::offload::run_pending_inline(&mut access, pending, &mut effects);
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
     let root = guard.pane.images.kitty_images.get(7).unwrap();
     assert_eq!(root.frames[0].pixels, [0, 255, 0, 255, 255, 0, 0, 255]);

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use config41::FeaturePermissions;
@@ -28,7 +31,7 @@ pub struct TerminalProtocolState {
     /// Host-configured permission gates for optional terminal features.
     pub feature_permissions: FeaturePermissions,
     pub notification_support: crate::NotificationSupport,
-    pub(crate) kitty_file_policy_generation: u64,
+    pub(crate) kitty_file_policy_generation: Arc<AtomicU64>,
     pub(crate) kitty_transfers: crate::osc::kitty_transfer::Transfers,
     pub(crate) notifications: crate::osc::notification::Pending,
     pub(crate) kitty_clipboard: crate::osc::kitty_clipboard::ClipboardTransfer,
@@ -44,6 +47,15 @@ pub struct TerminalProtocolState {
 }
 
 impl TerminalProtocolState {
+    pub(crate) fn kitty_file_policy_generation(&self) -> u64 {
+        self.kitty_file_policy_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_kitty_file_policy_generation(&self) {
+        self.kitty_file_policy_generation
+            .fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) fn can_program_keys(&self) -> bool {
         self.feature_permissions.udks.allow()
             && self.limits.udk_storage_bytes > 0
@@ -63,6 +75,7 @@ pub struct TerminalImageState {
     pub(crate) render_budget: crate::screen::placement::RenderBudget,
     pub(crate) next_image_id: u64,
     pub(crate) screen_epoch: u64,
+    pub(crate) reset_revision: u64,
     pub(crate) pending_kitty_files: crate::graphics::PendingKittyFiles,
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
@@ -77,6 +90,10 @@ pub struct TerminalImageState {
 }
 
 impl TerminalImageState {
+    pub(crate) fn mark_reset(&mut self) {
+        self.reset_revision = self.reset_revision.wrapping_add(1);
+    }
+
     pub(crate) fn cancel_kitty_upload(&mut self) {
         self.kitty_chunked.clear();
         self.kitty_upload.update(false);

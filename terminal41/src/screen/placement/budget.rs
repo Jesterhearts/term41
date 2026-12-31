@@ -25,6 +25,11 @@ pub(crate) const MAX_DIRECT_PLACEMENTS_PER_CELL: usize = 16;
 pub(crate) struct RenderBudget(Arc<AtomicUsize>);
 
 impl RenderBudget {
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn reserve(
         &self,
         bytes: usize,

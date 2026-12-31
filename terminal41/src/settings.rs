@@ -284,8 +284,7 @@ pub(crate) fn set_feature_permissions(
         || protocol.feature_permissions.kitty_graphics_temporary_media
             != permissions.kitty_graphics_temporary_media
     {
-        protocol.kitty_file_policy_generation =
-            protocol.kitty_file_policy_generation.wrapping_add(1);
+        protocol.bump_kitty_file_policy_generation();
     }
     if protocol.feature_permissions.clipboard != permissions.clipboard {
         protocol.kitty_clipboard.cancel();

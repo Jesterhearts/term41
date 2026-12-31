@@ -1,5 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use config41::PermissionPolicy;
 use image41::kitty::Compression;
@@ -39,6 +42,8 @@ use crate::Screen;
 use crate::TerminalLimits;
 use crate::Viewport;
 use crate::conformance;
+use crate::dispatch::PendingApplication;
+use crate::offload::OffloadJob;
 use crate::processing::TerminalAccess;
 use crate::protocol_state::TerminalImageState;
 use crate::screen::placement::PlacementParent;
@@ -46,10 +51,10 @@ use crate::screen::placement::RelativePlacement;
 use crate::screen::placement::VirtualAnchors;
 use crate::screen::placement::screen_images;
 
-mod animation;
+pub(crate) mod animation;
 mod deletion;
 mod file;
-mod iterm;
+pub(crate) mod iterm;
 pub(crate) mod layout;
 mod placement;
 pub(crate) mod sixel;
@@ -69,7 +74,6 @@ pub(crate) use self::iterm::handle_iterm_graphics;
 pub use self::layout::ItermCellFit;
 pub(crate) use self::sixel::SixelPlan;
 pub(crate) use self::sixel::place_sixel_image;
-pub(crate) use self::sixel::render_and_place_sixel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellDimensions {
@@ -136,13 +140,89 @@ impl AssembledKitty<'_> {
     }
 }
 
+pub(crate) struct KittyDirectOffload {
+    action: KittyAction,
+    reply: KittyReply,
+    payload: Vec<u8>,
+    data: ImageData,
+    payload_limit: usize,
+    decode_limit: usize,
+    c1_mode: C1Mode,
+    revision: u64,
+}
+
+pub(crate) struct CompletedKittyDirectOffload {
+    action: KittyAction,
+    reply: KittyReply,
+    decoded: KittyDecode,
+    c1_mode: C1Mode,
+    revision: u64,
+}
+
+impl KittyDirectOffload {
+    fn with_payload(
+        mut self,
+        payload: Vec<u8>,
+    ) -> Self {
+        self.payload = payload;
+        self
+    }
+
+    pub(crate) fn run(self) -> CompletedKittyDirectOffload {
+        let decoded = image41::kitty::try_decode_payload_with_limits(
+            &self.data,
+            &self.payload,
+            self.payload_limit,
+            self.decode_limit,
+        );
+        // Drop the raw wire payload on the blocking thread; direct
+        // transmissions only need the decoded pixels back on the parser thread.
+        drop(self.payload);
+        CompletedKittyDirectOffload {
+            action: self.action,
+            reply: self.reply,
+            decoded,
+            c1_mode: self.c1_mode,
+            revision: self.revision,
+        }
+    }
+}
+
+pub(crate) struct KittyAutoApprovedOffload {
+    request: KittyFileRequest,
+    live_policy_generation: Arc<AtomicU64>,
+}
+
+pub(crate) struct CompletedKittyAutoApprovedOffload {
+    request: KittyFileRequest,
+    decoded: KittyDecode,
+}
+
+impl KittyAutoApprovedOffload {
+    pub(crate) fn run(self) -> CompletedKittyAutoApprovedOffload {
+        // Recheck policy before opening or unlinking temporary media so a
+        // revocation while queued cannot perform file I/O.
+        let decoded = if self.live_policy_generation.load(Ordering::Acquire)
+            != self.request.policy_generation()
+        {
+            Err(image41::DecodeError::InvalidData)
+        } else {
+            decode_kitty_file_request(&self.request)
+        };
+        CompletedKittyAutoApprovedOffload {
+            request: self.request,
+            decoded,
+        }
+    }
+}
+
 pub(crate) fn handle_kitty_graphics(
     data: &[u8],
     access: &mut TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
-) {
+) -> PendingApplication {
     let Some((parsed, payload)) = parse_apc_frame(data, access) else {
-        return;
+        return PendingApplication::None;
     };
     let terminal = access.pane();
     let c1_mode = terminal.modes.c1_mode;
@@ -155,42 +235,82 @@ pub(crate) fn handle_kitty_graphics(
                     .is_none()
             });
         send_kitty_feature_reply(&parsed.reply, query, c1_mode, pending_output, files);
-        return;
+        return PendingApplication::None;
     }
     let Some(packet) = assemble_kitty_command(parsed, payload, access, c1_mode, pending_output)
     else {
-        return;
+        return PendingApplication::None;
     };
     let action = packet.action;
-    let reply = &packet.reply;
+    let reply = packet.reply;
     if reply.image.conflicts()
         || action
             .image_data()
             .is_some_and(|data| data.compression == Compression::Unsupported)
     {
         send_kitty_response(
-            reply,
+            &reply,
             reply.image.image_id,
             false,
             "EINVAL",
             c1_mode,
             pending_output,
         );
-        return;
+        return PendingApplication::None;
     }
 
-    let Some(decoded) = decode_direct_payload(action, reply.image, &packet.payload, access) else {
-        return;
-    };
-    dispatch_kitty_command(
+    if let Some(offload) = prepare_direct_decode_offload(action, reply, c1_mode, access.pane()) {
+        let payload = match packet.payload {
+            Cow::Owned(vec) => vec,
+            Cow::Borrowed(slice) if slice.len() > crate::processing::PARSE_SLICE => {
+                let Some(copied) = access.unlocked_unchanged(
+                    |pane| pane.images.kitty_upload.revision,
+                    || slice.to_vec(),
+                ) else {
+                    return PendingApplication::None;
+                };
+                copied
+            }
+            Cow::Borrowed(slice) => slice.to_vec(),
+        };
+        return PendingApplication::Offload(Box::new(OffloadJob::KittyDirectDecode(
+            offload.with_payload(payload),
+        )));
+    }
+    match dispatch_kitty_command(
         action,
-        reply,
+        &reply,
         &packet.payload,
-        decoded,
+        Err(image41::DecodeError::InvalidData),
         access,
         c1_mode,
         effects,
-    );
+    ) {
+        Some(offload) => PendingApplication::Offload(offload),
+        None => PendingApplication::None,
+    }
+}
+
+pub(crate) fn complete_kitty_direct_decode(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: CompletedKittyDirectOffload,
+    effects: &mut crate::TerminalEffects,
+) -> PendingApplication {
+    if access.pane().images.kitty_upload.revision != completed.revision {
+        return PendingApplication::None;
+    }
+    match dispatch_kitty_command(
+        completed.action,
+        &completed.reply,
+        &[],
+        completed.decoded,
+        access,
+        completed.c1_mode,
+        effects,
+    ) {
+        Some(offload) => PendingApplication::Offload(offload),
+        None => PendingApplication::None,
+    }
 }
 
 fn parse_apc_frame<'a>(
@@ -210,19 +330,15 @@ fn parse_apc_frame<'a>(
     Some((parsed, payload))
 }
 
-fn decode_direct_payload(
+fn prepare_direct_decode_offload(
     action: KittyAction,
-    identity: ImageIdentity,
-    payload: &[u8],
-    access: &mut TerminalAccess<'_, '_>,
-) -> Option<KittyDecode> {
-    let Some(data) = action
+    reply: KittyReply,
+    c1_mode: C1Mode,
+    terminal: &crate::PaneCore,
+) -> Option<KittyDirectOffload> {
+    let data = action
         .image_data()
-        .filter(|data| data.medium == TransmissionMedium::Direct)
-    else {
-        return Some(Err(image41::DecodeError::InvalidData));
-    };
-    let terminal = access.pane();
+        .filter(|data| data.medium == TransmissionMedium::Direct)?;
     let limits = terminal.protocol.limits;
     let placement = match action {
         KittyAction::Transmit(params) => params.placement,
@@ -230,7 +346,7 @@ fn decode_direct_payload(
     };
     let can_decode = match action {
         KittyAction::TransmitFrame(_) => {
-            animation::existing_image_id(identity, &terminal.images.kitty_images).is_ok()
+            animation::existing_image_id(reply.image, &terminal.images.kitty_images).is_ok()
         }
         _ => placement.is_none_or(|placement| {
             placement_anchor(
@@ -242,21 +358,16 @@ fn decode_direct_payload(
             .is_ok()
         }),
     };
-    if can_decode {
-        access.without_lock_unchanged(
-            |pane| pane.images.kitty_upload.revision,
-            || {
-                image41::kitty::try_decode_payload_with_limits(
-                    &data,
-                    payload,
-                    limits.kitty_graphics_payload_bytes,
-                    kitty_decode_limit(placement, identity, limits),
-                )
-            },
-        )
-    } else {
-        Some(Err(image41::DecodeError::InvalidData))
-    }
+    can_decode.then(|| KittyDirectOffload {
+        action,
+        reply,
+        payload: Vec::new(),
+        data,
+        payload_limit: limits.kitty_graphics_payload_bytes,
+        decode_limit: kitty_decode_limit(placement, reply.image, limits),
+        c1_mode,
+        revision: terminal.images.kitty_upload.revision,
+    })
 }
 
 fn dispatch_kitty_command(
@@ -267,7 +378,7 @@ fn dispatch_kitty_command(
     access: &mut TerminalAccess<'_, '_>,
     c1_mode: C1Mode,
     effects: &mut crate::TerminalEffects,
-) {
+) -> Option<Box<OffloadJob>> {
     let (terminal, views) = access.parts();
     let pending_output = &mut effects.host_bytes;
     let limits = terminal.protocol.limits;
@@ -277,8 +388,9 @@ fn dispatch_kitty_command(
             .protocol
             .feature_permissions
             .kitty_graphics_temporary_media,
-        generation: terminal.protocol.kitty_file_policy_generation,
+        generation: terminal.protocol.kitty_file_policy_generation(),
     };
+    let live_policy_generation = Arc::clone(&terminal.protocol.kitty_file_policy_generation);
     let mut auto_approved = Vec::new();
     let mut file_requests = KittyFileRequests {
         pending: if file_policy.permission == PermissionPolicy::Allow {
@@ -305,14 +417,13 @@ fn dispatch_kitty_command(
     match action {
         KittyAction::ControlAnimation(params) => {
             animation::handle_control(reply, &params, access, c1_mode, pending_output);
-            return;
+            return None;
         }
         KittyAction::ComposeFrame(params) => {
-            animation::handle_composition(reply, &params, access, c1_mode, pending_output);
-            return;
+            return animation::handle_composition(reply, &params, access, c1_mode, pending_output);
         }
         KittyAction::TransmitFrame(params) => {
-            animation::handle_frame(
+            let frame_offload = animation::handle_frame(
                 reply,
                 params,
                 payload,
@@ -324,8 +435,8 @@ fn dispatch_kitty_command(
                 &mut file_requests,
                 file_policy,
             );
-            apply_auto_approved(access, auto_approved, pending_output);
-            return;
+            return frame_offload
+                .or_else(|| auto_approved_offload(auto_approved, live_policy_generation));
         }
         KittyAction::Query(data) => handle_kitty_query(
             reply,
@@ -397,7 +508,7 @@ fn dispatch_kitty_command(
         KittyAction::FeatureQuery(_) | KittyAction::Unsupported => {}
     }
     reading_positions.restore(terminal, views);
-    apply_auto_approved(access, auto_approved, pending_output);
+    auto_approved_offload(auto_approved, live_policy_generation)
 }
 
 struct SpatialPlacementDelete {
@@ -598,15 +709,27 @@ fn assemble_kitty_command<'a>(
     }
 }
 
-fn apply_auto_approved(
+fn auto_approved_offload(
+    mut requests: Vec<KittyFileRequest>,
+    live_policy_generation: Arc<AtomicU64>,
+) -> Option<Box<OffloadJob>> {
+    debug_assert!(requests.len() <= 1);
+    let request = requests.pop()?;
+    Some(Box::new(OffloadJob::KittyAutoApprovedFile(
+        KittyAutoApprovedOffload {
+            request,
+            live_policy_generation,
+        },
+    )))
+}
+
+pub(crate) fn complete_kitty_auto_approved(
     access: &mut crate::processing::TerminalAccess<'_, '_>,
-    auto_approved: Vec<KittyFileRequest>,
+    completed: CompletedKittyAutoApprovedOffload,
     pending_output: &mut Vec<u8>,
-) {
-    for request in auto_approved {
-        let decoded = access.without_lock(|| decode_kitty_file_request(&request));
-        apply_decoded_kitty_file(access, request, decoded, pending_output);
-    }
+) -> Option<Box<OffloadJob>> {
+    apply_decoded_kitty_file(access, completed.request, completed.decoded, pending_output)
+        .map(|frame_offload| Box::new(OffloadJob::KittyFrameRender(frame_offload)))
 }
 
 fn unsupported_transmission(
@@ -1785,14 +1908,14 @@ mod tests {
         term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");
         let original = plan(&term);
         assert!(!empty.same_source(&original));
-        let rendered = sixel::render_sixel(raster.clone(), &original).unwrap();
+        let rendered = sixel::render_sixel(&raster, &original).unwrap();
         term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
         let retry =
             super::sixel::try_place_sixel(&mut term.inner.pane, &raster, rendered, original)
                 .err()
                 .unwrap();
         assert!(retry.same_source(&plan(&term)));
-        let rendered = sixel::render_sixel(raster.clone(), &retry).unwrap();
+        let rendered = sixel::render_sixel(&raster, &retry).unwrap();
         term.pane.protocol.limits.inline_graphics_decoded_bytes =
             crate::screen::placement::PlacementCharge::BYTES + 16;
         let base = term.pane.active.images.values().next().unwrap().clone();

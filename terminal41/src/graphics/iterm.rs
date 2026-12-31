@@ -1,4 +1,7 @@
+use image41::DecodedImage;
+use image41::iterm::ChunkedTransmission;
 use image41::iterm::FileCommand;
+use image41::iterm::ItermCommand;
 use image41::iterm::classify_file_command;
 use utils41::Instant;
 
@@ -7,33 +10,100 @@ use super::upload::append_needs_unlocked_copy;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
+use crate::dispatch::PendingApplication;
+use crate::offload::OffloadJob;
 use crate::processing::TerminalAccess;
 use crate::screen;
+
+enum ItermOffloadSource {
+    Multipart(ChunkedTransmission),
+    Single(Vec<u8>),
+}
+
+#[derive(Clone, Copy)]
+enum ItermRevision {
+    Multipart(u64),
+    Reset(u64),
+}
+
+impl ItermRevision {
+    fn is_current(
+        self,
+        images: &crate::protocol_state::TerminalImageState,
+    ) -> bool {
+        match self {
+            Self::Multipart(revision) => images.iterm_upload.revision == revision,
+            Self::Reset(revision) => images.reset_revision == revision,
+        }
+    }
+}
+
+pub(crate) struct ItermOffload {
+    source: ItermOffloadSource,
+    payload_limit: usize,
+    decoded_limit: usize,
+    revision: ItermRevision,
+}
+
+enum ItermOffloadOutcome {
+    None,
+    Download(crate::ItermDownload),
+    Inline(ItermCommand, DecodedImage),
+}
+
+pub(crate) struct CompletedItermOffload {
+    revision: ItermRevision,
+    outcome: ItermOffloadOutcome,
+}
+
+impl ItermOffload {
+    pub(crate) fn run(self) -> CompletedItermOffload {
+        let cmd = match self.source {
+            ItermOffloadSource::Multipart(mut completed) => completed.finish(self.payload_limit),
+            ItermOffloadSource::Single(raw) => classify_file_command(&raw)
+                .and_then(|command| command.parse_header(self.payload_limit)),
+        };
+        let outcome = match cmd {
+            None => ItermOffloadOutcome::None,
+            Some(cmd) if !cmd.inline => ItermOffloadOutcome::Download(crate::ItermDownload {
+                suggested_name: cmd.name,
+                bytes: cmd.payload,
+            }),
+            Some(cmd) => match image41::decode_image_bounded(&cmd.payload, self.decoded_limit) {
+                Some(image) => ItermOffloadOutcome::Inline(cmd, image),
+                None => ItermOffloadOutcome::None,
+            },
+        };
+        CompletedItermOffload {
+            revision: self.revision,
+            outcome,
+        }
+    }
+}
 
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
     access: &mut TerminalAccess<'_, '_>,
-    effects: &mut crate::TerminalEffects,
-) {
+    _effects: &mut crate::TerminalEffects,
+) -> PendingApplication {
     let Some(command) = classify_file_command(rest) else {
-        return;
+        return PendingApplication::None;
     };
     let pane = access.pane();
     let limits = pane.protocol.limits;
     let payload_limit = limits.inline_graphics_payload_bytes;
+    let decoded_limit = limits.inline_graphics_decoded_bytes;
     let images = &mut pane.images;
-    let cmd = match command {
+    let (source, revision) = match command {
         FileCommand::Part(chunk) => {
             append_iterm_part(access, chunk);
-            return;
+            return PendingApplication::None;
         }
         FileCommand::End => {
-            let mut completed = std::mem::take(&mut images.iterm_chunked);
+            let completed = std::mem::take(&mut images.iterm_chunked);
             images.iterm_upload.update(false);
-            access.without_lock_unchanged(
-                |pane| pane.images.iterm_upload.revision,
-                || completed.finish(payload_limit),
-            )
+            let revision = ItermRevision::Multipart(images.iterm_upload.revision);
+            (ItermOffloadSource::Multipart(completed), revision)
         }
         FileCommand::MultipartStart(_) => {
             if let Some(header) = command.parse_header(payload_limit) {
@@ -42,40 +112,59 @@ pub(crate) fn handle_iterm_graphics(
             } else {
                 images.cancel_iterm_upload();
             }
-            return;
+            return PendingApplication::None;
         }
-        FileCommand::File(_) => access.without_lock_unchanged(
-            |pane| pane.images.iterm_upload.revision,
-            || command.parse_header(payload_limit),
-        ),
+        FileCommand::File(_) => {
+            let copied = if rest.len() > crate::processing::PARSE_SLICE {
+                let Some(copied) =
+                    access.unlocked_unchanged(|pane| pane.images.reset_revision, || rest.to_vec())
+                else {
+                    return PendingApplication::None;
+                };
+                copied
+            } else {
+                rest.to_vec()
+            };
+            let revision = ItermRevision::Reset(access.pane().images.reset_revision);
+            (ItermOffloadSource::Single(copied), revision)
+        }
     };
-    let Some(Some(cmd)) = cmd else {
-        return;
-    };
-    if !cmd.inline {
-        effects.offer_download(crate::ItermDownload {
-            suggested_name: cmd.name,
-            bytes: cmd.payload,
-        });
+    PendingApplication::Offload(Box::new(OffloadJob::ItermGraphics(ItermOffload {
+        source,
+        payload_limit,
+        decoded_limit,
+        revision,
+    })))
+}
+
+pub(crate) fn complete_iterm_graphics(
+    access: &mut TerminalAccess<'_, '_>,
+    completed: CompletedItermOffload,
+    effects: &mut crate::TerminalEffects,
+) {
+    if !completed.revision.is_current(&access.pane().images) {
         return;
     }
-    if let Some(Some(image)) = access.without_lock_unchanged(
-        |pane| pane.images.iterm_upload.revision,
-        || image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes),
-    ) {
-        let (pane, views) = access.parts();
-        let mut reading_positions = crate::snapshot_dirty::ReadingAnchors::capture(pane, views);
-        place_iterm_image(
-            cmd,
-            image,
-            &mut pane.active,
-            &pane.viewport,
-            &mut pane.images.next_image_id,
-            pane.metrics.cell_height,
-            pane.metrics.cell_width,
-            pane.protocol.limits.inline_graphics_decoded_bytes,
-        );
-        reading_positions.restore(pane, views);
+    match completed.outcome {
+        ItermOffloadOutcome::None => {}
+        ItermOffloadOutcome::Download(download) => {
+            effects.offer_download(download);
+        }
+        ItermOffloadOutcome::Inline(cmd, image) => {
+            let (pane, views) = access.parts();
+            let mut reading_positions = crate::snapshot_dirty::ReadingAnchors::capture(pane, views);
+            place_iterm_image(
+                cmd,
+                image,
+                &mut pane.active,
+                &pane.viewport,
+                &mut pane.images.next_image_id,
+                pane.metrics.cell_height,
+                pane.metrics.cell_width,
+                pane.protocol.limits.inline_graphics_decoded_bytes,
+            );
+            reading_positions.restore(pane, views);
+        }
     }
 }
 

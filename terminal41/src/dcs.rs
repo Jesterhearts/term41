@@ -183,26 +183,26 @@ pub(crate) fn dispatch_hook(
     hook: HookState,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
-) {
+) -> crate::dispatch::PendingApplication {
     use crate::snapshot_dirty::ProtocolBaseline;
     let action = parse_dcs_hook(hook, access.pane().protocol.limits);
     if let ParsedDcsAction::Sixel { params, payload } = action {
         let pane = access.pane();
         let limit = pane.protocol.limits.inline_graphics_decoded_bytes;
         let background = pane.colors.palette.bg;
-        if let Some(raster) = access
-            .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
-            && let Some((baseline, hint)) = crate::graphics::render_and_place_sixel(access, raster)
-        {
-            let (pane, views) = access.parts();
-            baseline.reconcile(pane, views, hint);
-        }
-        return;
+        return crate::dispatch::PendingApplication::Offload(Box::new(
+            crate::offload::OffloadJob::SixelMeasure(
+                crate::graphics::sixel::SixelMeasureOffload::new(
+                    params, payload, limit, background,
+                ),
+            ),
+        ));
     }
     let (pane, views) = access.parts();
     let baseline = ProtocolBaseline::capture(pane, views, false);
     let hint = apply_dcs_action(action, pane, effects);
     baseline.reconcile(pane, views, hint);
+    crate::dispatch::PendingApplication::None
 }
 
 fn parse_dcs_hook(

@@ -371,12 +371,31 @@ impl PtyReader {
         consumer_started: Instant,
         last_output_or_start: Instant,
     ) -> Option<Instant> {
+        self.next_exit_drain_deadline_for(consumer_started, last_output_or_start, true)
+    }
+
+    /// Deadline for the next drain action while the consumer still has
+    /// accepted work in flight (matching `advance_exit_drain(..., false, _)`).
+    pub fn next_active_exit_drain_deadline(
+        &self,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+    ) -> Option<Instant> {
+        self.next_exit_drain_deadline_for(consumer_started, last_output_or_start, false)
+    }
+
+    fn next_exit_drain_deadline_for(
+        &self,
+        consumer_started: Instant,
+        last_output_or_start: Instant,
+        idle: bool,
+    ) -> Option<Instant> {
         self.exit_drain
             .next_step(
                 self.child_exited_at.get().copied(),
                 consumer_started,
                 last_output_or_start,
-                true,
+                idle,
                 self.has_legacy_console(),
             )
             .map(|(deadline, _)| deadline)
