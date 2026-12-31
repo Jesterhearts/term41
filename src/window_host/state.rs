@@ -1084,7 +1084,7 @@ impl SharedPresentation {
     }
 
     pub(crate) fn tab_bar_hover(&self) -> Option<renderer41::TabBarHover> {
-        if self.tab_drop_slot.is_some() {
+        if self.tab_drop_slot.is_some() || self.pointer_in_resize_border {
             return None;
         }
         self.hovered_tab_bar_button.filter(|hover| {
@@ -2059,8 +2059,19 @@ mod tests {
         assert_eq!(state.url_hover_pointer(), Some((12.0, 40.0)));
         state.pointer_in_resize_border = true;
         assert_eq!(state.url_hover_pointer(), None);
+        for hover in [
+            renderer41::TabBarHover::Tab(0),
+            renderer41::TabBarHover::NewTab,
+            renderer41::TabBarHover::Minimize,
+            renderer41::TabBarHover::Maximize,
+            renderer41::TabBarHover::Close,
+        ] {
+            state.hovered_tab_bar_button = Some(hover);
+            assert_eq!(state.tab_bar_hover(), None);
+        }
         state.pointer_in_resize_border = false;
         assert_eq!(state.url_hover_pointer(), Some((12.0, 40.0)));
+        assert_eq!(state.tab_bar_hover(), Some(renderer41::TabBarHover::Close));
     }
 
     #[test]

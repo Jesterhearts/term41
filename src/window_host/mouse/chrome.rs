@@ -63,31 +63,64 @@ pub(in crate::window_host) fn active_pane_rect(
 }
 
 #[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResizeBorderAction {
+    /// Start a native drag-resize if supported; fall through only if starting
+    /// the resize fails.
+    Start(ResizeDirection),
+    /// Absorb non-left presses while the pointer is on an active resize border
+    /// so tabs, window buttons, and terminal actions do not fire under the
+    /// resize cursor.
+    Absorb,
+    /// Let the event continue to normal UI and terminal handling.
+    PassThrough,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn resize_border_action(
+    pressed: bool,
+    button: MouseButton,
+    direction: Option<ResizeDirection>,
+) -> ResizeBorderAction {
+    match (pressed, button, direction) {
+        (true, MouseButton::Left, Some(direction)) => ResizeBorderAction::Start(direction),
+        (true, _, Some(_)) => ResizeBorderAction::Absorb,
+        _ => ResizeBorderAction::PassThrough,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn handle_window_resize(
     host: &WindowHost,
     pressed: bool,
     button: MouseButton,
 ) -> bool {
-    host.window.as_ref().is_some_and(|window| {
-        try_window_resize(
-            pressed,
-            button,
-            host.mouse.pos,
-            host.metrics.window_size,
-            |direction| !window_is_expanded(window) && window.drag_resize_window(direction).is_ok(),
-        )
+    if !pressed {
+        return false;
+    }
+    let Some(direction) = window_resize_direction(host) else {
+        return false;
+    };
+    let Some(window) = &host.window else {
+        return false;
+    };
+    handle_resize_border_press(pressed, button, Some(direction), |direction| {
+        window.drag_resize_window(direction).is_ok()
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn try_window_resize(
+pub(super) fn handle_resize_border_press(
     pressed: bool,
     button: MouseButton,
-    position: (f64, f64),
-    size: (u32, u32),
+    direction: Option<ResizeDirection>,
     start: impl FnOnce(ResizeDirection) -> bool,
 ) -> bool {
-    pressed && button == MouseButton::Left && resize_direction_at(position, size).is_some_and(start)
+    match resize_border_action(pressed, button, direction) {
+        ResizeBorderAction::Start(direction) => start(direction),
+        ResizeBorderAction::Absorb => true,
+        ResizeBorderAction::PassThrough => false,
+    }
 }
 
 fn toggle_maximize(host: &WindowHost) {
@@ -221,7 +254,7 @@ fn tab_bar_input_layout(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn resize_direction_at(
+pub(super) fn resize_direction_at(
     (x, y): (f64, f64),
     (width, height): (u32, u32),
 ) -> Option<ResizeDirection> {
@@ -251,6 +284,9 @@ pub(super) fn window_resize_direction(host: &WindowHost) -> Option<winit::window
     }
     #[cfg(not(target_os = "macos"))]
     {
+        if !host.mouse.position_known {
+            return None;
+        }
         // Check cheap pointer coordinates before querying `window_is_expanded`,
         // which can issue a synchronous X11 `_NET_WM_STATE` round trip.
         let direction = resize_direction_at(host.mouse.pos, host.metrics.window_size)?;
@@ -371,7 +407,7 @@ pub(super) fn capture_pointer_chrome(host: &WindowHost) -> PointerChromeSnapshot
 #[derive(Clone, Copy)]
 enum PointerEvent {
     Routing,
-    Move,
+    Move { in_resize_border: bool },
     Button,
 }
 
@@ -381,8 +417,11 @@ pub(super) fn capture_pointer_button(
 ) -> (PointerChromeSnapshot, bool) {
     let mut state = host.render.input_state.lock();
     let chrome = snapshot(host, &state, PointerEvent::Button);
-    let hover_cleared =
-        pressed && chrome.modal.is_none() && state.hovered_tab_bar_button.take().is_some();
+    let had_visible_hover = state.tab_bar_hover().is_some();
+    let hover_cleared = pressed
+        && chrome.modal.is_none()
+        && state.hovered_tab_bar_button.take().is_some()
+        && had_visible_hover;
     (chrome, hover_cleared)
 }
 
@@ -439,7 +478,7 @@ fn snapshot(
         .flatten();
     let test_tab_bar = match event {
         PointerEvent::Routing => false,
-        PointerEvent::Move => state.tab_drag.is_none(),
+        PointerEvent::Move { in_resize_border } => !in_resize_border && state.tab_drag.is_none(),
         PointerEvent::Button => true,
     };
     let (hover_at_pointer, tab_bar_hit) =
@@ -501,8 +540,13 @@ fn snapshot(
         active_pane_presented,
         hit_pane_presented,
         permission_button: if modal == Some(ModalInput::Permission)
-            && !matches!(event, PointerEvent::Routing)
-        {
+            && !matches!(
+                event,
+                PointerEvent::Routing
+                    | PointerEvent::Move {
+                        in_resize_border: true
+                    }
+            ) {
             permission_button_at(
                 state,
                 layout.consent_geometry(host.metrics.window_size),
@@ -608,23 +652,31 @@ pub(super) fn capture_pointer_move(
     pointer_in_resize_border: bool,
 ) -> (PointerChromeSnapshot, bool) {
     let mut state = host.render.input_state.lock();
-    let chrome = snapshot(host, &state, PointerEvent::Move);
+    let chrome = snapshot(
+        host,
+        &state,
+        PointerEvent::Move {
+            in_resize_border: pointer_in_resize_border,
+        },
+    );
     let old_tooltip = state.tooltip_pointer();
     let old_url_pointer = state.url_hover_pointer();
+    let old_tab_bar_hover = state.tab_bar_hover();
     let (x, y) = host.mouse.pos;
     state.image_hover_pointer = Some((x as f32, y as f32));
     state.pointer_in_resize_border = pointer_in_resize_border;
     if let Some(owner) = chrome.modal {
-        let changed = if owner == ModalInput::Permission
+        if pointer_in_resize_border {
+            state.hovered_tab_bar_button = None;
+        }
+        let mut changed = old_tab_bar_hover != state.tab_bar_hover();
+        if owner == ModalInput::Permission
             && let Some(modal) = state.modals.permission.as_mut()
         {
             let hovered = chrome.permission_button.map(|(choice, _)| choice);
-            let changed = modal.hovered != hovered;
+            changed |= modal.hovered != hovered;
             modal.hovered = hovered;
-            changed
-        } else {
-            false
-        };
+        }
         return (chrome, changed);
     }
     let new_url_pointer = state.url_hover_pointer();
@@ -633,11 +685,11 @@ pub(super) fn capture_pointer_move(
             != url_hover_cell_at(host, &state, new_url_pointer);
     let mut changed = (state.image_tooltips_possible && old_tooltip != state.tooltip_pointer())
         || url_hover_changed;
-    let hovered = chrome
-        .hover_at_pointer
-        .filter(|_| chrome.tab_drag.is_none() && chrome.popup_hit.is_none());
-    changed |= state.hovered_tab_bar_button != hovered;
+    let hovered = chrome.hover_at_pointer.filter(|_| {
+        !pointer_in_resize_border && chrome.tab_drag.is_none() && chrome.popup_hit.is_none()
+    });
     state.hovered_tab_bar_button = hovered;
+    changed |= old_tab_bar_hover != state.tab_bar_hover();
     if let Some(menu) = state.tab_context_menu.as_mut() {
         let item = match chrome.popup_hit {
             Some(PopupHit::Tab(_, _, row)) => Some(row),

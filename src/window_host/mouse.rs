@@ -46,6 +46,8 @@ use winit::keyboard::ModifiersState;
 use winit::window::ResizeDirection;
 
 use self::chrome::PointerChromeSnapshot;
+#[cfg(all(test, not(target_os = "macos")))]
+use self::chrome::ResizeBorderAction;
 pub(super) use self::chrome::active_pane_rect;
 use self::chrome::capture_pointer_button;
 #[cfg(test)]
@@ -53,18 +55,22 @@ use self::chrome::capture_pointer_chrome;
 use self::chrome::capture_pointer_move;
 use self::chrome::divider_cursor_icon;
 pub(crate) use self::chrome::finish_tab_drag;
+#[cfg(all(test, not(target_os = "macos")))]
+use self::chrome::handle_resize_border_press;
 use self::chrome::handle_tab_bar_mouse_input;
 #[cfg(not(target_os = "macos"))]
 use self::chrome::handle_window_resize;
 use self::chrome::in_drop_bar;
 pub(super) use self::chrome::pointer_on_window_resize_border;
 pub(super) use self::chrome::refresh_pointer_hover;
+#[cfg(all(test, not(target_os = "macos")))]
+use self::chrome::resize_border_action;
+#[cfg(all(test, not(target_os = "macos")))]
+use self::chrome::resize_direction_at;
 #[cfg(test)]
 use self::chrome::tab_drag_target_at_x;
 pub(crate) use self::chrome::tab_drop_before;
 pub(crate) use self::chrome::tab_drop_in_bar;
-#[cfg(all(test, not(target_os = "macos")))]
-use self::chrome::try_window_resize;
 pub(super) use self::chrome::update_pointer;
 use self::chrome::update_pointer_for_hit;
 use self::chrome::update_tab_drag;
@@ -139,12 +145,22 @@ pub(crate) fn handle_cursor_moved(
     y: f64,
     over_another_bar: bool,
 ) {
+    handle_cursor_moved_with(host, x, y, over_another_bar, window_resize_direction);
+}
+
+fn handle_cursor_moved_with(
+    host: &mut WindowHost,
+    x: f64,
+    y: f64,
+    over_another_bar: bool,
+    resize_direction_for: impl FnOnce(&WindowHost) -> Option<winit::window::ResizeDirection>,
+) {
     host.mouse.pos = (x, y);
     host.mouse.position_known = true;
     if !host.is_launch_presented() {
         return;
     }
-    let resize_direction = window_resize_direction(host);
+    let resize_direction = resize_direction_for(host);
     let (chrome, hover_changed) = capture_pointer_move(host, resize_direction.is_some());
     if chrome.modal.is_some() || chrome.popup_hit.is_some() {
         host.mouse.last_motion_position = None;
@@ -394,6 +410,32 @@ pub(crate) fn handle_mouse_input(
     button: MouseButton,
     over_another_bar: bool,
 ) {
+    handle_mouse_input_with(
+        host,
+        pressed,
+        button,
+        over_another_bar,
+        |host, pressed, button| {
+            #[cfg(not(target_os = "macos"))]
+            {
+                handle_window_resize(host, pressed, button)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = (host, pressed, button);
+                false
+            }
+        },
+    );
+}
+
+fn handle_mouse_input_with(
+    host: &mut WindowHost,
+    pressed: bool,
+    button: MouseButton,
+    over_another_bar: bool,
+    handle_resize: impl FnOnce(&WindowHost, bool, MouseButton) -> bool,
+) {
     if pressed && !host.mouse.position_known {
         return;
     }
@@ -444,8 +486,7 @@ pub(crate) fn handle_mouse_input(
     }
     if let Some(owner) = chrome.modal {
         stop_selection_drag(&mut host.mouse);
-        #[cfg(not(target_os = "macos"))]
-        if handle_window_resize(host, pressed, button) {
+        if handle_resize(host, pressed, button) {
             return;
         }
         if !pressed && button == MouseButton::Left && chrome.tab_drag.is_some() {
@@ -481,8 +522,7 @@ pub(crate) fn handle_mouse_input(
         handle_popup_mouse_input(host, chrome, true, button, PointerHit::Popup(hit));
         return;
     }
-    #[cfg(not(target_os = "macos"))]
-    if handle_window_resize(host, pressed, button) {
+    if handle_resize(host, pressed, button) {
         return;
     }
     host.mouse.mouse_buttons.set(button, pressed);
@@ -1610,11 +1650,10 @@ mod tests {
     fn edge_press_is_handled_only_if_custom_resize_starts() {
         for started in [false, true] {
             assert_eq!(
-                try_window_resize(
+                handle_resize_border_press(
                     true,
                     MouseButton::Left,
-                    (1.0, 1.0),
-                    (100, 80),
+                    resize_direction_at((1.0, 1.0), (100, 80)),
                     |direction| {
                         assert_eq!(direction, ResizeDirection::NorthWest);
                         started
@@ -1627,20 +1666,220 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn custom_resize_only_attempts_left_presses_on_edges() {
-        for (pressed, button, position) in [
-            (false, MouseButton::Left, (1.0, 1.0)),
-            (true, MouseButton::Right, (1.0, 1.0)),
-            (true, MouseButton::Left, (50.0, 40.0)),
+    fn custom_resize_only_attempts_left_presses_on_edges_and_absorbs_other_border_presses() {
+        for (pressed, button, position, expected_action, expected_handled) in [
+            (
+                false,
+                MouseButton::Left,
+                (1.0, 1.0),
+                ResizeBorderAction::PassThrough,
+                false,
+            ),
+            (
+                false,
+                MouseButton::Right,
+                (1.0, 1.0),
+                ResizeBorderAction::PassThrough,
+                false,
+            ),
+            (
+                true,
+                MouseButton::Right,
+                (1.0, 1.0),
+                ResizeBorderAction::Absorb,
+                true,
+            ),
+            (
+                true,
+                MouseButton::Middle,
+                (50.0, 1.0),
+                ResizeBorderAction::Absorb,
+                true,
+            ),
+            (
+                true,
+                MouseButton::Left,
+                (50.0, 40.0),
+                ResizeBorderAction::PassThrough,
+                false,
+            ),
+            (
+                true,
+                MouseButton::Right,
+                (50.0, 40.0),
+                ResizeBorderAction::PassThrough,
+                false,
+            ),
         ] {
-            assert!(!try_window_resize(
-                pressed,
-                button,
-                position,
-                (100, 80),
-                |_| { panic!("unexpected resize request") }
-            ));
+            let direction = resize_direction_at(position, (100, 80));
+            assert_eq!(
+                resize_border_action(pressed, button, direction),
+                expected_action
+            );
+            assert_eq!(
+                handle_resize_border_press(pressed, button, direction, |_| {
+                    panic!("unexpected resize request")
+                }),
+                expected_handled
+            );
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn top_resize_border_suppresses_tab_bar_hover_and_border_clicks() {
+        use renderer41::TabBarHover;
+        use term41::Redraw;
+        use winit::window::CursorIcon;
+
+        let (mut host, _) = crate::window_host::test_support::headless_host();
+        host.set_test_cell_metrics(8, 16, 0);
+        host.metrics.window_size = (640, 480);
+        host.session
+            .splits
+            .add_single_tab(TabId(1), ViewId(1), None);
+        host.session
+            .splits
+            .add_single_tab(TabId(2), ViewId(2), None);
+        host.input.active_tab = Some(ViewId(1));
+
+        let layout = build_tab_bar_layout(2, host.metrics.window_size.0 as f32, 8.0);
+        let tab2_x = f64::from(layout.tabs[1].x + layout.tabs[1].width / 2.0);
+        let new_tab_x = f64::from(layout.new_tab_button.x + layout.new_tab_button.width / 2.0);
+        let close_x = f64::from(layout.buttons[2].x + layout.buttons[2].width / 2.0);
+        let unexpanded =
+            |host: &WindowHost| resize_direction_at(host.mouse.pos, host.metrics.window_size);
+        let redraw = host.session.host_wake.clone();
+
+        // Moving inside an inactive tab highlights it.
+        handle_cursor_moved_with(&mut host, tab2_x, 12.0, false, unexpanded);
+        assert_eq!(
+            host.render.input_state.lock().tab_bar_hover(),
+            Some(TabBarHover::Tab(1))
+        );
+        assert!(!host.render.input_state.lock().pointer_in_resize_border);
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Default));
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+
+        // Moving up onto the top resize border clears tab hover and switches
+        // to the resize cursor.
+        handle_cursor_moved_with(&mut host, tab2_x, 1.0, false, unexpanded);
+        {
+            let state = host.render.input_state.lock();
+            assert_eq!(state.hovered_tab_bar_button, None);
+            assert_eq!(state.tab_bar_hover(), None);
+            assert!(state.pointer_in_resize_border);
+        }
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::NResize));
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+
+        // Moving along the top, left, and right resize borders over chrome does
+        // not re-enable hover or trigger redundant redraws.
+        for (x, y, expected_cursor) in [
+            (new_tab_x, 2.0, CursorIcon::NResize),
+            (close_x, 2.0, CursorIcon::NResize),
+            (1.0, 12.0, CursorIcon::WResize),
+            (639.0, 12.0, CursorIcon::EResize),
+        ] {
+            handle_cursor_moved_with(&mut host, x, y, false, unexpanded);
+            let state = host.render.input_state.lock();
+            assert_eq!(state.hovered_tab_bar_button, None);
+            assert_eq!(state.tab_bar_hover(), None);
+            assert!(state.pointer_in_resize_border);
+            drop(state);
+            assert_eq!(host.mouse.last_cursor, Some(expected_cursor));
+            assert_eq!(redraw.take_request(), Redraw::None);
+        }
+
+        // Clicking on the top resize border over an inactive tab starts resize
+        // on left-click and ignores middle/right clicks without activating,
+        // dragging, closing, or opening a context menu on the tab.
+        handle_cursor_moved_with(&mut host, tab2_x, 1.0, false, unexpanded);
+        let mut started = Vec::new();
+        handle_mouse_input_with(
+            &mut host,
+            true,
+            MouseButton::Left,
+            false,
+            |host, pressed, button| {
+                handle_resize_border_press(pressed, button, unexpanded(host), |dir| {
+                    started.push(dir);
+                    true
+                })
+            },
+        );
+        assert_eq!(started, vec![ResizeDirection::North]);
+        assert_eq!(host.input.active_tab, Some(ViewId(1)));
+        assert!(host.render.input_state.lock().tab_drag.is_none());
+        assert_eq!(redraw.take_request(), Redraw::None);
+
+        for button in [MouseButton::Middle, MouseButton::Right] {
+            handle_mouse_input_with(&mut host, true, button, false, |host, pressed, button| {
+                handle_resize_border_press(pressed, button, unexpanded(host), |_| {
+                    panic!("non-left press must not start window resize")
+                })
+            });
+        }
+        assert_eq!(host.session.splits.tabs().len(), 2);
+        assert!(host.render.input_state.lock().tab_context_menu.is_none());
+
+        // Left-clicking the top edge over the close button resizes instead of
+        // closing the window.
+        handle_cursor_moved_with(&mut host, close_x, 1.0, false, unexpanded);
+        started.clear();
+        handle_mouse_input_with(
+            &mut host,
+            true,
+            MouseButton::Left,
+            false,
+            |host, pressed, button| {
+                handle_resize_border_press(pressed, button, unexpanded(host), |dir| {
+                    started.push(dir);
+                    true
+                })
+            },
+        );
+        assert_eq!(started, vec![ResizeDirection::North]);
+        assert!(!host.session.should_exit);
+
+        // When expanded (no active resize border), the top edge hovers tabs
+        // normally.
+        handle_cursor_moved_with(&mut host, tab2_x, 1.0, false, |_| None);
+        assert_eq!(
+            host.render.input_state.lock().tab_bar_hover(),
+            Some(TabBarHover::Tab(1))
+        );
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Default));
+    }
+
+    #[test]
+    fn resize_border_clears_modal_hover_and_stale_window_button_hover() {
+        use renderer41::TabBarHover;
+
+        let (mut host, _) = crate::window_host::test_support::headless_host();
+        host.set_test_cell_metrics(8, 16, 0);
+        host.metrics.window_size = (640, 480);
+        host.mouse.pos = (638.0, 2.0);
+        host.mouse.position_known = true;
+        host.modals.permissions.enqueue(
+            Some(ViewId(1)),
+            ViewId(1),
+            crate::window_host::PermissionRequest::OpenLink("https://example.com".into()),
+        );
+        host.modals.permissions.show_next();
+        host.set_permission_view(renderer41::PermissionModal::new("Open link?".into()));
+        {
+            let mut state = host.render.input_state.lock();
+            state.hovered_tab_bar_button = Some(TabBarHover::Close);
+            state.modals.permission.as_mut().unwrap().hovered = Some(PermissionChoice::Allow);
+        }
+
+        let (_, changed) = capture_pointer_move(&host, true);
+        assert!(changed);
+        let state = host.render.input_state.lock();
+        assert_eq!(state.hovered_tab_bar_button, None);
+        assert_eq!(state.tab_bar_hover(), None);
+        assert_eq!(state.modals.permission.as_ref().unwrap().hovered, None);
     }
 
     #[test]
