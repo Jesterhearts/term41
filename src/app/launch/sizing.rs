@@ -156,9 +156,9 @@ impl WindowConfiguration {
 
     /// Startup intentionally does not wait for background font discovery
     /// (including on tiled, maximized, or fullscreen launches) so cold-start
-    /// first paint stays fast. Once fonts finish loading, `RenderHost` sends
-    /// `WindowMessage::InitialFontMetrics` to resize eligible windows and
-    /// updates tab cell dimensions (notifying fixed-size children via resize).
+    /// first paint stays fast. Once fonts finish loading, `WindowHost` resizes
+    /// eligible windows atomically with the font install and updates pane cell
+    /// dimensions (notifying fixed-size children via resize).
     pub(super) fn ready(
         &self,
         now: Instant,
@@ -417,10 +417,9 @@ mod tests {
         configuration.reconcile_startup_fonts(&mut size, config.clone());
         assert!(!size.can_fit_fonts);
 
-        // An eligible PTY window keeps font discovery pending for RenderHost
-        // -> InitialFontMetrics so the window resizes atomically with the font
-        // install, while a compositor-sized window installs already-finished
-        // fonts immediately.
+        // An eligible PTY window keeps font discovery pending so WindowHost
+        // resizes the window atomically when fonts finish loading, while a
+        // compositor-sized window installs already-finished fonts immediately.
         let mut finished = test_configuration(Instant::now());
         finished.prepared.start = WindowStart::Shell;
         let finished_fonts = Some("term41-finished-during-settle-test-font".to_owned());

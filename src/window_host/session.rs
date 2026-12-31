@@ -1910,7 +1910,7 @@ impl WindowHost {
         }
     }
 
-    // -- InputState mirroring (kept until Commit 4 shrinks InputState) ------
+    // -- SharedPresentation synchronization ----------------------------------
 
     pub(crate) fn sync_input_state(&mut self) {
         self.sync_snapshot_visibility();

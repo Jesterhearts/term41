@@ -8,8 +8,6 @@ use font41::FontSystem;
 use pty_pipe41::Pty;
 #[cfg(feature = "pty")]
 use pty_pipe41::PtyGeometry;
-#[cfg(feature = "pty")]
-use terminal41::GridMetricsStamp;
 use terminal41::Terminal;
 
 /// Return whether the terminal already matches the requested total grid
@@ -71,32 +69,6 @@ pub fn update_cell_dimensions(
     }
     terminal.set_cell_dimensions(cell_width, cell_height);
     true
-}
-
-/// Snapshot of the last grid and font metrics applied to a view before handoff.
-#[cfg(feature = "pty")]
-pub struct ViewGridStamp {
-    pub grid: (u32, u32),
-    pub fonts: Arc<()>,
-    pub terminal: GridMetricsStamp,
-    pub pty: PtyGeometry,
-}
-
-#[cfg(feature = "pty")]
-impl ViewGridStamp {
-    /// Check without locking the terminal whether the recorded geometry still
-    /// holds.
-    pub fn is_current(
-        &self,
-        grid: (u32, u32),
-        fonts: &Arc<()>,
-        pty: &Pty,
-    ) -> bool {
-        self.grid == grid
-            && Arc::ptr_eq(&self.fonts, fonts)
-            && pty.is_current_geometry(self.pty)
-            && self.terminal.is_current()
-    }
 }
 
 /// Outcome of synchronizing a terminal and its PTY to a target grid or font

@@ -20,8 +20,6 @@ pub use geometry::view_grid_dimensions;
 pub use id::ViewId;
 pub use rect::ViewRect;
 #[cfg(feature = "pty")]
-pub use sync::ViewGridStamp;
-#[cfg(feature = "pty")]
 pub use sync::ViewSyncOutcome;
 pub use sync::apply_grid;
 pub use sync::matches_grid;

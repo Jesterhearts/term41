@@ -15,7 +15,6 @@ use config41::Config;
 use config41::PowerPreference;
 use config41::VSync;
 
-pub(crate) use self::tab_ui::move_tab;
 use crate::window_host::TabId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +43,7 @@ pub(crate) fn reorder_tab<T>(
         TabReorderDestination::End => tabs.len(),
     };
     // Removing the source shifts any later insertion point one slot left.
-    move_tab(
+    self::tab_ui::move_tab(
         tabs,
         from_idx,
         insertion - usize::from(insertion > from_idx),

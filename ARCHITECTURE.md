@@ -70,28 +70,31 @@ A single `term41` binary serves multiple process roles based on its first comman
 
 ### 3. Concurrency and Threading Model
 
-Inside a desktop `term41` process, work is divided across five thread groups:
+Inside a desktop `term41` process, work is divided across five thread groups (four in software-only
+mode):
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ Main / UI Thread (winit EventLoop: AppHost + WindowHost per window)     │
-│  - Owns native windows, input/IME routing, modals, command editor       │
-│  - Coordinates cross-window tab transfers and single-instance broker    │
-│  - Paints frames with StartupPresenter while in software mode           │
-│    (reads shared Arc<Mutex<TermSnapshotOutput>>)                        │
+│  - Owns native windows, WindowSession (TabSplits, FontSystem,           │
+│    ScriptPresentation, wallpaper state), unified PaneSessions, modals,  │
+│    input/IME routing, and command editor                                │
+│  - Runs synchronous cross-window tab transfers and single-instance IPC  │
+│  - Software mode: paints frames directly via StartupPresenter           │
+│    (zero per-window render threads)                                     │
 └───────────────┬─────────────────────────────────────────^───────────────┘
-                │ RenderEvent / TabTransfer               │ AppEvent
-                │ (mpsc channels)                         │ (WindowMessage,
+                │ RenderCommand (GpuCommandQueue)         │ AppEvent
+                │ + Arc<Mutex<SharedPresentation>>        │ (WindowMessage,
                 v                                         │  TabMessage,
 ┌───────────────────────────────────────────┐             │  WindowLifecycle)
-│ Per-Window Render Thread (RenderHost)     │             │
-│  - Owns Tabs, TabSplits, FontSystem,      ├─────────────┘
-│    ScriptPresentation, wallpaper playback │
-│  - GPU mode: drives renderer_hw41 (wgpu)  │      ┌──────────────────────────┐
-│  - SW mode: updates session/layout state  │      │ gpu-prepare thread(s)    │
-│    and requests UI thread redraws         │<────>│ (BoundedSlots(8),        │
-└───────────────^───────────────────────────┘      │  SharedGpu init/reuse)   │
-                │ TermSnapshotOutput               └──────────────────────────┘
+│ Optional GPU Presenter Thread             │             │
+│ (GpuPresenter, only while GPU is active)  ├─────────────┘
+│  - Drives renderer_hw41 (wgpu) from       │      ┌──────────────────────────┐
+│    PaneRenderHandles + SharedPresentation │<────>│ gpu-prepare thread(s)    │
+│  - Wakes on RenderWake from commands or   │      │ (BoundedSlots(8),        │
+│    published terminal snapshots           │      │  SharedGpu init/reuse)   │
+└───────────────^───────────────────────────┘      └──────────────────────────┘
+                │ TermSnapshotOutput
                 │ (lock-free triple_buffer)
                 │ + RenderWake
 ┌───────────────┴─────────────────────────────────────────────────────────┐
@@ -116,19 +119,25 @@ Inside a desktop `term41` process, work is divided across five thread groups:
 #### Key Ownership Rules
 
 - **UI thread (`AppHost` and `WindowHost`):** Owns the `winit` event loop, the `WindowTable`
-  (mapping native `WindowId` to generation-stamped `WindowAddress`), `WindowHost` per open window,
-  modal and overlay state, `CommandEditor` instances, and `InputEndpoint`s (holding `PtyWriter`,
-  foreground process-group handles, output recorders, and shared `Arc<Mutex<Terminal>>`,
-  `Arc<Mutex<TermSnapshotOutput>>`, and `Arc<SessionRoute>` handles).
-- **Per-window render thread (`RenderHost`):** Owns each window's `Tab` vector (holding `Pty`,
-  `TerminalThread`, shared `Arc<Mutex<TermSnapshotOutput>>`, and `Arc<SessionRoute>`), `TabSplits`,
-  `FontSystem`, `ScriptPresentation`, and GPU `Renderer`. A shared `Arc<Mutex<InputState>>` bridges
-  UI overlay and keybinding state (hover, selection, search, command editor, modals) between the UI
-  thread and frame preparation.
+  (mapping native `WindowId` to generation-stamped `WindowAddress`), and one `WindowHost` per open
+  window. Each `WindowHost` owns its `WindowSession` (`TabSplits`, `FontSystem`,
+  `ScriptPresentation`, wallpaper state, config reloads), modal and overlay state, and all
+  `PaneSession`s in a single `ViewId -> PaneSession` map (`InputRuntime::endpoints`). Each
+  `PaneSession` owns one `TerminalThread` (declared before `Pty` and `PtyWriter` so closing a pane
+  stops the parser task before closing the PTY), `Pty`, `PtyWriter`, foreground process-group
+  handles, output recorder, `CommandEditor`, and shared `Arc<Mutex<Terminal>>`,
+  `Arc<Mutex<TermSnapshotOutput>>`, and `Arc<SessionRoute>` handles.
+- **Optional GPU presenter thread (`GpuPresenter` in `src/renderer/hardware.rs`):** Exists only
+  while a window is actively GPU-rendered (`GpuState::Active`). It is a pure presentation loop
+  driving `renderer_hw41::Renderer` from `RenderCommand`s sent over `GpuCommandQueue`,
+  `PaneRenderHandle`s (holding `Weak<TerminalThread>` so closing a pane stops its parser even before
+  the presenter drains the scene update), and `Arc<Mutex<SharedPresentation>>` (UI-only overlay,
+  hover, toast, and command-editor presentation state). Software-only builds and fallback windows
+  spawn zero render threads.
 - **Shared snapshot output handoff:** While `triple_buffer` is lock-free between the parser task and
   the consumer side, wrapping `TermSnapshotOutput` in `Arc<Mutex<TermSnapshotOutput>>` lets
-  `StartupPresenter` on the UI thread read snapshots during software presentation and hand ownership
-  of rendering cleanly to `RenderHost` in GPU mode.
+  `StartupPresenter` on the UI thread read snapshots during software presentation and hand
+  presentation cleanly to `GpuPresenter` in GPU mode.
 - **Shared I/O and blocking pools (`runtime41`):** Outlive individual windows so PTY exit drains and
   IPC replies finish cleanly even as windows open and close. On Unix, PTY read and write pumps run
   asynchronously on `io_runtime` (`AsyncFd`); on Windows, ConPTY uses dedicated OS threads for
@@ -156,8 +165,8 @@ Child PTY -> pty-pipe41 (64 KiB read -> 128 KiB ring)
                ├── vtepp + osc41 -> TerminalProcessor -> PaneCore + ClientView
                ├── TerminalEffects -> PtyReplyWriter (replies) + AppEvent::Tab (UI)
                └── Arc<TermSnapshot> -> triple_buffer -> host reports -> RenderWake
-          -> frame_prep (collect snapshots + UI InputState)
-          -> renderer-hw41 (wgpu) OR renderer-sw41 (CPU Painter) -> Window
+          -> frame_prep (collect snapshots + SharedPresentation)
+          -> GpuPresenter (renderer-hw41) OR UI-thread StartupPresenter (renderer-sw41) -> Window
 
 INPUT PATH (User -> PTY)
 ========================
@@ -201,8 +210,10 @@ winit event -> AppHost -> WindowHost
    `Arc<TermSnapshot>` (carrying per-row monotonic generation counters so renderers skip unchanged
    rows) and publishes it into `triple_buffer`, drains and delivers any pending host reports (such
    as resize, color-scheme, or visibility reports), and finally wakes the render thread via
-   `RenderWake`. Window and tab titles live in `PaneCore` metadata and flow through `TermSnapshot`
-   to `RenderHost` and `ScriptPresentation`, which send `WindowMessage::SetTitle` to the UI thread.
+   `RenderWake` through `SessionRoute`. In software mode, snapshot wakes notify the UI thread's
+   `host_wake`; in GPU mode, snapshot wakes notify `gpu_wake` directly and also notify `host_wake`
+   whenever active window title or tab activity metadata changes so `WindowHost` and
+   `ScriptPresentation` update the native window title directly on the UI thread.
 1. **Synchronized output (`DECSET 2026`):** While synchronized output is active, the renderer holds
    the previously presented scene until the application ends the synchronized update or the safety
    timeout expires.
@@ -217,8 +228,8 @@ winit event -> AppHost -> WindowHost
    - **Tab-local owners (`LocalKeyOwner`):** scrollback search (`Find`), then the optional
      `commands41` command editor, and finally the focused terminal pane.
 1. **Input mode snapshot (`terminal41::InputMirror`):** For terminal-bound events,
-   `InputEndpoint::input_mirror()` captures an `InputMirror` snapshot (keyboard protocol modes,
-   mouse tracking/encoding modes, DEC UDK tables, and shell integration phase) by briefly locking
+   `PaneSession::input_mirror()` captures an `InputMirror` snapshot (keyboard protocol modes, mouse
+   tracking/encoding modes, DEC UDK tables, and shell integration phase) by briefly locking
    `Arc<Mutex<Terminal>>`. Because the parser task unlocks fairly after every 4 KiB slice, UI input
    handling does not stall behind long parse batches.
 1. **Protocol encoding and bounded PTY input (`input-encoding41`, `terminal41::host`,
@@ -238,10 +249,11 @@ winit event -> AppHost -> WindowHost
   monotonic generation number. Stale messages from background tasks for a closed window are dropped
   even if the OS reuses the numeric window ID.
 - **`TabId` (`renderer41`):** Identifies one tab-bar entry.
-- **`ViewId` (`view41`):** Identifies one terminal pane session (one `Pty`, one `Terminal`, one
-  `TerminalThread`, and one `InputEndpoint`). Worker replies (`AppEvent::Tab(ViewId, TabMessage)`)
-  are addressed by `ViewId`, and `AppHost` routes them through `WindowTable::tab_owner_mut` so
-  in-flight replies follow a session if its tab moves to another window.
+- **`ViewId` (`view41`):** Identifies one terminal pane session (one unified `PaneSession` owning
+  `Pty`, `PtyWriter`, `Terminal`, `TerminalThread`, `SessionRoute`, `CommandEditor`, and output
+  recorder). Worker replies (`AppEvent::Tab(ViewId, TabMessage)`) are addressed by `ViewId`, and
+  `AppHost` routes them through `WindowTable::tab_owner_mut` so in-flight replies follow a session
+  if its tab moves to another window.
 - **`SplitTree` (`src/split.rs`):** Each tab owns a non-empty binary tree of `ViewId` leaves and
   `SplitNodeId` branches (`Horizontal` or `Vertical`, clamped ratio in `[0.1, 0.9]`), plus tracked
   focus and zoom state. A layout pass produces exact `ViewRect` rectangles and divider geometry for
@@ -261,12 +273,17 @@ size) lives in `ClientView`.
 
 #### Cross-Window Tab Transfer and Grid Synchronization
 
-- **Tab transfers (`src/tab_transfer.rs`, `src/app/tab_move.rs`):** Dragging a tab onto another
+- **Tab transfers (`src/app/tab_move.rs`, `src/session/tab.rs`):** Dragging a tab onto another
   window's tab bar, dropping it outside a window, or using `Move Tab to Window` packs the tab's
-  `SplitTab` and all its pane `Tab`s into a `TabGroup`. A `TabAttachment` state machine
-  (`Available -> Attached -> Finished`, with rollback on shutdown) serializes detach and attach
-  between source and destination render threads without restarting any PTY. `SessionRoute` preserves
-  the last complete presented scene and pending permission queues across the move.
+  `SplitTab` and all its `PaneSession`s into a `TabGroup`. Because `WindowHost` owns every pane on
+  the UI thread, moving a tab into a presented existing window executes synchronously on the UI
+  thread without restarting any PTY or coordinating background render threads. Existing windows must
+  present their first frame (`is_launch_presented()`) before accepting dropped tabs, and unpresented
+  windows reject per-tab/pane topology mutations until first presentation so a closing or failed
+  transfer window can synchronously restore its `TabGroup` to the source window. `SessionRoute`
+  tracks a monotonic `PresenterId` owner so stale frames from a prior presenter cannot commit onto a
+  detached or moved pane, while preserving the last complete presented scene and pending permission
+  queues across the move.
 - **Grid and PTY sync (`view41::sync`):** `view41` computes cell pitch, gutter width, and grid
   dimensions `(cols, rows)` from font metrics and pane `ViewRect`s, and synchronizes `Terminal` and
   OS PTY sizes with retry handling when resizes occur rapidly.
@@ -289,22 +306,22 @@ backends.
    state, and session-setup resize/scale changes) is coalesced and applied without sending terminal
    reports to the PTY.
 1. **Background initialization and process-wide `SharedGpu`:** Simultaneously, `font41` discovers
-   configured system fonts on a background thread, and (when `hardware-accelerated` is enabled) the
-   window's `renderer` thread starts `Renderer::prepare` on a `gpu-prepare` thread bounded by
-   `BoundedSlots(8)`. `Renderer::prepare` initializes or reuses a process-wide `SharedGpu`
-   (instance, adapter, device, queue, samplers, bind-group layouts, and shared resources) keyed by
-   `PowerPreference`, so additional windows in the same process reuse the existing GPU device and
-   open faster. Render pipelines are compiled lazily per surface `TextureFormat` when a window
-   surface attaches and cached on `SharedGpu`.
+   configured system fonts on a background thread, and (when `hardware-accelerated` is enabled)
+   `WindowHost` starts `Renderer::prepare` on a `gpu-prepare` thread bounded by `BoundedSlots(8)`.
+   `Renderer::prepare` initializes or reuses a process-wide `SharedGpu` (instance, adapter, device,
+   queue, samplers, bind-group layouts, and shared resources) keyed by `PowerPreference`, so
+   additional windows in the same process reuse the existing GPU device and open faster. Render
+   pipelines are compiled lazily per surface `TextureFormat` when a window surface attaches and
+   cached on `SharedGpu`.
 1. **Seamless handoff:** Once `SharedGpu` preparation completes and no closing modal blocks handoff,
-   the UI thread releases `StartupPresenter`, and the `renderer` thread takes over direct
-   presentation via `renderer_hw41::Renderer`.
+   the UI thread releases `StartupPresenter` and spawns the per-window `GpuPresenter` thread driving
+   `renderer_hw41::Renderer`, synchronizing the active scene, fonts, and wallpaper state over
+   `GpuCommandQueue`.
 1. **Software-only builds and fallback:** When compiled with `--no-default-features` (no
    `hardware-accelerated`), or if GPU initialization, surface creation, or device health fails at
-   runtime, the window runs or falls back to software rendering without closing any session. In
-   software mode, the `renderer` thread still runs `software_tick` to process `RenderEvent`s,
-   reloads, and script output, then calls `window.request_redraw()` so `WindowHost` paints via
-   `StartupPresenter`.
+   runtime, the window runs or falls back to software rendering with zero render threads and without
+   closing any session. `WindowHost` processes session work, config reloads, and script updates
+   directly on the UI thread and paints frames via `StartupPresenter`.
 
 #### Backend Details
 
@@ -329,7 +346,9 @@ backends.
   watches `config.toml`, completion catalogs, and `scripts/*.lua` via `notify` with debounced
   reloads. Invalid saves are logged and leave the last valid configuration active. Lowering
   `scrollback_lines` or persistent history limits trims stored data only after explicit approval via
-  `Apply history limits` in the command palette.
+  `Apply history limits` in the command palette. Config reloads read the non-blocking in-memory
+  wallpaper cache (`CACHED_WALLPAPER`) while wallpaper discovery runs off-thread during window
+  preparation so reloads and launch critical paths do not block on disk I/O.
 - **Shell integration (`hooks41`):** Optionally installs startup hooks for bash (when not using
   native POSIX startup), zsh, fish, nushell, and PowerShell. For bash, zsh, fish, and PowerShell,
   `hooks41` generates a per-session prompt authentication token so `terminal41` can distinguish
