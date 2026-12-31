@@ -22,9 +22,11 @@ Four goals shape how `term41` is designed:
   on the CPU with an embedded fallback font while GPU setup and system font discovery run in the
   background.
 - **Responsive input under heavy output:** Target under one frame of latency even during sustained
-  high-volume output. PTY read-ahead is bounded, escape-sequence parsing runs in short time-budgeted
-  slices with fair lock sharing, render snapshots publish without blocking the parser, and the PTY
-  input queue reserves headroom for interactive interrupts such as `Ctrl+C`.
+  high-volume output. PTY read-ahead is bounded, each pane's parser task has sole ownership of its
+  terminal state and parses in short time-budgeted slices, heavy image decoding and archive packing
+  run off-thread on a bounded blocking pool, render snapshots and input-mode mirrors publish without
+  locking the parser, and the PTY input queue reserves headroom for interactive interrupts such as
+  `Ctrl+C`.
 - **Explicit isolation:** Blocking OS clipboard calls, untrusted Lua scripts, and explicit command
   launches run in separate processes. Inside the desktop process, UI event handling, optional GPU
   presentation, PTY I/O, escape-sequence parsing, and persistent history storage run on distinct
@@ -100,11 +102,13 @@ Inside a desktop process, work is divided across five thread groups (four in sof
                 │ Lock-free triple-buffered snapshots
                 │ + coalesced render wakeups
 ┌───────────────┴─────────────────────────────────────────────────────────┐
-│ Bounded Terminal Parser Pool                                            │
-│  - One async task per terminal pane                                     │
-│  - Drains bounded PTY read buffer in short, time-budgeted slices        │
-│  - Parses escape sequences, updates terminal state, emits effects,      │
-│    and publishes immutable snapshots                                    │
+│ Bounded Terminal Parser Pool (+ bounded blocking pool for media work)   │
+│  - One async task per terminal pane (sole owner of terminal state)      │
+│  - Drains bounded PTY read buffer and typed host-command queue in       │
+│    short, time-budgeted slices                                          │
+│  - Offloads heavy image decoding and archive work to its blocking pool  │
+│  - Parses escape sequences, updates terminal state, emits effects, and  │
+│    publishes immutable snapshots + wait-free input-mode mirrors         │
 └───────────────^─────────────────────────────────────────┬───────────────┘
                 │ Bounded PTY read ring                   │ Bounded PTY input
                 │ + coalesced wakeups                     │ + reply queue
@@ -131,6 +135,17 @@ Inside a desktop process, work is divided across five thread groups (four in sof
   lifecycles; it only renders frames from published terminal snapshots, presentation commands, and
   shared UI overlay state. Closing a pane stops its parser even before the presenter processes the
   next scene update. Software-only builds and fallback windows spawn zero render threads.
+- **Each parser task has sole ownership of its terminal state:** Once a pane starts, its parser task
+  is the only owner of that pane's terminal emulator state; no terminal mutex is shared across UI,
+  rendering, or parsing threads. Commands queued before the worker starts drain synchronously during
+  startup so the first frame and immediate input observe reconciled settings, permissions, and
+  geometry before any PTY bytes are parsed. After startup, UI-originated terminal mutations (such as
+  resizes, configuration updates, search, scrolling, selection, and gutter popups) travel through a
+  typed host-command queue with coalescing and an atomic pending flag, while ordinary keyboard,
+  mouse, and shell-editing input reads a wait-free published input-mode mirror. Heavy image
+  decoding, animation frame rendering, and file-transfer archive packing offload onto the parser
+  pool's bounded blocking threads so slow media work does not stall other tabs or non-media host
+  commands.
 - **Lock-free snapshot handoff supports dynamic backend switching:** Each parser task publishes
   immutable snapshots through a lock-free triple buffer so rendering and parsing never block each
   other. The consumer side of the snapshot stream transfers cleanly between the UI-thread software
@@ -157,9 +172,12 @@ user to a child process.
 OUTPUT PATH (PTY -> Screen)
 ===========================
 Child PTY -> Bounded PTY read ring (coalesced wakeups)
-          -> Terminal parser task (time-budgeted slices, fair lock release)
+          -> Terminal parser task (sole owner, time-budgeted slices)
                ├── tee raw bytes -> optional output recorder
+               ├── typed host-command queue (coalesced settings/resize/view/selection ops)
                ├── escape-sequence & OSC parsers -> canonical state + view state
+               ├── bounded blocking pool -> off-thread image decoding & archive packing
+               ├── wait-free input-mode mirror -> UI thread
                ├── side effects -> PTY protocol replies + UI events
                └── immutable snapshot -> triple buffer -> host reports -> render wakeup
           -> Optional GPU presenter OR UI-thread software presenter -> Window
@@ -170,8 +188,9 @@ Native input/IME event -> UI thread
                ├── Modal dialogs (permissions, confirmations, palette, pickers)
                ├── Menu overlays (context menus, popups)
                ├── Tab-local owners (scrollback search, optional command editor)
-               └── Focused terminal pane -> read input-mode snapshot under fair lock
+               └── Focused terminal pane -> read wait-free input-mode mirror
                                          -> keyboard/mouse/IME protocol encoder
+                                            (or typed host-command queue for terminal-state ops)
                                          -> Bounded PTY input queue (with interrupt headroom)
                                          -> Child PTY
 ```
@@ -182,11 +201,15 @@ Native input/IME event -> UI thread
    coalesces wakeups to the parser task. Keeping read-ahead small prevents interactive signals such
    as `Ctrl+C` from waiting behind megabytes of buffered output. When a child exits, a bounded drain
    phase flushes trailing output before closing the stream.
-1. **Time-budgeted parsing and fair lock sharing:** Each pane's parser task drains small slices
-   within a short batch time budget and yields cooperatively so busy tabs share CPU time. Between
-   slices, the task releases the terminal lock fairly so a waiting UI thread can inspect input modes
-   after at most one small slice instead of stalling behind a full batch. Smooth scrolling paces
-   small live bursts line by line and skips pacing during large bursts or synchronized updates.
+1. **Time-budgeted parsing and exclusive ownership:** Each pane's parser task exclusively owns its
+   terminal state, draining small slices of PTY bytes and queued host commands within a short batch
+   time budget and yielding cooperatively so busy tabs share CPU time. Host-command bursts are
+   bounded per slice so sustained UI mutations cannot starve PTY output, and coalesceable updates
+   (such as rapid window resizes) collapse before execution. Heavy inline image decodes, animation
+   frame renders, and archive builds run off-thread on the parser pool's bounded blocking threads
+   while non-media host commands and snapshot publishes continue without waiting for the decode to
+   finish. Smooth scrolling paces small live bursts line by line and skips pacing during large
+   bursts or synchronized updates.
 1. **Pull-based parsing with bounded payloads:** Escape-sequence parsing scans printable ASCII runs
    with runtime SIMD acceleration when available and enforces command-specific payload size limits
    and inactivity timeouts on OSC and APC strings. Even oversized or discarded strings scan to their
@@ -196,13 +219,16 @@ Native input/IME event -> UI thread
    inline graphics, hyperlinks, and color/mode state) and synchronously push row-generation,
    selection, and incremental search invalidations to attached viewer state so views never drift out
    of sync.
-1. **Ordered batch side effects, snapshots, and wakeups:** At the end of each batch, the parser
-   delivers protocol replies back to the PTY and forwards host-facing events (bells, clipboard or
-   file requests, downloads, notifications) to the UI thread. It then flushes palette updates,
-   publishes an immutable snapshot carrying per-row monotonic change generations so renderers skip
-   unchanged rows, delivers pending host reports (such as resize, color-scheme, or visibility
-   reports), and signals a render wakeup. When GPU rendering is active, changes to window title or
-   tab activity metadata also wake the UI thread so native window chrome updates directly.
+1. **Ordered batch side effects, mirrors, snapshots, and wakeups:** The parser publishes the
+   wait-free input-mode mirror after every parse slice and host command so UI input sees mode and
+   prompt transitions promptly and before batch effects wake the UI thread. At the end of each
+   batch, the parser delivers protocol replies back to the PTY and forwards host-facing events
+   (bells, clipboard or file requests, downloads, notifications) to the UI thread. It then flushes
+   palette updates, publishes an immutable snapshot carrying per-row monotonic change generations
+   and hyperlink metadata so renderers skip unchanged rows and resolve links without locking the
+   terminal, delivers pending host reports (such as resize, color-scheme, or visibility reports),
+   and signals a render wakeup. When GPU rendering is active, changes to window title or tab
+   activity metadata also wake the UI thread so native window chrome updates directly.
 1. **Synchronized output:** While synchronized output mode is active, the renderer holds the last
    complete presented scene until the application ends the synchronized update or a safety timeout
    expires.
@@ -216,9 +242,15 @@ Native input/IME event -> UI thread
    - **Menu overlays:** tab context menus and gutter popups.
    - **Tab-local owners:** scrollback search first, then the optional command editor, and finally
      the focused terminal pane.
-1. **Low-latency input-mode reads:** For terminal-bound events, the UI thread captures a snapshot of
-   the pane's active input modes (keyboard protocols, mouse tracking and encoding modes,
-   user-defined keys, and shell integration phase) under the fairly shared terminal lock.
+1. **Wait-free input-mode reads and queued host mutations:** For terminal-bound events, the UI
+   thread reads the wait-free published input-mode mirror (keyboard protocols, mouse tracking and
+   encoding modes, DEC locator state, user-defined keys, active geometry, selection presence, and
+   shell integration phase) without blocking on the parser task. Ordinary keystrokes, `Ctrl+C`, IME
+   commits, and xterm mouse events encode directly from that mirror and write straight to the PTY
+   input queue. Operations that mutate or query live terminal state (such as search, viewport
+   scrolling, selection drags, gutter command-block lookups, DEC locator state transitions, ANSI
+   local echo, and guarded pastes) submit typed commands to the parser task's host-command queue and
+   signal it with an atomic pending flag.
 1. **Protocol encoding and protected PTY writes:** Key presses, repeats, releases, and IME commits
    are encoded under the active keyboard protocol (such as Kitty keyboard protocol, xterm modified
    keys, legacy modes, VT52, or user-defined keys). Mouse and DEC locator events are encoded against
