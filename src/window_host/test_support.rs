@@ -36,7 +36,7 @@ use super::state::WindowMetrics;
 #[cfg(unix)]
 pub(crate) struct HostFixture {
     pub(crate) host: WindowHost,
-    _events: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
+    pub(crate) events: std::sync::mpsc::Receiver<crate::app_events::AppEvent>,
     pub(crate) tab: ViewId,
     pub(crate) reader: Option<PtyReader>,
 }
@@ -44,10 +44,10 @@ pub(crate) struct HostFixture {
 #[cfg(unix)]
 impl HostFixture {
     pub(crate) fn new() -> Self {
-        let (host, _events) = headless_host();
+        let (host, events) = headless_host();
         Self {
             host,
-            _events,
+            events,
             tab: ViewId(1),
             reader: None,
         }
@@ -60,6 +60,16 @@ impl HostFixture {
         fixture
     }
 
+    pub(crate) fn echo_default() -> Self {
+        Self::echo(terminal41::test_support::TestTerm::new_80x24().inner)
+    }
+
+    pub(crate) fn echo_bytes(bytes: &[u8]) -> Self {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(bytes);
+        Self::echo(term.inner)
+    }
+
     pub(crate) fn cat(terminal: Terminal) -> Self {
         let mut fixture = Self::new();
         let (endpoint, reader) = test_pty(fixture.tab, terminal, "exec cat");
@@ -67,6 +77,122 @@ impl HostFixture {
         fixture.host.input.active_tab = Some(fixture.tab);
         fixture.reader = Some(reader);
         fixture
+    }
+
+    pub(crate) fn with_in_memory_clipboard(self) -> Self {
+        self.terminal()
+            .lock()
+            .with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+        self
+    }
+
+    pub(crate) fn set_clipboard(
+        &self,
+        kind: clip41::ClipboardKind,
+        text: &str,
+    ) {
+        self.terminal().lock().pane().clipboard.set(kind, text);
+    }
+
+    pub(crate) fn with_keybindings(
+        mut self,
+        bindings: config41::keybindings::Keybindings,
+    ) -> Self {
+        self.host.session.config.keybindings = bindings;
+        self
+    }
+
+    pub(crate) fn process_terminal_bytes(
+        &self,
+        bytes: &[u8],
+    ) {
+        terminal41::TerminalProcessor::new().process_bytes(&mut self.terminal().lock(), bytes);
+    }
+
+    pub(crate) fn toast_text(&self) -> Option<String> {
+        self.host
+            .render
+            .input_state
+            .lock()
+            .toast
+            .as_ref()
+            .map(|toast| toast.text.clone())
+    }
+
+    pub(crate) fn ime_commit(
+        &mut self,
+        text: &str,
+    ) {
+        self.host.handle_window_event(
+            winit::event::WindowEvent::Ime(winit::event::Ime::Commit(text.into())),
+            false,
+        );
+    }
+
+    pub(crate) fn ime_preedit(
+        &mut self,
+        text: &str,
+        cursor: Option<(usize, usize)>,
+    ) {
+        self.host.handle_window_event(
+            winit::event::WindowEvent::Ime(winit::event::Ime::Preedit(text.into(), cursor)),
+            false,
+        );
+    }
+
+    pub(crate) fn modifiers_changed(
+        &mut self,
+        modifiers: ModifiersState,
+    ) {
+        super::input::handle_modifiers_changed(&mut self.host, modifiers);
+    }
+
+    pub(crate) fn set_physical_modifier(
+        &mut self,
+        code: KeyCode,
+        key: winit::keyboard::NamedKey,
+        state: winit::event::ElementState,
+    ) {
+        super::input::sync_modifier_key_from_keyboard_event(
+            &mut self.host.keyboard,
+            PhysicalKey::Code(code),
+            &Key::Named(key),
+            state,
+        );
+    }
+
+    pub(crate) fn tap_key(
+        &mut self,
+        key: Key,
+        code: KeyCode,
+    ) {
+        self.press_key(key, code, false);
+        self.release_key(code);
+    }
+
+    pub(crate) fn press_key_text(
+        &mut self,
+        key: Key,
+        code: KeyCode,
+        repeat: bool,
+        unmodified: Key,
+        text: Option<&str>,
+    ) {
+        super::input::handle_key_press(
+            &mut self.host,
+            key,
+            KeyLocation::Standard,
+            PhysicalKey::Code(code),
+            repeat,
+            unmodified,
+            text.map(Into::into),
+        );
+    }
+
+    pub(crate) fn next_event(&self) -> crate::app_events::AppEvent {
+        self.events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("expected app event")
     }
 
     pub(crate) fn configure_grid(

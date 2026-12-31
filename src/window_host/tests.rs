@@ -24,9 +24,6 @@ use super::command_palette::close_command_palette;
 use super::command_palette::open_command_palette;
 #[cfg(unix)]
 use super::events::expire_local_pastes;
-use super::mouse::handle_cursor_moved;
-use super::mouse::handle_mouse_input;
-use super::mouse::handle_mouse_wheel;
 #[cfg(unix)]
 use super::paste::LocalPasteDestination;
 #[cfg(unix)]
@@ -333,34 +330,27 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
 #[cfg(unix)]
 #[test]
 fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
-    use std::time::Duration;
-
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
     term.update_search(view::SearchAction::Open);
-    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    host.session.splits.add_single_tab(TabId(1), tab, None);
-    host.set_test_cell_metrics(8, 16, 0);
-    host.metrics.window_size = (640, 408);
+    let mut fx = super::test_support::HostFixture::echo(term.inner);
+    fx.set_cell_metrics(1, None);
+    fx.host.metrics.window_size = (640, 408);
 
-    handle_cursor_moved(&mut host, 12.0, 400.0, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+    fx.click_at(MouseButton::Left, 12.0, 400.0);
+    fx.wheel(0.0, 1.0);
+    assert_eq!(fx.capture_pty(), b"|");
 
-    handle_cursor_moved(&mut host, 12.0, 385.0, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    let mut endpoint = host.take_input_endpoint(tab, None).unwrap();
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    fx.move_to(12.0, 385.0);
+    fx.press_mouse(MouseButton::Left);
+    let mut endpoint = fx.host.take_input_endpoint(fx.tab, None).unwrap();
+    fx.release_mouse(MouseButton::Left);
     assert_eq!(
-        capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+        capture_pty_input(
+            &mut endpoint.writer,
+            fx.reader.as_mut().unwrap(),
+            std::time::Duration::from_secs(5),
+        ),
         b"\x1b[<35;2;24M\x1b[<0;2;24M\x1b[<0;2;24m|"
     );
 }
@@ -582,24 +572,16 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
     use std::time::Duration;
     use std::time::Instant;
 
-    let (mut host, events) = headless_host();
-    let tab = ViewId(1);
-    let mut term = TestTerm::new_80x24();
-    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    term.pane().clipboard.set(ClipboardKind::Clipboard, "paste");
-    term.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
-    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    host.set_test_cell_metrics(8, 16, 0);
-    host.session.splits.add_single_tab(TabId(1), tab, None);
-    host.metrics.window_size = (640, 408);
+    let mut fx = super::test_support::HostFixture::echo_bytes(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h")
+        .with_in_memory_clipboard();
+    fx.set_clipboard(ClipboardKind::Clipboard, "paste");
+    fx.set_cell_metrics(1, None);
+    fx.host.metrics.window_size = (640, 408);
 
-    let start_paste = |host: &mut WindowHost| {
+    let start_paste = |fx: &mut super::test_support::HostFixture| {
         request_local_paste(
-            host,
-            tab,
+            &mut fx.host,
+            fx.tab,
             ClipboardKind::Clipboard,
             LocalPasteDestination::Terminal,
         )
@@ -609,31 +591,30 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
             .into_iter()
             .enumerate()
     {
-        host.mouse.pos = (12.0, 40.0);
+        fx.host.mouse.pos = (12.0, 40.0);
         if !press_before_paste {
-            start_paste(&mut host);
+            start_paste(&mut fx);
         }
-        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        fx.press_mouse(MouseButton::Left);
         if press_before_paste {
-            start_paste(&mut host);
+            start_paste(&mut fx);
         }
-        handle_cursor_moved(&mut host, 36.0 + 8.0 * step as f64, 56.0, false);
-        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        fx.move_to(36.0 + 8.0 * step as f64, 56.0);
+        fx.release_mouse(MouseButton::Left);
         if !committed {
-            expire_local_pastes(&mut host, Instant::now() + Duration::from_secs(2));
+            expire_local_pastes(&mut fx.host, Instant::now() + Duration::from_secs(2));
         }
         loop {
             if let crate::app_events::AppEvent::Tab(
                 id,
                 reply @ TabMessage::LocalPasteReady { .. },
-            ) = events.recv_timeout(timeout).unwrap()
+            ) = fx.next_event()
             {
-                host.handle_tab_message(id, reply);
+                fx.host.handle_tab_message(id, reply);
                 break;
             }
         }
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        let bytes = capture_pty_input(writer, &mut reader, timeout);
+        let bytes = fx.capture_pty();
         if !press_before_paste && !committed {
             assert_eq!(bytes, b"|");
             continue;
@@ -657,48 +638,33 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
 #[cfg(unix)]
 #[test]
 fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
-    use std::time::Duration;
-
     for mouse_reporting in [false, true] {
-        let (mut host, _) = headless_host();
-        let id = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-        term.pane()
-            .clipboard
-            .set(ClipboardKind::Clipboard, "clipboard");
-        term.pane().clipboard.set(ClipboardKind::Primary, "primary");
         for _ in 0..30 {
             term.process(b"line\r\n");
         }
         if mouse_reporting {
             term.process(b"\x1b[?1003h\x1b[?1006h");
         }
-        let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
-        let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(id, endpoint);
-        host.input.active_tab = Some(id);
-        host.set_test_cell_metrics(8, 16, 0);
-        host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+        let mut fx = super::test_support::HostFixture::echo(term.inner).with_in_memory_clipboard();
+        fx.set_clipboard(ClipboardKind::Clipboard, "clipboard");
+        fx.set_clipboard(ClipboardKind::Primary, "primary");
+        fx.host.set_test_cell_metrics(8, 16, 0);
+        fx.host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
             tab_id: TabId(1),
             x: 32.0,
             hovered_item: None,
         });
-        host.mouse.pos = (40.0, 28.0);
-        super::mouse::handle_cursor_moved(&mut host, 41.0, 29.0, false);
-        super::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-        assert_eq!(
-            host.input.endpoints[&id].terminal.lock().viewport_offset(),
-            0
-        );
+        fx.host.mouse.pos = (40.0, 28.0);
+        fx.move_to(41.0, 29.0);
+        fx.wheel(0.0, -1.0);
+        assert_eq!(fx.terminal().lock().viewport_offset(), 0);
         for button in [MouseButton::Middle, MouseButton::Right, MouseButton::Left] {
-            super::mouse::handle_mouse_input(&mut host, true, button, false);
-            super::mouse::handle_mouse_input(&mut host, false, button, false);
-            assert!(host.input.endpoints[&id].pending_local_paste.is_none());
-            assert!(host.mouse.reported_presses.is_empty());
+            fx.click(button);
+            assert!(fx.endpoint().pending_local_paste.is_none());
+            assert!(fx.host.mouse.reported_presses.is_empty());
         }
-        let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+        assert_eq!(fx.capture_pty(), b"|");
     }
 }
 
@@ -707,37 +673,30 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
 fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     use crate::app_events::AppEvent;
 
-    let (mut host, actions) = headless_host();
-    let tab = ViewId(1);
     let tab_bar_id = TabId(10);
     let mut term = TestTerm::new(10, 4, 100, 16, 8);
-    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
     term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
     term.process(b"\x1b]133;A\x07$ next");
     term.set_viewport_offset(u32::MAX);
-    let (endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    host.session.splits.add_single_tab(tab_bar_id, tab, None);
-    host.set_test_cell_metrics(8, 16, 12);
-    let click = |host: &mut WindowHost, x, y, button| {
-        handle_cursor_moved(host, x, y, false);
-        handle_mouse_input(host, true, button, false);
-        handle_mouse_input(host, false, button, false);
-    };
+    let mut fx = super::test_support::HostFixture::cat(term.inner).with_in_memory_clipboard();
+    fx.host
+        .session
+        .splits
+        .add_single_tab(tab_bar_id, fx.tab, None);
+    fx.host.set_test_cell_metrics(8, 16, 12);
 
-    click(&mut host, 16.0, 12.0, MouseButton::Right);
-    assert!(host.render.input_state.lock().tab_context_menu.is_some());
-    click(&mut host, 8.0, 29.0, MouseButton::Left);
-    handle_cursor_moved(&mut host, 32.0, 58.0, false);
+    fx.click_at(MouseButton::Right, 16.0, 12.0);
+    assert!(fx.host.render.input_state.lock().tab_context_menu.is_some());
+    fx.click_at(MouseButton::Left, 8.0, 29.0);
+    fx.move_to(32.0, 58.0);
     {
-        let state = host.render.input_state.lock();
+        let state = fx.host.render.input_state.lock();
         assert!(state.tab_context_menu.is_none());
         assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, Some(0));
         assert_eq!(state.overlays().image_hover_pointer, None);
     }
-    click(&mut host, 32.0, 58.0, MouseButton::Left);
-    let terminal = host.input.endpoints[&tab].terminal.clone();
+    fx.click_at(MouseButton::Left, 32.0, 58.0);
+    let terminal = fx.terminal();
     assert_eq!(
         terminal
             .lock()
@@ -748,18 +707,18 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
         Some("ab")
     );
     assert!(matches!(
-        actions.try_recv(),
-        Ok(AppEvent::Tab(id, TabMessage::SelectionCopied { .. })) if id == tab
+        fx.events.try_recv(),
+        Ok(AppEvent::Tab(id, TabMessage::SelectionCopied { .. })) if id == fx.tab
     ));
 
-    click(&mut host, 8.0, 29.0, MouseButton::Left);
-    assert!(host.render.input_state.lock().gutter_popup.is_some());
+    fx.click_at(MouseButton::Left, 8.0, 29.0);
+    assert!(fx.host.render.input_state.lock().gutter_popup.is_some());
     assert!(terminal.lock().selection().is_some());
-    click(&mut host, 16.0, 12.0, MouseButton::Right);
+    fx.click_at(MouseButton::Right, 16.0, 12.0);
     assert!(terminal.lock().selection().is_none());
-    handle_cursor_moved(&mut host, 32.0, 74.0, false);
+    fx.move_to(32.0, 74.0);
     {
-        let state = host.render.input_state.lock();
+        let state = fx.host.render.input_state.lock();
         assert!(state.gutter_popup.is_none());
         assert_eq!(
             state.tab_context_menu.as_ref().unwrap().hovered_item,
@@ -767,9 +726,10 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
         );
         assert_eq!(state.overlays().image_hover_pointer, None);
     }
-    click(&mut host, 32.0, 74.0, MouseButton::Left);
+    fx.click_at(MouseButton::Left, 32.0, 74.0);
     assert_eq!(
-        host.render
+        fx.host
+            .render
             .input_state
             .lock()
             .overlays()
@@ -777,7 +737,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
         Some((32.0, 74.0))
     );
     assert!(matches!(
-        actions.try_recv(),
+        fx.events.try_recv(),
         Ok(AppEvent::WindowLifecycle(_, crate::app_events::WindowLifecycleEvent::MoveTab(id, TabDestination::NewWindow(None))))
             if id == tab_bar_id
     ));
@@ -786,110 +746,57 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
 #[cfg(unix)]
 #[test]
 fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
-    use std::time::Duration;
+    let mut fx = super::test_support::HostFixture::echo_bytes(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+    fx.set_cell_metrics(1, None);
+    fx.host.mouse.pos = (16.0, 2.0);
+    fx.wheel(0.0, -1.0);
+    fx.press_mouse(MouseButton::Right);
+    fx.host.mouse.pos = (16.0, 32.0);
+    fx.release_mouse(MouseButton::Right);
+    assert_eq!(fx.capture_pty(), b"|");
 
-    let (mut host, _) = headless_host();
-    let id = ViewId(1);
-    let mut terminal = TestTerm::new_80x24();
-    terminal.process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
-    let (endpoint, mut reader) = ready_echo_pty(id, terminal.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(id, endpoint);
-    host.input.active_tab = Some(id);
-    host.session.splits.add_single_tab(TabId(1), id, None);
-    host.set_test_cell_metrics(8, 16, 0);
-    host.mouse.pos = (16.0, 2.0);
-    crate::window_host::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-    crate::window_host::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
-    host.mouse.pos = (16.0, 32.0);
-    crate::window_host::mouse::handle_mouse_input(&mut host, false, MouseButton::Right, false);
-    let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
-    writer.write(b"marker").unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"marker", timeout), b"marker");
-
-    crate::window_host::interaction::update_tab_context_menu(&host.render, None);
-    crate::window_host::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-    host.input
-        .endpoints
-        .get_mut(&id)
-        .unwrap()
-        .writer
-        .write(b"!")
-        .unwrap();
-    let reported = read_pty_until(&mut reader, b"!", timeout);
-    assert_eq!(reported, b"\x1b[<65;3;1M!");
+    crate::window_host::interaction::update_tab_context_menu(&fx.host.render, None);
+    fx.wheel(0.0, -1.0);
+    assert_eq!(fx.capture_pty(), b"\x1b[<65;3;1M|");
 }
 
 #[cfg(unix)]
 #[test]
 fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
-    use std::time::Duration;
-
-    let (mut host, _) = headless_host();
-    let id = ViewId(1);
-    let mut term = TestTerm::new_80x24();
-    term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-    let (endpoint, mut reader) = ready_echo_pty(id, term.inner);
-    let timeout = Duration::from_secs(5);
-    host.input.endpoints.insert(id, endpoint);
-    host.input.active_tab = Some(id);
-    host.session.splits.add_single_tab(TabId(1), id, None);
-    host.set_test_cell_metrics(8, 16, 0);
-    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+    let mut fx = super::test_support::HostFixture::echo_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+    fx.set_cell_metrics(1, None);
+    fx.host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
         tab_id: TabId(1),
         x: 32.0,
         hovered_item: None,
     });
-    host.mouse.pos = (16.0, 32.0);
-    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
-    assert!(host.render.input_state.lock().tab_context_menu.is_none());
-    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
-    handle_mouse_input(&mut host, true, MouseButton::Left, false);
-    handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    host.input
-        .endpoints
-        .get_mut(&id)
-        .unwrap()
-        .writer
-        .write(b"!")
-        .unwrap();
-    assert_eq!(
-        read_pty_until(&mut reader, b"!", timeout),
-        b"\x1b[<0;3;1M\x1b[<0;3;1m!"
-    );
+    fx.host.mouse.pos = (16.0, 32.0);
+    fx.press_mouse(MouseButton::Middle);
+    assert!(fx.host.render.input_state.lock().tab_context_menu.is_none());
+    fx.release_mouse(MouseButton::Middle);
+    fx.click(MouseButton::Left);
+    assert_eq!(fx.capture_pty(), b"\x1b[<0;3;1M\x1b[<0;3;1m|");
 }
 
 #[cfg(unix)]
 #[test]
 fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
-    use std::time::Duration;
-
-    let (mut host, _) = headless_host();
-    let tab = ViewId(1);
-    let mut term = TestTerm::new_80x24();
-    term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-    term.pane()
-        .clipboard
-        .set(ClipboardKind::Primary, "primary text");
-    let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-    host.input.endpoints.insert(tab, endpoint);
-    host.input.active_tab = Some(tab);
-    host.session.splits.add_single_tab(TabId(1), tab, None);
-    host.set_test_cell_metrics(8, 16, 12);
-    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+    let mut fx = super::test_support::HostFixture::echo_default().with_in_memory_clipboard();
+    fx.set_clipboard(ClipboardKind::Primary, "primary text");
+    fx.configure_grid(80, 24, 12, false);
+    fx.host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
         tab_id: TabId(1),
         x: 32.0,
         hovered_item: None,
     });
-    host.mouse.pos = (16.0, 32.0);
+    fx.host.mouse.pos = (16.0, 32.0);
 
-    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
-    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
-    assert!(host.render.input_state.lock().tab_context_menu.is_none());
-    assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+    fx.click(MouseButton::Middle);
+    assert!(fx.host.render.input_state.lock().tab_context_menu.is_none());
+    assert!(fx.endpoint().pending_local_paste.is_none());
 
-    host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-        view_id: tab,
+    fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
+        view_id: fx.tab,
         text: Default::default(),
         anchor_x: 32.0,
         anchor_y: 48.0,
@@ -897,16 +804,10 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
         hovered_item: None,
     });
 
-    handle_mouse_input(&mut host, true, MouseButton::Middle, false);
-    handle_mouse_input(&mut host, false, MouseButton::Middle, false);
-    assert!(host.render.input_state.lock().gutter_popup.is_none());
-    assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
-
-    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-    assert_eq!(
-        capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-        b"|"
-    );
+    fx.click(MouseButton::Middle);
+    assert!(fx.host.render.input_state.lock().gutter_popup.is_none());
+    assert!(fx.endpoint().pending_local_paste.is_none());
+    assert_eq!(fx.capture_pty(), b"|");
 }
 
 #[cfg(unix)]

@@ -605,9 +605,7 @@ mod tests {
     #[cfg(unix)]
     use super::super::input::handle_key_press;
     #[cfg(unix)]
-    use super::super::input::handle_modifiers_changed;
-    #[cfg(unix)]
-    use super::super::input::sync_modifier_key_from_keyboard_event;
+    use super::super::test_support::HostFixture;
     #[cfg(unix)]
     use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
@@ -615,12 +613,8 @@ mod tests {
     #[cfg(unix)]
     use super::super::test_support::press_test_key;
     #[cfg(unix)]
-    use super::super::test_support::read_pty_until;
-    #[cfg(unix)]
     use super::super::test_support::reserve_remaining_input;
     use super::*;
-    #[cfg(unix)]
-    use crate::window_host::test_support::attach_echo_pty;
 
     const LEGACY_MODES: KeyboardModes = KeyboardModes {
         legacy: terminal41::LegacyKeys::DEFAULT,
@@ -937,34 +931,24 @@ mod tests {
                 b"\x1b[229::97;1:1;229u\x1b[229::97;1:2;229u\x1b[229::97;1:2;97u\x1b[229::97;1:3u|",
             ),
         ] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(query);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
-
-            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            let mut fx = HostFixture::echo_bytes(query);
             for (modifiers, repeat, text) in [
                 (ModifiersState::ALT, false, "å"),
                 (ModifiersState::ALT, true, "å"),
                 (ModifiersState::empty(), true, "a"),
             ] {
-                handle_modifiers_changed(&mut host, modifiers);
-                handle_key_press(
-                    &mut host,
+                fx.modifiers_changed(modifiers);
+                fx.press_key_text(
                     Key::Character(text.into()),
-                    KeyLocation::Standard,
-                    physical,
+                    KeyCode::KeyA,
                     repeat,
                     Key::Character("a".into()),
-                    Some(text.into()),
+                    Some(text),
                 );
             }
-            handle_modifiers_changed(&mut host, ModifiersState::ALT);
-            handle_key_release(&mut host, physical);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+            fx.modifiers_changed(ModifiersState::ALT);
+            fx.release_key(KeyCode::KeyA);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
@@ -973,33 +957,22 @@ mod tests {
     fn legacy_press_and_repeat_use_physical_control_without_window_modifiers() {
         use winit::event::ElementState;
 
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-        let control = |host: &mut WindowHost, state| {
-            sync_modifier_key_from_keyboard_event(
-                &mut host.keyboard,
-                PhysicalKey::Code(KeyCode::ControlLeft),
-                &Key::Named(NamedKey::Control),
-                state,
-            );
-        };
-        let press = |host: &mut WindowHost, repeat| {
-            press_test_key(host, Key::Character("b".into()), KeyCode::KeyB, repeat);
-        };
-
-        assert!(host.keyboard.modifiers.is_empty());
-        control(&mut host, ElementState::Pressed);
-        press(&mut host, false);
-        press(&mut host, true);
-        control(&mut host, ElementState::Released);
-        press(&mut host, true);
-
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x02\x02b|"
+        let mut fx = HostFixture::echo_default();
+        assert!(fx.host.keyboard.modifiers.is_empty());
+        fx.set_physical_modifier(
+            KeyCode::ControlLeft,
+            NamedKey::Control,
+            ElementState::Pressed,
         );
+        fx.press_key(Key::Character("b".into()), KeyCode::KeyB, false);
+        fx.press_key(Key::Character("b".into()), KeyCode::KeyB, true);
+        fx.set_physical_modifier(
+            KeyCode::ControlLeft,
+            NamedKey::Control,
+            ElementState::Released,
+        );
+        fx.press_key(Key::Character("b".into()), KeyCode::KeyB, true);
+        assert_eq!(fx.capture_pty(), b"\x02\x02b|");
     }
 
     #[cfg(unix)]
@@ -1007,8 +980,6 @@ mod tests {
     fn dec_function_keys_use_physical_modifiers_before_window_notifications() {
         use winit::event::ElementState;
 
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         let config = config41::Config {
             feature_permissions: config41::FeaturePermissions {
@@ -1019,7 +990,7 @@ mod tests {
         };
         term.apply_settings((&config).into());
         term.process(b"\x1bP1;1|17/55444B\x1b\\\x1b[0;3*}");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = HostFixture::echo(term.inner);
 
         for (function, code, modifier, modifier_code) in [
             (
@@ -1049,30 +1020,14 @@ mod tests {
             ),
         ] {
             if function != NamedKey::F6 {
-                press_test_key(&mut host, Key::Named(function), code, false);
-                handle_key_release(&mut host, code.into());
+                fx.tap_key(Key::Named(function), code);
             }
-            sync_modifier_key_from_keyboard_event(
-                &mut host.keyboard,
-                modifier_code.into(),
-                &Key::Named(modifier),
-                ElementState::Pressed,
-            );
-            press_test_key(&mut host, Key::Named(function), code, false);
-            handle_key_release(&mut host, code.into());
-            sync_modifier_key_from_keyboard_event(
-                &mut host.keyboard,
-                modifier_code.into(),
-                &Key::Named(modifier),
-                ElementState::Released,
-            );
+            fx.set_physical_modifier(modifier_code, modifier, ElementState::Pressed);
+            fx.tap_key(Key::Named(function), code);
+            fx.set_physical_modifier(modifier_code, modifier, ElementState::Released);
         }
 
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[1;2P\x1b[1;5Q\x1b[1;3R\x1bOSUDK|"
-        );
+        assert_eq!(fx.capture_pty(), b"\x1b[1;2P\x1b[1;5Q\x1b[1;3R\x1bOSUDK|");
     }
 
     #[cfg(unix)]
@@ -1096,37 +1051,26 @@ mod tests {
                 b"\x1b[97;5:1u\x1b[97:65;2:2;65u\x1b[97;1:2;97u\x1b[97;1:3u|",
             ),
         ] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(query);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
-
-            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            let mut fx = HostFixture::echo_bytes(query);
             for (mods, repeat, key, text) in [
                 (ModifiersState::CONTROL, false, "a", "\x01"),
                 (ModifiersState::SHIFT, true, "A", "A"),
                 (ModifiersState::empty(), true, "a", "a"),
             ] {
-                handle_modifiers_changed(&mut host, mods);
-                handle_key_press(
-                    &mut host,
+                fx.modifiers_changed(mods);
+                fx.press_key_text(
                     Key::Character(key.into()),
-                    KeyLocation::Standard,
-                    physical,
+                    KeyCode::KeyA,
                     repeat,
                     Key::Character("a".into()),
-                    Some(text.into()),
+                    Some(text),
                 );
                 if !repeat && disable_events {
-                    terminal41::TerminalProcessor::new()
-                        .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[<u");
+                    fx.process_terminal_bytes(b"\x1b[<u");
                 }
             }
-            handle_key_release(&mut host, physical);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+            fx.release_key(KeyCode::KeyA);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
@@ -1138,100 +1082,62 @@ mod tests {
             (b"\x1b[>3u", false, b"\x1b[97;5:1u\x1b[97;1:2u|".as_slice()),
             (b"\x1b[>3u", true, b"\x1b[97;5:1u\x1b[97;1:2u|".as_slice()),
         ] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(mode);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
-            let physical = PhysicalKey::Code(KeyCode::KeyA);
-            let press = |host: &mut WindowHost, repeat, text: &str| {
+            let mut fx = HostFixture::echo_bytes(mode);
+            let press = |fx: &mut HostFixture, repeat, text: &str| {
                 let key = Key::Character("a".into());
-                handle_key_press(
-                    host,
-                    key.clone(),
-                    KeyLocation::Standard,
-                    physical,
-                    repeat,
-                    key,
-                    Some(text.into()),
-                );
+                fx.press_key_text(key.clone(), KeyCode::KeyA, repeat, key, Some(text));
             };
 
-            press(&mut host, false, "a");
-            assert_eq!(read_pty_until(&mut reader, b"a", timeout), b"a");
-            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+            press(&mut fx, false, "a");
+            assert_eq!(fx.read_pty_until(b"a"), b"a");
+            fx.modifiers_changed(ModifiersState::CONTROL);
 
             if saturate_queue {
-                let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-                let reservations = reserve_remaining_input(&mut endpoint.writer);
-                press(&mut host, true, "\x01");
+                let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+                press(&mut fx, true, "\x01");
                 assert_eq!(
-                    host.render.input_state.lock().toast.as_ref().unwrap().text,
-                    "Terminal input was dropped: the queue is full"
+                    fx.toast_text().as_deref(),
+                    Some("Terminal input was dropped: the queue is full")
                 );
                 drop(reservations);
-                let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-                assert_eq!(
-                    capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-                    b"|"
-                );
+                assert_eq!(fx.capture_pty(), b"|");
             }
 
-            press(&mut host, true, "\x01");
-            handle_modifiers_changed(&mut host, ModifiersState::empty());
-            press(&mut host, true, "a");
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            assert_eq!(
-                capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-                expected
-            );
+            press(&mut fx, true, "\x01");
+            fx.modifiers_changed(ModifiersState::empty());
+            press(&mut fx, true, "a");
+            assert_eq!(fx.capture_pty(), expected);
             let reservations = saturate_queue.then(|| {
                 // Read a separate chunk so the preceding repeat has already
                 // left the queue before filling it.
-                assert_eq!(
-                    capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-                    b"|"
-                );
-                reserve_remaining_input(&mut endpoint.writer)
+                assert_eq!(fx.capture_pty(), b"|");
+                reserve_remaining_input(&mut fx.endpoint_mut().writer)
             });
-            handle_key_release(&mut host, physical);
+            fx.release_key(KeyCode::KeyA);
             drop(reservations);
             let expected = if mode == b"\x1b[>3u" {
                 b"\x1b[97;1:3u|".as_slice()
             } else {
                 b"|".as_slice()
             };
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            assert_eq!(
-                capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-                expected
-            );
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[>3u");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
-
+        let mut fx = HostFixture::echo_bytes(b"\x1b[>3u");
         let key = Key::Named(NamedKey::Backspace);
-        let physical = PhysicalKey::Code(KeyCode::Backspace);
         for mods in [ModifiersState::CONTROL, ModifiersState::empty()] {
-            handle_modifiers_changed(&mut host, mods);
-            press_test_key(&mut host, key.clone(), KeyCode::Backspace, false);
-            handle_modifiers_changed(&mut host, ModifiersState::empty());
-            press_test_key(&mut host, key.clone(), KeyCode::Backspace, true);
-            handle_key_release(&mut host, physical);
+            fx.modifiers_changed(mods);
+            fx.press_key(key.clone(), KeyCode::Backspace, false);
+            fx.modifiers_changed(ModifiersState::empty());
+            fx.press_key(key.clone(), KeyCode::Backspace, true);
+            fx.release_key(KeyCode::Backspace);
         }
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
+            fx.capture_pty(),
             b"\x1b[127;5:1u\x1b[127;1:2u\x1b[127;1:3u\x7f\x7f|"
         );
     }
@@ -1241,59 +1147,37 @@ mod tests {
     fn owed_kitty_release_preserves_local_scrollback() {
         use config41::keybindings::Keybindings;
 
-        let (mut host, _) = headless_host();
-        host.session.config.keybindings = Keybindings::defaults();
-        let tab = ViewId(1);
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         for _ in 0..50 {
             term.process(b"line\r\n");
         }
         term.process(b"\x1b[>11u");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo(term.inner).with_keybindings(Keybindings::defaults());
 
         let held = PhysicalKey::Code(KeyCode::KeyA);
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        handle_modifiers_changed(&mut host, ModifiersState::SHIFT);
-        let page_up = PhysicalKey::Code(KeyCode::PageUp);
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::PageUp),
-            KeyCode::PageUp,
-            false,
-        );
-        handle_key_release(&mut host, page_up);
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        let viewport_offset =
-            |host: &WindowHost| host.input.endpoints[&tab].terminal.lock().viewport_offset();
-        assert_eq!(viewport_offset(&host), 24);
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        fx.modifiers_changed(ModifiersState::SHIFT);
+        fx.tap_key(Key::Named(NamedKey::PageUp), KeyCode::PageUp);
+        fx.modifiers_changed(ModifiersState::empty());
+        assert_eq!(fx.terminal().lock().viewport_offset(), 24);
 
-        handle_key_release(&mut host, held);
-        assert_eq!(viewport_offset(&host), 24);
-        assert!(!host.keyboard.forwarded_keys.contains_key(&held));
-        assert!(!host.keyboard.local_keys.contains_key(&held));
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
-            b"\x1b[97;1:1u\x1b[97;1:3u|"
-        );
+        fx.release_key(KeyCode::KeyA);
+        assert_eq!(fx.terminal().lock().viewport_offset(), 24);
+        assert!(!fx.host.keyboard.forwarded_keys.contains_key(&held));
+        assert!(!fx.host.keyboard.local_keys.contains_key(&held));
+        assert_eq!(fx.capture_pty(), b"\x1b[97;1:1u\x1b[97;1:3u|");
     }
 
     #[cfg(unix)]
     #[test]
     fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b=");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo_bytes(b"\x1b=");
 
-        let press = |host: &mut WindowHost, key: Key, code, location| {
+        let press = |fx: &mut HostFixture, key: Key, code, location| {
             let physical = PhysicalKey::Code(code);
             for repeat in [false, true] {
                 handle_key_press(
-                    host,
+                    &mut fx.host,
                     key.clone(),
                     location,
                     physical,
@@ -1302,68 +1186,52 @@ mod tests {
                     key.to_text().map(Into::into),
                 );
             }
-            handle_key_release(host, physical);
+            fx.release_key(code);
         };
         let up = Key::Named(NamedKey::ArrowUp);
-        let keypad_up = |host: &mut WindowHost| {
-            press(host, up.clone(), KeyCode::Numpad8, KeyLocation::Standard);
+        let keypad_up = |fx: &mut HostFixture| {
+            press(fx, up.clone(), KeyCode::Numpad8, KeyLocation::Standard);
         };
-        keypad_up(&mut host);
+        keypad_up(&mut fx);
+        press(&mut fx, up.clone(), KeyCode::ArrowUp, KeyLocation::Standard);
         press(
-            &mut host,
-            up.clone(),
-            KeyCode::ArrowUp,
-            KeyLocation::Standard,
-        );
-        press(
-            &mut host,
+            &mut fx,
             Key::Named(NamedKey::Delete),
             KeyCode::NumpadDecimal,
             KeyLocation::Standard,
         );
-        let keypad_begin = |host: &mut WindowHost| {
+        let keypad_begin = |fx: &mut HostFixture| {
             press(
-                host,
+                fx,
                 Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
                 KeyCode::Numpad5,
                 KeyLocation::Numpad,
             );
         };
-        keypad_begin(&mut host);
-        host.keyboard.lock_keys = terminal41::KittyKeys::NUM_LOCK;
-        let mut processor = terminal41::TerminalProcessor::new();
-        processor.process_bytes(
-            &mut host.input.endpoints[&tab].terminal.lock(),
-            b"\x1b[?1035l",
-        );
+        keypad_begin(&mut fx);
+        fx.host.keyboard.lock_keys = terminal41::KittyKeys::NUM_LOCK;
+        fx.process_terminal_bytes(b"\x1b[?1035l");
         press(
-            &mut host,
+            &mut fx,
             Key::Character("8".into()),
             KeyCode::Numpad8,
             KeyLocation::Numpad,
         );
-        processor.process_bytes(
-            &mut host.input.endpoints[&tab].terminal.lock(),
-            b"\x1b[?1035h",
-        );
+        fx.process_terminal_bytes(b"\x1b[?1035h");
         press(
-            &mut host,
+            &mut fx,
             Key::Character("8".into()),
             KeyCode::Numpad8,
             KeyLocation::Numpad,
         );
-        host.keyboard.lock_keys = terminal41::KittyKeys::empty();
-        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b>");
-        keypad_up(&mut host);
-        processor.process_bytes(
-            &mut host.input.endpoints[&tab].terminal.lock(),
-            b"\x1b=\x1b[>3u",
-        );
-        keypad_up(&mut host);
-        keypad_begin(&mut host);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        fx.host.keyboard.lock_keys = terminal41::KittyKeys::empty();
+        fx.process_terminal_bytes(b"\x1b>");
+        keypad_up(&mut fx);
+        fx.process_terminal_bytes(b"\x1b=\x1b[>3u");
+        keypad_up(&mut fx);
+        keypad_begin(&mut fx);
         assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
+            fx.capture_pty(),
             b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu\x1bOx\x1bOx88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
               \x1b[1;1:1E\x1b[1;1:2E\x1b[1;1:3E|"
         );
@@ -1372,19 +1240,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo_bytes(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
 
-        let press = |host: &mut WindowHost, key, code, location| {
+        let press = |fx: &mut HostFixture, key, code, location| {
             let key = Key::Named(key);
             let physical = PhysicalKey::Code(code);
             for repeat in [false, true] {
                 handle_key_press(
-                    host,
+                    &mut fx.host,
                     key.clone(),
                     location,
                     physical,
@@ -1393,44 +1256,42 @@ mod tests {
                     None,
                 );
             }
-            handle_key_release(host, physical);
+            fx.release_key(code);
         };
         press(
-            &mut host,
+            &mut fx,
             NamedKey::ArrowUp,
             KeyCode::ArrowUp,
             KeyLocation::Standard,
         );
         press(
-            &mut host,
+            &mut fx,
             NamedKey::ArrowUp,
             KeyCode::Numpad8,
             KeyLocation::Standard,
         );
         press(
-            &mut host,
+            &mut fx,
             NamedKey::Enter,
             KeyCode::NumpadEnter,
             KeyLocation::Numpad,
         );
-        let mut processor = terminal41::TerminalProcessor::new();
-        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b>");
+        fx.process_terminal_bytes(b"\x1b>");
         press(
-            &mut host,
+            &mut fx,
             NamedKey::Home,
             KeyCode::Numpad7,
             KeyLocation::Numpad,
         );
-        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b<");
+        fx.process_terminal_bytes(b"\x1b<");
         press(
-            &mut host,
+            &mut fx,
             NamedKey::ArrowUp,
             KeyCode::ArrowUp,
             KeyLocation::Standard,
         );
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
+            fx.capture_pty(),
             b"\x1bA\x1bA\x1b?x\x1b?x\x1b?M\x1b?M77\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:3A|"
         );
     }
@@ -1438,19 +1299,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn detaching_a_tab_releases_its_held_kitty_key() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[>11u");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo_bytes(b"\x1b[>11u");
 
-        let physical = PhysicalKey::Code(KeyCode::KeyA);
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        let mut detached = host.take_input_endpoint(tab, None).unwrap();
-        handle_key_release(&mut host, physical);
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        let mut detached = fx.host.take_input_endpoint(fx.tab, None).unwrap();
+        fx.release_key(KeyCode::KeyA);
         assert_eq!(
-            capture_pty_input(&mut detached.writer, &mut reader, timeout),
+            capture_pty_input(
+                &mut detached.writer,
+                fx.reader.as_mut().unwrap(),
+                Duration::from_secs(5),
+            ),
             b"\x1b[97;1:1u\x1b[97;1:3u|"
         );
     }
@@ -1469,11 +1328,6 @@ mod tests {
 
     #[cfg(unix)]
     fn check_context_menu_input(tab_menu: bool) {
-        use winit::event::Ime;
-        use winit::event::WindowEvent;
-
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         let config = config41::Config {
             feature_permissions: config41::FeaturePermissions {
@@ -1484,13 +1338,12 @@ mod tests {
         };
         term.apply_settings((&config).into());
         term.process(b"\x1b[>11u\x1b[1;2+r\x1b[4;2+r");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
+        let mut fx = HostFixture::echo(term.inner);
 
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        fx.modifiers_changed(ModifiersState::CONTROL);
         {
-            let mut state = host.render.input_state.lock();
+            let mut state = fx.host.render.input_state.lock();
             if tab_menu {
                 state.tab_context_menu = Some(renderer41::TabContextMenu {
                     tab_id: renderer41::TabId(1),
@@ -1499,7 +1352,7 @@ mod tests {
                 });
             } else {
                 state.gutter_popup = Some(renderer41::GutterPopup {
-                    view_id: tab,
+                    view_id: fx.tab,
                     text: Default::default(),
                     anchor_x: 0.0,
                     anchor_y: 0.0,
@@ -1508,38 +1361,23 @@ mod tests {
                 });
             }
         }
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::Enter),
-            KeyCode::Enter,
-            false,
-        );
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
-        handle_modifiers_changed(&mut host, ModifiersState::SHIFT);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("blocked".into())), false);
-        host.handle_window_event(
-            WindowEvent::Ime(Ime::Preedit("composing".into(), Some((0, 9)))),
-            false,
-        );
-        assert!(host.render.input_state.lock().preedit.is_none());
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::Escape),
-            KeyCode::Escape,
-            false,
-        );
+        fx.tap_key(Key::Named(NamedKey::Enter), KeyCode::Enter);
+        fx.modifiers_changed(ModifiersState::empty());
+        fx.release_key(KeyCode::KeyA);
+        fx.modifiers_changed(ModifiersState::SHIFT);
+        fx.ime_commit("blocked");
+        fx.ime_preedit("composing", Some((0, 9)));
+        assert!(fx.host.render.input_state.lock().preedit.is_none());
+        fx.press_key(Key::Named(NamedKey::Escape), KeyCode::Escape, false);
         {
-            let state = host.render.input_state.lock();
+            let state = fx.host.render.input_state.lock();
             assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
         }
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Commit("allowed".into())), false);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        fx.modifiers_changed(ModifiersState::empty());
+        fx.ime_commit("stale");
+        fx.ime_commit("allowed");
         assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
+            fx.capture_pty(),
             b"\x1b[97;1:1u\x1b_:0041\x1b\\\x1b_:0040\x1b\\\x1b[97;1:3uallowed|"
         );
     }
@@ -1548,53 +1386,31 @@ mod tests {
     #[test]
     fn a_delayed_paste_cannot_put_a_kitty_repeat_after_its_release() {
         for committed in [false, true] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(b"\x1b[>11u");
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
+            let mut fx = HostFixture::echo_bytes(b"\x1b[>11u");
 
-            let physical = PhysicalKey::Code(KeyCode::KeyA);
-            let press = |host: &mut WindowHost, repeat| {
-                press_test_key(host, Key::Character("a".into()), KeyCode::KeyA, repeat);
-            };
-            press(&mut host, false);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .begin_deferred_write()
-                .unwrap();
-            press(&mut host, true);
+            fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+            fx.endpoint_mut().writer.begin_deferred_write().unwrap();
+            fx.press_key(Key::Character("a".into()), KeyCode::KeyA, true);
             let press_and_repeat = b"\x1b[97;1:1u\x1b[97;1:2u";
-            assert_eq!(
-                read_pty_until(&mut reader, press_and_repeat, timeout),
-                press_and_repeat,
-            );
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            let reservations = reserve_remaining_input(writer);
+            assert_eq!(fx.read_pty_until(press_and_repeat), press_and_repeat);
+            let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
             let rejected_physical = PhysicalKey::Code(KeyCode::KeyB);
-            press_test_key(&mut host, Key::Character("b".into()), KeyCode::KeyB, false);
+            fx.press_key(Key::Character("b".into()), KeyCode::KeyB, false);
             assert!(
-                !host
+                !fx.host
                     .keyboard
                     .forwarded_keys
                     .contains_key(&rejected_physical)
             );
             assert_eq!(
-                host.render.input_state.lock().toast.as_ref().unwrap().text,
-                "Terminal input was dropped: the queue is full"
+                fx.toast_text().as_deref(),
+                Some("Terminal input was dropped: the queue is full")
             );
-            handle_key_release(&mut host, rejected_physical);
-            handle_key_release(&mut host, physical);
-            assert_eq!(
-                read_pty_until(&mut reader, b"\x1b[97;1:3u", timeout),
-                b"\x1b[97;1:3u",
-            );
+            fx.release_key(KeyCode::KeyB);
+            fx.release_key(KeyCode::KeyA);
+            assert_eq!(fx.read_pty_until(b"\x1b[97;1:3u"), b"\x1b[97;1:3u");
             drop(reservations);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            let writer = &mut fx.endpoint_mut().writer;
             if committed {
                 writer.finish_deferred_paste(b"paste", false).unwrap();
             } else {
@@ -1605,70 +1421,42 @@ mod tests {
             } else {
                 b"|".as_slice()
             };
-            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
     #[test]
     #[cfg(unix)]
     fn a_forwarded_key_stops_repeating_when_find_takes_input() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-        let timeout = Duration::from_secs(5);
-
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        assert_eq!(read_pty_until(&mut reader, b"a", timeout), b"a");
-        assert!(run_local_action(&mut host, Action::OpenSearch, tab));
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, true);
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert!(endpoint.terminal.lock().search().query().is_empty());
-        assert_eq!(
-            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-            b"|"
-        );
+        let mut fx = HostFixture::echo_default();
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        assert_eq!(fx.read_pty_until(b"a"), b"a");
+        assert!(run_local_action(&mut fx.host, Action::OpenSearch, fx.tab));
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, true);
+        assert!(fx.terminal().lock().search().query().is_empty());
+        assert_eq!(fx.capture_pty(), b"|");
     }
 
     #[test]
     #[cfg(unix)]
     fn keyboard_lock_stops_presses_until_reset() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[2h");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        terminal41::TerminalProcessor::new()
-            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[2l");
-        press_test_key(&mut host, Key::Character("b".into()), KeyCode::KeyB, false);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"b|"
-        );
+        let mut fx = HostFixture::echo_bytes(b"\x1b[2h");
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        fx.process_terminal_bytes(b"\x1b[2l");
+        fx.press_key(Key::Character("b".into()), KeyCode::KeyB, false);
+        assert_eq!(fx.capture_pty(), b"b|");
     }
 
     #[test]
     #[cfg(unix)]
     fn legacy_return_and_repeat_follow_ansi_newline_mode() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[20h");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-        let timeout = Duration::from_secs(5);
-
-        let press = |host: &mut WindowHost, repeat| {
-            press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, repeat);
-        };
-        press(&mut host, false);
-        assert_eq!(read_pty_until(&mut reader, b"\r\n", timeout), b"\r\n");
-        press(&mut host, true);
-        assert_eq!(read_pty_until(&mut reader, b"\r\n", timeout), b"\r\n");
-        terminal41::TerminalProcessor::new()
-            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[20l");
-        press(&mut host, true);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"\r|");
+        let mut fx = HostFixture::echo_bytes(b"\x1b[20h");
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+        assert_eq!(fx.read_pty_until(b"\r\n"), b"\r\n");
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+        assert_eq!(fx.read_pty_until(b"\r\n"), b"\r\n");
+        fx.process_terminal_bytes(b"\x1b[20l");
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+        assert_eq!(fx.capture_pty(), b"\r|");
     }
 }
