@@ -125,6 +125,8 @@ use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
 pub(crate) use state::SharedPresentation;
 pub(crate) use state::StartupState;
+#[cfg(test)]
+pub(crate) use state::SyncedTerminal;
 pub(crate) use state::TabDrag;
 pub(crate) use state::TabId;
 pub(crate) use state::TabMessage;

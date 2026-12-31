@@ -16,6 +16,7 @@ use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
+use crate::InputMirrorPublisher;
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -93,6 +94,7 @@ pub struct TerminalTaskSpec {
     pub terminal: Arc<Mutex<Terminal>>,
     pub pty_reader: PtyReader,
     pub snapshot_publisher: TermSnapshotPublisher,
+    pub input_mirror_publisher: InputMirrorPublisher,
     pub snapshot_ready: SnapshotReady,
     pub tee_read: TeeRead,
     pub deliver_effects: DeliverEffects,
@@ -169,6 +171,7 @@ impl TerminalThread {
             terminal,
             pty_reader,
             snapshot_publisher,
+            input_mirror_publisher,
             snapshot_ready,
             tee_read,
             deliver_effects,
@@ -203,6 +206,7 @@ impl TerminalThread {
                     terminal,
                     pty_reader,
                     snapshot_publisher,
+                    input_mirror_publisher,
                     snapshot_ready: &*snapshot_ready,
                     tee_read,
                     deliver_effects,

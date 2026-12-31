@@ -122,7 +122,7 @@ pub(super) fn resolve_kitty_file_request(
             tab_id,
             request: request.clone(),
             route: Arc::downgrade(&target.route),
-            terminal: Arc::downgrade(&target.terminal),
+            terminal: Arc::downgrade(target.terminal.raw_arc()),
             proxy: host.render.event_proxy.clone(),
         };
         match kitty_file_queue().and_then(|queue| queue.submit(job)) {
@@ -331,7 +331,10 @@ fn apply_kitty_file_reply(
     }
     let queued = {
         let mut terminal = target.terminal.lock();
-        let effects = terminal41::Terminal::apply_prepared_kitty_file_shared(&mut terminal, file);
+        let effects = terminal41::Terminal::apply_prepared_kitty_file_shared(
+            terminal.as_mutex_guard_mut(),
+            file,
+        );
         terminal.queue_host_reply(&effects.host_bytes)
     };
     target.wake_terminal();
@@ -686,7 +689,7 @@ mod tests {
             tab_id,
             request,
             route: Arc::downgrade(&endpoint.route),
-            terminal: Arc::downgrade(&endpoint.terminal),
+            terminal: Arc::downgrade(endpoint.terminal.raw_arc()),
             proxy: host.event_proxy().clone(),
         }
     }

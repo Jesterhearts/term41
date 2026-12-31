@@ -127,10 +127,86 @@ pub(crate) enum RecordingStart {
     Canceled,
 }
 
+/// Transitional mutex wrapper that publishes [`terminal41::InputMirror`]
+/// whenever UI-thread code mutates [`Terminal`] through [`std::ops::DerefMut`].
+///
+/// Removed once sole `Terminal` ownership moves into the parser worker task.
+#[derive(Clone)]
+pub(crate) struct SyncedTerminal {
+    terminal: Arc<Mutex<Terminal>>,
+    publisher: terminal41::InputMirrorPublisher,
+}
+
+pub(crate) struct SyncedTerminalGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, Terminal>,
+    publisher: &'a terminal41::InputMirrorPublisher,
+    mutated: bool,
+}
+
+impl SyncedTerminal {
+    pub(crate) fn new(
+        terminal: Arc<Mutex<Terminal>>,
+        publisher: terminal41::InputMirrorPublisher,
+    ) -> Self {
+        Self {
+            terminal,
+            publisher,
+        }
+    }
+
+    pub(crate) fn lock(&self) -> SyncedTerminalGuard<'_> {
+        SyncedTerminalGuard {
+            guard: self.terminal.lock(),
+            publisher: &self.publisher,
+            mutated: false,
+        }
+    }
+
+    pub(crate) fn raw_arc(&self) -> &Arc<Mutex<Terminal>> {
+        &self.terminal
+    }
+
+    pub(crate) fn publisher(&self) -> terminal41::InputMirrorPublisher {
+        self.publisher.clone()
+    }
+}
+
+impl<'a> SyncedTerminalGuard<'a> {
+    pub(crate) fn as_mutex_guard_mut(&mut self) -> &mut parking_lot::MutexGuard<'a, Terminal> {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl std::ops::Deref for SyncedTerminalGuard<'_> {
+    type Target = Terminal;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SyncedTerminalGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedTerminalGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            self.publisher.publish(&self.guard);
+        }
+    }
+}
+
 pub(crate) struct PaneSession {
     pub(crate) id: ViewId,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
-    pub(crate) terminal: Arc<Mutex<Terminal>>,
+    pub(crate) terminal: SyncedTerminal,
+    pub(crate) clipboard: clip41::Clipboard,
+    pub(crate) input_mirror: terminal41::InputMirrorReader,
     /// Signal the terminal task to stop before dropping the PTY.
     pub(crate) terminal_worker: Arc<terminal41::TerminalThread>,
     pub(crate) pty: Pty,
@@ -185,8 +261,15 @@ impl PaneSession {
         self.route.set_presenter_owner(None);
     }
 
-    pub(crate) fn input_mirror(&self) -> terminal41::InputMirror {
-        self.terminal.lock().input_mirror()
+    /// Load the latest published input mirror without taking the terminal lock.
+    ///
+    /// Interactive input routing intentionally uses this wait-free snapshot
+    /// rather than waiting on an in-flight parser slice: unrendered PTY output
+    /// is already asynchronous with respect to user input, and the worker
+    /// publishes updates after every completed parse slice and before
+    /// delivering effects.
+    pub(crate) fn input_mirror(&self) -> Arc<terminal41::InputMirror> {
+        self.input_mirror.load()
     }
 
     pub(super) fn paste_target_from_mirror(
@@ -239,6 +322,12 @@ impl PaneSession {
         launch: SessionLaunchData,
         route: Arc<SessionRoute>,
     ) -> Self {
+        let (clipboard, input_mirror_publisher, input_mirror) = {
+            let guard = terminal.lock();
+            let (publisher, reader) = terminal41::input_mirror_channel(&guard);
+            (guard.pane().clipboard.clone(), publisher, reader)
+        };
+        let terminal = SyncedTerminal::new(terminal, input_mirror_publisher);
         let presentation_owner = crate::session::PresenterId::next();
         route.set_presenter_owner(Some(presentation_owner));
         let foreground = pty.foreground();
@@ -249,6 +338,8 @@ impl PaneSession {
             id,
             snapshot_output,
             terminal,
+            clipboard,
+            input_mirror,
             terminal_worker,
             pty,
             window_sync_epoch,
@@ -1539,5 +1630,28 @@ mod tests {
         assert_eq!(state.url_hover_pointer(), None);
         state.pointer_in_resize_border = false;
         assert_eq!(state.url_hover_pointer(), Some((12.0, 40.0)));
+    }
+
+    #[test]
+    fn synced_terminal_publishes_mirror_only_after_mutable_access() {
+        let term = terminal41::test_support::TestTerm::new_80x24().inner;
+        let (publisher, reader) = terminal41::input_mirror_channel(&term);
+        let synced = SyncedTerminal::new(Arc::new(Mutex::new(term)), publisher);
+
+        let initial = reader.load();
+        assert!(!initial.search_active);
+        {
+            let guard = synced.lock();
+            assert!(!guard.search().is_active());
+        }
+        assert!(Arc::ptr_eq(&initial, &reader.load()));
+
+        {
+            let mut guard = synced.lock();
+            guard.update_search(terminal41::view::SearchAction::Open);
+        }
+        let updated = reader.load();
+        assert!(updated.search_active);
+        assert!(!Arc::ptr_eq(&initial, &updated));
     }
 }

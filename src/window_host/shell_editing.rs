@@ -1,5 +1,4 @@
 use std::ops::Range;
-use std::sync::Arc;
 
 use commands41::CommandEditorCursorStyle;
 use commands41::CommandLineView;
@@ -492,16 +491,26 @@ fn write_shell_edit(
     }
 }
 
-pub(super) fn accept_forwarded_shell_input(
+pub(super) fn accept_forwarded_shell_input_for_prompt(
     editing: &mut ShellEditing,
-    terminal: &Terminal,
+    prompt: &terminal41::PromptInputMirror,
     bytes: &[u8],
 ) {
     // Ctrl+L only redraws. Other forwarded bindings can change the shell
     // buffer.
     if !bytes.is_empty() && bytes != b"\x0c" {
-        accept_shell_handoff(editing, terminal);
+        accept_shell_handoff_for_prompt(editing, prompt);
     }
+}
+
+pub(super) fn accept_shell_handoff_for_prompt(
+    editing: &mut ShellEditing,
+    prompt: &terminal41::PromptInputMirror,
+) {
+    // Capture `prompt` before writing to the PTY so a fast shell reply to this
+    // write cannot confirm a submission or advance the suspended prompt ID.
+    invalidate_shell_submission_for_prompt(editing, prompt);
+    suspend_shell_editing_at(editing, prompt.prompt_id);
 }
 
 pub(super) fn accept_shell_handoff(
@@ -564,7 +573,7 @@ fn sync_active_shell_input(
 ) -> Result<bool, ShellSyncAbort> {
     // Large drafts can take longer to diff. Let the parser run while planning
     // those edits, then revalidate the shell state before committing.
-    let shared_terminal = Arc::clone(&target.terminal);
+    let shared_terminal = target.terminal.clone();
     let terminal = shared_terminal.lock();
     let mode = capture_shell_sync_mode(target, &terminal, expected)?;
     let (previous, cursor) = target
@@ -729,7 +738,7 @@ fn plan_shell_edit(
 
 fn commit_shell_edit(
     target: &mut PaneSession,
-    mut terminal: parking_lot::MutexGuard<'_, Terminal>,
+    mut terminal: super::state::SyncedTerminalGuard<'_>,
     view: &mut CommandLineView,
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
@@ -858,9 +867,9 @@ fn handle_shell_edit_error(
 
 pub(super) fn editor_paste_uses_terminal_brackets(
     target: &PaneSession,
-    terminal: &Terminal,
+    mirror: &terminal41::InputMirror,
 ) -> bool {
-    target.shell_editor.shell == Some(hooks41::Shell::Fish) && terminal.pane().modes.bracketed_paste
+    target.shell_editor.shell == Some(hooks41::Shell::Fish) && mirror.bracketed_paste
 }
 
 fn confirm_shell_edit(target: &mut PaneSession) {
@@ -909,7 +918,7 @@ pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
     if !target.shell_editor.editing.has_fish_abbreviation_handoff() {
         return Ok(false);
     }
-    let terminal = Arc::clone(&target.terminal);
+    let terminal = target.terminal.clone();
     let mut terminal = terminal.lock();
     if terminal.shell_prompt_id() != target.shell_editor.editing.prompt {
         return Ok(false);

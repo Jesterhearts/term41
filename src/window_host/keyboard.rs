@@ -259,15 +259,6 @@ fn deliver_press(
     Ok(snapshot_tab)
 }
 
-fn accepted_key(
-    tab: ViewId,
-    terminal: &mut Terminal,
-    bytes: &[u8],
-) -> Option<ViewId> {
-    let echoed = terminal.echo_keyboard_input(bytes);
-    return_to_live_view(tab, terminal).or(echoed.then_some(tab))
-}
-
 fn return_to_live_view(
     tab: ViewId,
     terminal: &mut Terminal,
@@ -275,6 +266,38 @@ fn return_to_live_view(
     // PTY output wakes the worker independently. Only scrolling back to the
     // live view needs a new snapshot before the application responds.
     (terminal.scroll_viewport_down(u32::MAX) != 0).then_some(tab)
+}
+
+/// Write keyboard or IME bytes directly to the PTY without taking the terminal
+/// lock in the common path, while keeping the terminal lock across the write
+/// and local echo when ANSI local echo (`SRM`) is active so a fast child reply
+/// cannot overtake the echoed input.
+pub(super) fn write_forwarded_terminal_input<T>(
+    target: &mut PaneSession,
+    tab_id: ViewId,
+    mirror: &terminal41::InputMirror,
+    bytes: &[u8],
+    write: impl FnOnce(&mut pty_pipe41::PtyWriter) -> std::io::Result<T>,
+) -> std::io::Result<(T, Option<ViewId>)> {
+    let mut local_echo_guard = mirror.local_echo.then(|| target.terminal.lock());
+    let output = write(&mut target.writer)?;
+    let prompt = local_echo_guard
+        .as_deref()
+        .map(|terminal| terminal.input_mirror().prompt);
+    super::shell_editing::accept_forwarded_shell_input_for_prompt(
+        &mut target.shell_editor.editing,
+        prompt.as_ref().unwrap_or(&mirror.prompt),
+        bytes,
+    );
+    let snapshot_tab = if let Some(guard) = local_echo_guard.as_mut() {
+        let echoed = guard.echo_keyboard_input(bytes);
+        return_to_live_view(tab_id, guard).or(echoed.then_some(tab_id))
+    } else if mirror.viewport_offset != 0 {
+        return_to_live_view(tab_id, &mut target.terminal.lock())
+    } else {
+        None
+    };
+    Ok((output, snapshot_tab))
 }
 
 fn write_key_press(
@@ -295,29 +318,18 @@ fn write_key_press(
     } else {
         None
     };
-    let mut guard = target.terminal.lock();
-    let result = crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
-        let writer = &mut target.writer;
-        if interrupt {
-            let release = writer.write_interrupt(bytes, release_bytes)?;
-            Ok((InputDelivery::default(), release))
-        } else {
-            Ok((writer.write_tracked(bytes)?, reservation))
-        }
+    let mirror = target.input_mirror();
+    let result = write_forwarded_terminal_input(target, tab_id, &mirror, bytes, |writer| {
+        crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
+            if interrupt {
+                let release = writer.write_interrupt(bytes, release_bytes)?;
+                Ok((InputDelivery::default(), release))
+            } else {
+                Ok((writer.write_tracked(bytes)?, reservation))
+            }
+        })
     })
-    .map(|(delivery, reservation)| {
-        super::shell_editing::accept_forwarded_shell_input(
-            &mut target.shell_editor.editing,
-            &guard,
-            bytes,
-        );
-        (
-            delivery,
-            reservation,
-            accepted_key(tab_id, &mut guard, bytes),
-        )
-    });
-    drop(guard);
+    .map(|((delivery, reservation), snapshot_tab)| (delivery, reservation, snapshot_tab));
     if interrupt {
         if result.is_ok() {
             super::shell_editing::discard_interrupted_editor_paste(target);
@@ -486,23 +498,18 @@ pub(super) fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
-    let mut terminal = target.terminal.lock();
-    if let Err(error) =
-        target
-            .writer
-            .write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some())
-    {
-        drop(terminal);
-        host.show_pty_write_error(error, PtyWriteKind::Input);
-        return;
-    }
-    super::shell_editing::accept_forwarded_shell_input(
-        &mut target.shell_editor.editing,
-        &terminal,
-        &bytes,
-    );
-    let snapshot_tab = accepted_key(tab_id, &mut terminal, &bytes);
-    drop(terminal);
+    let delivery = forwarded.delivery.clone();
+    let has_release = forwarded.release.is_some();
+    let snapshot_tab =
+        match write_forwarded_terminal_input(target, tab_id, &mirror, &bytes, |writer| {
+            writer.write_followup(&delivery, &bytes, has_release)
+        }) {
+            Ok(((), snapshot_tab)) => snapshot_tab,
+            Err(error) => {
+                host.show_pty_write_error(error, PtyWriteKind::Input);
+                return;
+            }
+        };
     host.redraw_after_forwarded_key(snapshot_tab);
 }
 

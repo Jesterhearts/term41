@@ -209,9 +209,10 @@ mod tests {
         tab.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "resize-test".into(),
-                terminal: tab.terminal.clone(),
+                terminal: tab.terminal.raw_arc().clone(),
                 pty_reader: reader,
                 snapshot_publisher: publisher,
+                input_mirror_publisher: tab.terminal.publisher(),
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| {
                     let _ = output_tx.send(bytes.to_vec());

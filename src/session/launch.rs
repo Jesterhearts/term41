@@ -346,7 +346,7 @@ struct TerminalWorker {
 pub(crate) enum TestTerminalStart {
     Ready,
     Unavailable,
-    OpenSearch(Arc<Mutex<Terminal>>),
+    OpenSearch(crate::window_host::SyncedTerminal),
 }
 
 impl PendingTerminalWorker {
@@ -689,7 +689,7 @@ fn prepare_terminal_worker(
         id,
         events,
         route: pane.route.clone(),
-        terminal: pane.terminal.clone(),
+        terminal: pane.terminal.raw_arc().clone(),
         foreground: pane.foreground.clone(),
         replies: pane.writer.reply_writer(),
         pending: PendingEffects::default(),
@@ -700,9 +700,10 @@ fn prepare_terminal_worker(
     let drain_recorder = pane.recorder.clone();
     let task = terminal41::TerminalTaskSpec {
         name: format!("terminal-{}", id.0),
-        terminal: pane.terminal.clone(),
+        terminal: pane.terminal.raw_arc().clone(),
         pty_reader,
         snapshot_publisher,
+        input_mirror_publisher: pane.terminal.publisher(),
         snapshot_ready: Box::new(move || snapshot_route.notify_published_snapshot(&snapshots)),
         tee_read: Box::new(move |bytes| {
             handle_pty_output(

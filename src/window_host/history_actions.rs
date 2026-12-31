@@ -192,8 +192,8 @@ pub(crate) fn open_clear_directory_history_confirmation(
         return;
     };
     let Some((cwd, physical)) = target
-        .terminal
-        .lock()
+        .input_mirror()
+        .prompt
         .shell_prompt_directory()
         .map(|(logical, physical)| (logical.to_owned(), physical.to_owned()))
     else {

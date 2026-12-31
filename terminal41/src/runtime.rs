@@ -10,6 +10,7 @@ use pty_pipe41::MAX_READ_CHUNK;
 use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
 
+use crate::InputMirrorPublisher;
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
@@ -79,6 +80,7 @@ pub(crate) struct TaskIo<'a> {
     pub terminal: Arc<Mutex<Terminal>>,
     pub pty_reader: PtyReader,
     pub snapshot_publisher: TermSnapshotPublisher,
+    pub input_mirror_publisher: InputMirrorPublisher,
     pub snapshot_ready: &'a (dyn Fn() + Send + Sync),
     pub tee_read: crate::thread::TeeRead,
     pub deliver_effects: crate::thread::DeliverEffects,
@@ -239,6 +241,10 @@ fn process_batch(
             &mut batch.effects,
         );
         batch.pace_scroll = budget.pace_scroll && terminal.pane.pace_scroll_since(before);
+        // Publish input state after each slice so wait-free key and mouse
+        // readers see mode and prompt changes without waiting for the batch
+        // and before any batch effects wake the window thread.
+        io.input_mirror_publisher.publish(&terminal);
         parking_lot::MutexGuard::unlock_fair(terminal);
         // Encoding can take most of a batch. Deliver these replies before
         // collecting more clipboard text.
@@ -334,6 +340,7 @@ fn publish_and_drain_host(
         batch
             .effects
             .extend_in_pty_order(effects, &mut terminal.pane.pending_clipboard_read);
+        io.input_mirror_publisher.publish(&terminal);
     }
     deliver_batch(io, std::mem::take(&mut batch.effects));
     let mut host_effects = TerminalEffects::default();
@@ -344,6 +351,7 @@ fn publish_and_drain_host(
         // Host changes can wake the task without any new PTY output.
         drain_host_reports(&mut terminal.pane, &mut host_effects);
         let deadline = next_wake_deadline(&mut state.processor, &mut terminal, Instant::now());
+        io.input_mirror_publisher.publish(&terminal);
         (deadline, terminal.search().scan_pending())
     };
     deliver_batch(io, host_effects);
@@ -500,10 +508,12 @@ mod tests {
         snapshot_ready: &'a (dyn Fn() + Send + Sync),
     ) -> (super::TaskIo<'a>, crate::TermSnapshotOutput) {
         let (snapshot_publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
         let io = super::TaskIo {
             terminal: Arc::new(Mutex::new(terminal)),
             pty_reader,
             snapshot_publisher,
+            input_mirror_publisher,
             snapshot_ready,
             tee_read: Box::new(|_| {}),
             deliver_effects: Box::new(|_| {}),
@@ -517,11 +527,13 @@ mod tests {
         pty_reader: pty_pipe41::PtyReader,
     ) -> (crate::TerminalTaskSpec, crate::TermSnapshotOutput) {
         let (snapshot_publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
         let spec = crate::TerminalTaskSpec {
             name: name.into(),
             terminal: Arc::new(Mutex::new(terminal)),
             pty_reader,
             snapshot_publisher,
+            input_mirror_publisher,
             snapshot_ready: Box::new(|| {}),
             tee_read: Box::new(|_| {}),
             deliver_effects: Box::new(|_| {}),
@@ -816,6 +828,7 @@ mod tests {
             terminal.pane.protocol.feature_permissions.clipboard.read =
                 config41::PermissionPolicy::Ask;
             let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+            let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
             let reader = reader_with_ended_output(
                 b"\x1b[5n\x1b]52;c;?\x07\x1b[6n",
                 pty_pipe41::PtyOutputEnd::Eof,
@@ -840,6 +853,7 @@ mod tests {
                         terminal: Arc::new(Mutex::new(terminal)),
                         pty_reader: reader,
                         snapshot_publisher: publisher,
+                        input_mirror_publisher,
                         snapshot_ready: &|| {},
                         tee_read: Box::new(|_| {}),
                         deliver_effects: Box::new(deliver),
@@ -1047,6 +1061,7 @@ mod tests {
         assert!(!super::can_pace_scroll(&reader, now, now, true));
         let mut terminal = TestTerm::new(10, 2, 0, 16, 8).inner;
         let (publisher, output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
         let snapshots = Mutex::new((output, None::<Instant>));
         let stop = Arc::new(AtomicBool::new(false));
         let on_ready = || {
@@ -1066,6 +1081,7 @@ mod tests {
             terminal: Arc::new(Mutex::new(terminal)),
             pty_reader: reader,
             snapshot_publisher: publisher,
+            input_mirror_publisher,
             snapshot_ready: &on_ready,
             tee_read: Box::new(|_| {}),
             deliver_effects: Box::new(|_| {}),
@@ -1613,5 +1629,88 @@ mod tests {
             first_cell("printf '\\347'; sleep .05; printf '\\225\\214'"),
             "\u{754c}"
         );
+    }
+
+    #[test]
+    fn worker_publishes_live_input_mirror_during_synchronized_update() {
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (snapshot_publisher, mut snapshot_output) =
+            crate::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, input_mirror_reader) = crate::input_mirror_channel(&terminal);
+        // Enable synchronized output (DEC 2026), then change input modes while
+        // the rendered scene stays frozen.
+        let reader = reader_with_ended_output(
+            b"\x1b[?2026h\x1b[?2004h\x1b[?1000h\x1b[?1006h",
+            pty_pipe41::PtyOutputEnd::Eof,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_on_ready = stop.clone();
+        let io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher,
+            input_mirror_publisher,
+            snapshot_ready: &move || {
+                stop_on_ready.store(true, Ordering::Release);
+            },
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+        run_task(io, &stop, None);
+
+        let mirror = input_mirror_reader.load();
+        assert!(mirror.bracketed_paste);
+        assert_eq!(mirror.mouse_tracking, crate::MouseTracking::Normal);
+        assert_eq!(mirror.mouse_encoding, crate::MouseEncoding::Sgr);
+        snapshot_output.update();
+        assert!(snapshot_output.read().synchronized_update_active);
+    }
+
+    #[test]
+    fn worker_publishes_input_mirror_before_delivering_effects() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("tok"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=tok\x07");
+        let prompt_id = term.shell_prompt_id().expect("initial prompt id");
+        let mut terminal = term.inner;
+        let (snapshot_publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, input_mirror_reader) = crate::input_mirror_channel(&terminal);
+        assert_eq!(
+            input_mirror_reader.load().prompt.phase,
+            crate::ShellIntegrationPhase::Command
+        );
+        assert_eq!(input_mirror_reader.load().prompt.last_executed_prompt, None);
+
+        let reader =
+            reader_with_ended_output(b"\x1b]133;C;term41=tok\x07", pty_pipe41::PtyOutputEnd::Eof);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_on_ready = stop.clone();
+        let observed_in_effects = Arc::new(Mutex::new(None));
+        let observed_capture = observed_in_effects.clone();
+        let mirror_in_effects = input_mirror_reader.clone();
+        let io = super::TaskIo {
+            terminal: Arc::new(Mutex::new(terminal)),
+            pty_reader: reader,
+            snapshot_publisher,
+            input_mirror_publisher,
+            snapshot_ready: &move || {
+                stop_on_ready.store(true, Ordering::Release);
+            },
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(move |effects| {
+                if effects.input_context_changed {
+                    *observed_capture.lock() = Some(mirror_in_effects.load());
+                }
+            }),
+        };
+        run_task(io, &stop, None);
+
+        let observed = observed_in_effects
+            .lock()
+            .take()
+            .expect("effects callback should observe input_context_changed");
+        assert_eq!(observed.prompt.phase, crate::ShellIntegrationPhase::Output);
+        assert_eq!(observed.prompt.last_executed_prompt, Some(prompt_id));
+        assert!(observed.prompt.shell_prompt_allows_history(prompt_id));
     }
 }

@@ -133,7 +133,7 @@ pub(in crate::window_host) fn advance_raw_paste_review(
     let Some(endpoint) = input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    if !endpoint.paste_target_matches(target, &endpoint.terminal.lock()) {
+    if !endpoint.paste_target_matches_mirror(target, &endpoint.input_mirror()) {
         return;
     }
     let Some(PendingLocalPaste {

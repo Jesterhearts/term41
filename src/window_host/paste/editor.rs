@@ -86,7 +86,7 @@ pub(super) fn replay_editor_actions(
     let mut actions = actions.into_iter();
     while let Some(action) = actions.next() {
         let endpoint = &host.input.endpoints[&tab_id];
-        if !endpoint.paste_target_matches(target, &endpoint.terminal.lock()) {
+        if !endpoint.paste_target_matches_mirror(target, &endpoint.input_mirror()) {
             show_toast(
                 host,
                 "Queued editor actions canceled because the terminal state changed",

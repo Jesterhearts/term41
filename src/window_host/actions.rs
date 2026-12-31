@@ -298,7 +298,7 @@ fn paste_into_active_field(
         .input
         .endpoints
         .get(&tab_id)
-        .is_some_and(|endpoint| endpoint.terminal.lock().search().is_active());
+        .is_some_and(|endpoint| endpoint.input_mirror().search_active);
     if find_open {
         request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
     } else if !request_editor_paste(host, tab_id, kind) {
@@ -374,8 +374,8 @@ pub(crate) fn launch_from_endpoint(
         directory_source: Some(crate::session::LaunchDirectorySource {
             foreground: target.foreground.clone(),
             reported: target
-                .terminal
-                .lock()
+                .input_mirror()
+                .prompt
                 .shell_filesystem_directory()
                 .map(std::path::Path::to_owned),
             initial: target.launch.directory.clone(),

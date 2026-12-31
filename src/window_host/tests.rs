@@ -501,13 +501,15 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         } else {
             None
         };
+        let input_mirror_publisher = terminal.publisher();
         let output_recorder = recorder.clone();
         worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "test-recording-close".into(),
-                terminal,
+                terminal: terminal.raw_arc().clone(),
                 pty_reader: output,
                 snapshot_publisher: publisher,
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| output_recorder.write_chunk(bytes)),
                 deliver_effects: Box::new(|_| {}),

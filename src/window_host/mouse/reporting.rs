@@ -71,7 +71,7 @@ pub(super) fn report_mouse_press_to_app(
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return MouseHandling::Unhandled;
     };
-    let shared_terminal = std::sync::Arc::clone(&target.terminal);
+    let shared_terminal = target.terminal.clone();
     let mut terminal = shared_terminal.lock();
     let mirror = terminal.input_mirror();
     if host.keyboard.effective_modifiers().shift_key() && !mirror.reports_shift_mouse {
@@ -149,7 +149,7 @@ pub(super) fn release_reported_mouse_button(
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return;
     };
-    let shared_terminal = std::sync::Arc::clone(&target.terminal);
+    let shared_terminal = target.terminal.clone();
     let mut terminal = shared_terminal.lock();
     let report = send_reported_mouse_button(
         target,

@@ -273,9 +273,10 @@ pub(crate) fn command_editor_history_entries(
 }
 
 fn update_shell_history_provider(endpoint: &mut PaneSession) {
-    let terminal = endpoint.terminal.lock();
-    let reported = terminal.shell_prompt_history_file();
-    let directory = terminal
+    let mirror = endpoint.input_mirror();
+    let reported = mirror.prompt.shell_prompt_history_file();
+    let directory = mirror
+        .prompt
         .shell_prompt_directory()
         .map(|(_, physical)| physical);
     endpoint

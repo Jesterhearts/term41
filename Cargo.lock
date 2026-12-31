@@ -5080,6 +5080,7 @@ dependencies = [
 name = "terminal41"
 version = "0.3.1"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
  "clip41",
  "config41",

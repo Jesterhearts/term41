@@ -255,10 +255,10 @@ pub(super) fn execute_popup_action(
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
             };
-            let accepted = {
+            let text_and_clear = {
                 let terminal = target.terminal.lock();
                 let screen = terminal.active();
-                let text = match copy {
+                let copy_text = match copy {
                     GutterCopyAction::Command => text.command.clone().map(popup_copy_command_text),
                     GutterCopyAction::CommandAndOutput => text.command_and_output.clone(),
                     GutterCopyAction::Output => text.output.clone(),
@@ -273,17 +273,18 @@ pub(super) fn execute_popup_action(
                         text,
                     ))
                 });
-                text.is_some_and(|text| {
-                    crate::window_host::selection::start_clipboard_copy(
-                        &terminal.pane().clipboard,
-                        &host.render.event_proxy,
-                        tab_id,
-                        ClipboardKind::Clipboard,
-                        text,
-                        clear,
-                    )
-                })
+                copy_text.map(|text| (text, clear))
             };
+            let accepted = text_and_clear.is_some_and(|(text, clear)| {
+                crate::window_host::selection::start_clipboard_copy(
+                    &target.clipboard,
+                    &host.render.event_proxy,
+                    tab_id,
+                    ClipboardKind::Clipboard,
+                    text,
+                    clear,
+                )
+            });
             if !accepted {
                 show_toast(host, "Could not copy the command block");
             }

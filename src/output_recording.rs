@@ -905,6 +905,7 @@ mod tests {
         closing.drain(Some(&terminal_worker));
         let mut terminal = terminal41::test_support::TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = terminal41::input_mirror_channel(&terminal);
         let record_output = recorder.clone();
         terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
@@ -912,6 +913,7 @@ mod tests {
                 terminal: Arc::new(Mutex::new(terminal)),
                 pty_reader: output,
                 snapshot_publisher: publisher,
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| record_output.write_chunk(bytes)),
                 deliver_effects: Box::new(|_| {}),
@@ -1198,6 +1200,7 @@ mod tests {
         let (recorder, completed) = recording_with_writer(writer);
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = terminal41::input_mirror_channel(&terminal);
         let (captured, wait) = mpsc::channel();
         let (release, resume) = mpsc::channel();
         let resume = Mutex::new(Some(resume));
@@ -1208,6 +1211,7 @@ mod tests {
                 terminal: Arc::new(Mutex::new(terminal)),
                 pty_reader: reader,
                 snapshot_publisher: publisher,
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |chunk| {
                     tee.write_chunk(chunk);
@@ -1280,6 +1284,7 @@ mod tests {
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        let (input_mirror_publisher, _) = terminal41::input_mirror_channel(&terminal);
         let tee = recorder.clone();
         worker
             .spawn(terminal41::TerminalTaskSpec {
@@ -1287,6 +1292,7 @@ mod tests {
                 terminal: Arc::new(Mutex::new(terminal)),
                 pty_reader: reader,
                 snapshot_publisher: publisher,
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| tee.write_chunk(bytes)),
                 deliver_effects: Box::new(|_| {}),

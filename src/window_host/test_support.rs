@@ -92,10 +92,12 @@ impl HostFixture {
         Self::cat(terminal41::test_support::TestTerm::new_80x24().inner)
     }
 
-    pub(crate) fn with_in_memory_clipboard(self) -> Self {
+    pub(crate) fn with_in_memory_clipboard(mut self) -> Self {
+        let clipboard = clip41::Clipboard::in_memory();
         self.terminal()
             .lock()
-            .with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
+            .with_pane_mut(|pane| *pane.clipboard = clipboard.clone());
+        self.endpoint_mut().clipboard = clipboard;
         self
     }
 
@@ -104,16 +106,14 @@ impl HostFixture {
         kind: clip41::ClipboardKind,
         text: &str,
     ) {
-        self.terminal().lock().pane().clipboard.set(kind, text);
+        self.endpoint().clipboard.set(kind, text);
     }
 
     pub(crate) fn clipboard(
         &self,
         kind: clip41::ClipboardKind,
     ) -> Option<String> {
-        self.terminal()
-            .lock()
-            .pane()
+        self.endpoint()
             .clipboard
             .get(kind)
             .map(|text| text.to_string())
@@ -512,7 +512,7 @@ impl HostFixture {
         self.host.input.endpoints.get_mut(&self.tab).unwrap()
     }
 
-    pub(crate) fn terminal(&self) -> std::sync::Arc<parking_lot::Mutex<Terminal>> {
+    pub(crate) fn terminal(&self) -> super::state::SyncedTerminal {
         self.endpoint().terminal.clone()
     }
 
@@ -940,9 +940,10 @@ pub(crate) fn test_running_pty(
     worker
         .spawn(terminal41::TerminalTaskSpec {
             name: format!("test-terminal-{}", id.0),
-            terminal: pane.terminal.clone(),
+            terminal: pane.terminal.raw_arc().clone(),
             pty_reader: reader,
             snapshot_publisher: publisher,
+            input_mirror_publisher: pane.terminal.publisher(),
             snapshot_ready: Box::new(|| {}),
             tee_read: Box::new(move |bytes| output.write_chunk(bytes)),
             deliver_effects: Box::new(|_| {}),

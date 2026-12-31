@@ -170,6 +170,7 @@ impl PendingText {
 
 /// Clipboard facade with a real system backend when available and an
 /// in-memory fallback for headless or unsupported environments.
+#[derive(Clone)]
 pub struct Clipboard {
     backend: Arc<Backend>,
 }

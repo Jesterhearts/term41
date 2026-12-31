@@ -1312,33 +1312,30 @@ pub(super) fn handle_ime_commit_for_target(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let (reports_ime_text, c1_mode) = {
-        let terminal = target.terminal.lock();
-        let flags = terminal41::KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            | terminal41::KittyFlags::REPORT_ASSOCIATED_TEXT;
-        (
-            !terminal.pane().modes.vt52_mode
-                && terminal.pane().kitty_keyboard.current().contains(flags),
-            terminal.pane().modes.c1_mode,
-        )
-    };
+    let mirror = target.input_mirror();
+    let flags = terminal41::KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        | terminal41::KittyFlags::REPORT_ASSOCIATED_TEXT;
+    let reports_ime_text =
+        !mirror.keyboard_modes.vt52 && mirror.keyboard_modes.kitty.contains(flags);
+    let c1_mode = mirror.keyboard_modes.c1;
     let encoded = reports_ime_text.then(|| kitty_encode_ime_commit(text, c1_mode));
     let bytes = encoded.as_deref().unwrap_or(text.as_bytes());
-    let mut terminal = target.terminal.lock();
-    if let Err(error) = target.writer.write(bytes) {
-        drop(terminal);
-        host.show_pty_write_error(error, PtyWriteKind::Input);
-        return;
-    }
-    super::shell_editing::accept_forwarded_shell_input(
-        &mut target.shell_editor.editing,
-        &terminal,
+    let snapshot_tab = match super::keyboard::write_forwarded_terminal_input(
+        target,
+        tab_id,
+        &mirror,
         bytes,
-    );
-    terminal.echo_keyboard_input(bytes);
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
-    target.wake_terminal();
+        |writer| writer.write(bytes),
+    ) {
+        Ok(((), snapshot_tab)) => snapshot_tab,
+        Err(error) => {
+            host.show_pty_write_error(error, PtyWriteKind::Input);
+            return;
+        }
+    };
+    if snapshot_tab.is_some() {
+        target.wake_terminal();
+    }
     host.notify_interaction_changed();
 }
 
@@ -4709,7 +4706,8 @@ mod tests {
         recorder
             .start(prepared, move |result| finished.send(result).unwrap())
             .unwrap();
-        let terminal = endpoint.terminal.clone();
+        let terminal = endpoint.terminal.raw_arc().clone();
+        let input_mirror_publisher = endpoint.terminal.publisher();
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal.lock());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
@@ -4725,6 +4723,7 @@ mod tests {
                 terminal,
                 pty_reader: output,
                 snapshot_publisher: publisher,
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| recorder.write_chunk(bytes)),
                 deliver_effects: Box::new(|_| {}),

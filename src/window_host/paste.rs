@@ -147,9 +147,9 @@ pub(crate) fn request_local_paste(
         );
         return;
     }
-    let terminal = endpoint.terminal.lock();
+    let mirror = endpoint.input_mirror();
     let destination = if destination == LocalPasteDestination::Editor
-        && super::shell_editing::editor_paste_uses_terminal_brackets(endpoint, &terminal)
+        && super::shell_editing::editor_paste_uses_terminal_brackets(endpoint, &mirror)
     {
         LocalPasteDestination::Terminal
     } else {
@@ -158,7 +158,6 @@ pub(crate) fn request_local_paste(
     if destination == LocalPasteDestination::Terminal
         && endpoint.writer.begin_deferred_write().is_err()
     {
-        drop(terminal);
         reject_local_paste(
             host,
             tab_id,
@@ -172,11 +171,10 @@ pub(crate) fn request_local_paste(
     let requested_at = Instant::now();
     let (started, input) = match destination {
         LocalPasteDestination::Terminal => {
-            let mirror = terminal.input_mirror();
             let state = endpoint.paste_target_from_mirror(&mirror);
             let c1 = mirror.keyboard_modes.c1;
             let started = if state.paste_events() {
-                terminal.pane().clipboard.paste_formats(
+                endpoint.clipboard.paste_formats(
                     kind,
                     mirror.paste_scope,
                     requested_at + LOCAL_PASTE_TIMEOUT,
@@ -194,16 +192,13 @@ pub(crate) fn request_local_paste(
                     },
                 )
             } else {
-                terminal
-                    .pane()
-                    .clipboard
-                    .read_text_async(kind, move |text| {
-                        // Frame large pastes on the clipboard worker before
-                        // waking the window.
-                        let paste = prepare_terminal_paste(state.bracketed(), c1, text)
-                            .map(ClipboardPaste::Terminal);
-                        proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
-                    })
+                endpoint.clipboard.read_text_async(kind, move |text| {
+                    // Frame large pastes on the clipboard worker before
+                    // waking the window.
+                    let paste = prepare_terminal_paste(state.bracketed(), c1, text)
+                        .map(ClipboardPaste::Terminal);
+                    proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
+                })
             };
             (
                 started,
@@ -213,23 +208,19 @@ pub(crate) fn request_local_paste(
         LocalPasteDestination::Editor | LocalPasteDestination::Search => {
             let input = if destination == LocalPasteDestination::Editor {
                 PendingPasteInput::Editor {
-                    target: endpoint.paste_target(&terminal),
+                    target: endpoint.paste_target_from_mirror(&mirror),
                     actions: Vec::new(),
                 }
             } else {
                 PendingPasteInput::Search(Vec::new())
             };
-            let started = terminal
-                .pane()
-                .clipboard
-                .read_text_async(kind, move |text| {
-                    let paste = clipboard_text(text).map(ClipboardPaste::Text);
-                    proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
-                });
+            let started = endpoint.clipboard.read_text_async(kind, move |text| {
+                let paste = clipboard_text(text).map(ClipboardPaste::Text);
+                proxy.send_tab_event(tab_id, TabMessage::LocalPasteReady { id, paste });
+            });
             (started, input)
         }
     };
-    drop(terminal);
     if started {
         endpoint.pending_local_paste = Some(PendingLocalPaste {
             id,
@@ -394,7 +385,9 @@ pub(crate) fn finish_local_paste(
                             finish_terminal_paste(endpoint, target, bytes, c1)
                         }
                         PreparedTerminalPaste::Review(text) => {
-                            if !endpoint.paste_target_matches(target, &endpoint.terminal.lock()) {
+                            if !endpoint
+                                .paste_target_matches_mirror(target, &endpoint.input_mirror())
+                            {
                                 Err(PASTE_TARGET_CHANGED)
                             } else {
                                 let review = RawPasteReview::new(pending.requested_at);

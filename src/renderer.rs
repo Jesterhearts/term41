@@ -105,9 +105,10 @@ pub(crate) mod test_support {
         pane.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "failed-render-test-worker".into(),
-                terminal: pane.terminal.clone(),
+                terminal: pane.terminal.raw_arc().clone(),
                 pty_reader: reader,
                 snapshot_publisher: publisher,
+                input_mirror_publisher: pane.terminal.publisher(),
                 snapshot_ready: Box::new(move || {
                     // The worker calls this again to report its failure.
                     assert!(

@@ -170,21 +170,20 @@ pub(crate) fn copy_active_selection_to_clipboard(
                 )
             }),
     };
+    drop(terminal);
     let Some((selection, text)) = payload else {
-        drop(terminal);
         show_toast(host, "Could not copy the selection");
         return Some(source);
     };
     let clear = clear_after_copy.then(|| (selection, text.clone()));
     let started = start_clipboard_copy(
-        &terminal.pane().clipboard,
+        &target.clipboard,
         &host.render.event_proxy,
         tab_id,
         kind,
         text,
         clear,
     );
-    drop(terminal);
     if !started {
         show_toast(host, "Could not copy the selection");
     }
@@ -633,26 +632,31 @@ pub(super) fn finish_mouse_selection(
     if !pressed && button == MouseButton::Left && host.mouse.left_drag_active {
         stop_selection_drag(&mut host.mouse);
         if let Some(target) = host.input.active_endpoint() {
-            let mut terminal = target.terminal.lock();
-            let (presented, captured) = target.route.with_presentation(|presented, selection| {
-                let captured = selection.clone();
-                if captured
-                    .as_ref()
-                    .is_some_and(|selection| selection.text().is_none())
-                {
-                    selection.take();
+            let text = {
+                let mut terminal = target.terminal.lock();
+                let (presented, captured) =
+                    target.route.with_presentation(|presented, selection| {
+                        let captured = selection.clone();
+                        if captured
+                            .as_ref()
+                            .is_some_and(|selection| selection.text().is_none())
+                        {
+                            selection.take();
+                        }
+                        (presented.cloned(), captured)
+                    });
+                let text = if let Some(selection) = captured.as_ref() {
+                    selection.text().map(str::to_owned)
+                } else {
+                    captured_or_live_text(target, &terminal, presented)
+                };
+                if text.is_none() {
+                    terminal.clear_selection();
                 }
-                (presented.cloned(), captured)
-            });
-            let text = if let Some(selection) = captured.as_ref() {
-                selection.text().map(str::to_owned)
-            } else {
-                captured_or_live_text(target, &terminal, presented)
+                text
             };
             if let Some(text) = text {
-                terminal.pane().clipboard.set_primary_selection(text);
-            } else {
-                terminal.clear_selection();
+                target.clipboard.set_primary_selection(text);
             }
         }
         host.notify_interaction_changed();

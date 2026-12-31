@@ -6,6 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use config41::SgrPixelOrigin;
 
 use crate::C1Mode;
@@ -19,6 +20,7 @@ use crate::MouseTracking;
 use crate::PaneCore;
 use crate::ShellHistoryFile;
 use crate::ShellIntegrationPhase;
+use crate::Terminal;
 use crate::prompt::trust::FishAbbreviationHint;
 use crate::screen;
 use crate::view;
@@ -547,5 +549,94 @@ impl InputMirror {
     ) -> Option<Vec<u8>> {
         self.udk
             .dec_modifier_key_report(self.keyboard_modes.c1, key, pressed)
+    }
+}
+
+/// Lock-free publisher for [`InputMirror`] updates from the terminal owner.
+///
+/// `Clone` is transitional while host-side mutations still share `Terminal`
+/// behind a mutex; taking `&Terminal` in [`Self::publish`] requires callers to
+/// hold the terminal lock across capture and store so updates remain strictly
+/// ordered.
+#[derive(Clone, Debug)]
+pub struct InputMirrorPublisher {
+    shared: Arc<ArcSwap<InputMirror>>,
+}
+
+impl InputMirrorPublisher {
+    /// Capture and publish the latest [`InputMirror`] if it changed since the
+    /// last published value. Returns `true` when a new mirror was stored.
+    pub fn publish(
+        &self,
+        terminal: &Terminal,
+    ) -> bool {
+        let next = terminal.input_mirror();
+        if next == **self.shared.load() {
+            return false;
+        }
+        self.shared.store(Arc::new(next));
+        true
+    }
+
+    /// Create a wait-free reader for this publisher's latest [`InputMirror`].
+    pub fn reader(&self) -> InputMirrorReader {
+        InputMirrorReader {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// Wait-free frontend handle for reading the latest published [`InputMirror`].
+///
+/// The parser worker publishes updates after every completed parse slice and
+/// before delivering host effects. Frontends intentionally route input against
+/// the latest published mirror without blocking on an in-flight parse slice,
+/// because unrendered PTY output is already asynchronous with respect to user
+/// input.
+#[derive(Clone, Debug)]
+pub struct InputMirrorReader {
+    shared: Arc<ArcSwap<InputMirror>>,
+}
+
+impl InputMirrorReader {
+    /// Load the latest published [`InputMirror`] without blocking or taking a
+    /// terminal lock.
+    pub fn load(&self) -> Arc<InputMirror> {
+        self.shared.load_full()
+    }
+}
+
+/// Create a paired lock-free publisher and reader seeded from `terminal`.
+pub fn input_mirror_channel(terminal: &Terminal) -> (InputMirrorPublisher, InputMirrorReader) {
+    let shared = Arc::new(ArcSwap::from_pointee(terminal.input_mirror()));
+    let reader = InputMirrorReader {
+        shared: Arc::clone(&shared),
+    };
+    (InputMirrorPublisher { shared }, reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn channel_seeds_deduplicates_and_publishes_changes() {
+        let mut term = TestTerm::new_80x24();
+        let (publisher, reader) = input_mirror_channel(&term.inner);
+
+        let initial = reader.load();
+        assert!(!initial.bracketed_paste);
+        assert!(!publisher.publish(&term.inner));
+        assert!(Arc::ptr_eq(&initial, &reader.load()));
+
+        term.process(b"\x1b[?2004h");
+        assert!(publisher.publish(&term.inner));
+        let updated = reader.load();
+        assert!(updated.bracketed_paste);
+        assert!(!Arc::ptr_eq(&initial, &updated));
+
+        assert!(!publisher.publish(&term.inner));
+        assert!(Arc::ptr_eq(&updated, &reader.load()));
     }
 }

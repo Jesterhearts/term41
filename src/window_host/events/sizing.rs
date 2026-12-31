@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use renderer41::compute_gutter_width;
-use terminal41::view;
 use winit::dpi::PhysicalSize;
 use winit::error::OsError;
 use winit::event_loop::ActiveEventLoop;
@@ -341,13 +340,8 @@ pub(crate) fn request_window_size_for_tab(
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
         return;
     };
-    let (cols, rows) = {
-        let terminal = endpoint.terminal.lock();
-        (
-            terminal.viewport().cols,
-            view::total_rows(terminal.active(), terminal.viewport()),
-        )
-    };
+    let mirror = endpoint.input_mirror();
+    let (cols, rows) = (mirror.viewport_cols, mirror.total_rows);
     let layout = host.layout_metrics();
     if !layout.fits_grid(host.metrics.window_size, (cols, rows)) {
         host.request_inner_size(layout.grid_pixels((cols, rows)).into());

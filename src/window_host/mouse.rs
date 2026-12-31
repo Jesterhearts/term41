@@ -3,6 +3,7 @@ mod gutter_popup;
 mod reporting;
 mod wheel;
 
+#[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -266,7 +267,7 @@ fn move_terminal_pointer(
         rect: pane_rect,
     };
     let modifiers = reporting::mouse_modifiers(&host.keyboard);
-    let shared_terminal = Arc::clone(&target.terminal);
+    let shared_terminal = target.terminal.clone();
     let mut terminal = shared_terminal.lock();
     let (selection, report, autoscroll) = target.route.with_presentation(|scene, captured| {
         let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene, pointer);
@@ -768,7 +769,7 @@ fn handle_search_mouse_input(
                 .input
                 .endpoints
                 .get(&tab_id)
-                .is_some_and(|target| target.terminal.lock().search().is_active())
+                .is_some_and(|target| target.input_mirror().search_active)
         {
             crate::window_host::paste::request_local_paste(
                 host,
@@ -1496,7 +1497,7 @@ mod tests {
         host.input.active_tab = Some(tab);
 
         let target = host.input.endpoints.get_mut(&tab).unwrap();
-        let terminal = Arc::clone(&target.terminal);
+        let terminal = target.terminal.clone();
         let report = send_reported_mouse_button(
             target,
             &mut terminal.lock(),
