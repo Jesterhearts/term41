@@ -386,6 +386,36 @@ pub(super) fn capture_pointer_button(
     (chrome, hover_cleared)
 }
 
+fn split_layout_matches_window(
+    host: &WindowHost,
+    state: &SharedPresentation,
+    split_layout: &term41::split::SplitLayout,
+) -> bool {
+    match host.input.active_tab {
+        Some(active) => split_layout.pane_rect(active).is_some(),
+        None if host.input.new_tab_input.is_some() => state
+            .last_presented_tab
+            .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
+        None => false,
+    }
+}
+
+fn hit_test_split_layout(
+    split_layout: &term41::split::SplitLayout,
+    layout_matches_window: bool,
+    pos: (f64, f64),
+) -> Option<term41::split::SplitHit> {
+    if !layout_matches_window || split_layout.panes.len() <= 1 {
+        return None;
+    }
+    Some(term41::split::hit_test_layout(
+        split_layout,
+        pos.0,
+        pos.1,
+        term41::split::DIVIDER_HIT_SLOP,
+    ))
+}
+
 fn snapshot(
     host: &WindowHost,
     state: &SharedPresentation,
@@ -419,13 +449,7 @@ fn snapshot(
             (None, None)
         };
     let split_layout = input_split_layout(host, state);
-    let layout_matches_window = match host.input.active_tab {
-        Some(active) => split_layout.pane_rect(active).is_some(),
-        None if host.input.new_tab_input.is_some() => state
-            .last_presented_tab
-            .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
-        None => false,
-    };
+    let layout_matches_window = split_layout_matches_window(host, state, &split_layout);
     let split_tab_id = layout_matches_window
         .then(|| {
             host.input
@@ -434,17 +458,17 @@ fn snapshot(
                 .and_then(|pane| host.session.splits.tab_id_for_pane(pane))
         })
         .flatten();
-    let split_hit = if modal.is_none()
-        && !in_tab_bar
-        && popup_hit.is_none()
-        && layout_matches_window
-        && split_layout.panes.len() > 1
-    {
-        term41::split::hit_test_layout(&split_layout, pos.0, pos.1, term41::split::DIVIDER_HIT_SLOP)
+    let split_hit = if modal.is_none() && !in_tab_bar && popup_hit.is_none() {
+        hit_test_split_layout(&split_layout, layout_matches_window, pos)
+            .unwrap_or(term41::split::SplitHit::None)
     } else {
         term41::split::SplitHit::None
     };
-    let active_pane_rect = active_pane_rect(host, state, host.input.active_tab, layout);
+    let active_pane_rect = host
+        .input
+        .active_tab
+        .and_then(|id| split_layout.pane_rect(id))
+        .unwrap_or_else(|| layout.fallback_pane_rect(host.metrics.window_size));
     let pane_presented = |pane: ViewId| {
         if !state.presented_split_layout.panes.is_empty() {
             state.presented_split_layout.pane_rect(pane).is_some()
@@ -544,26 +568,17 @@ fn url_hover_cell_at(
         return None;
     }
     let split_layout = input_split_layout(host, state);
-    let layout_matches_window = match host.input.active_tab {
-        Some(active) => split_layout.pane_rect(active).is_some(),
-        None if host.input.new_tab_input.is_some() => state
-            .last_presented_tab
-            .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
-        None => false,
-    };
-    let (pane, rect) = if layout_matches_window && split_layout.panes.len() > 1 {
-        match term41::split::hit_test_layout(
-            &split_layout,
-            pos.0,
-            pos.1,
-            term41::split::DIVIDER_HIT_SLOP,
-        ) {
-            term41::split::SplitHit::Pane { view_id, rect } => (view_id, rect),
-            _ => return None,
+    let layout_matches_window = split_layout_matches_window(host, state, &split_layout);
+    let (pane, rect) = match hit_test_split_layout(&split_layout, layout_matches_window, pos) {
+        Some(term41::split::SplitHit::Pane { view_id, rect }) => (view_id, rect),
+        Some(_) => return None,
+        None => {
+            let active = host.input.active_tab?;
+            let rect = split_layout
+                .pane_rect(active)
+                .unwrap_or_else(|| layout.fallback_pane_rect(host.metrics.window_size));
+            (active, rect)
         }
-    } else {
-        let active = host.input.active_tab?;
-        (active, active_pane_rect(host, state, Some(active), layout))
     };
     if let Some(endpoint) = host.input.endpoints.get(&pane)
         && let Some(scene) = endpoint.route.presented_scene()

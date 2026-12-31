@@ -396,6 +396,29 @@ pub(super) fn mouse_report_scene_at(
     }
 }
 
+fn clamp_mouse_report_row(
+    pos: MouseReportPosition,
+    row: u32,
+    viewport_rows: u32,
+    cell_h: u32,
+) -> MouseReportPosition {
+    let cell_h = cell_h.max(1);
+    let pixel_y = row
+        .saturating_mul(cell_h)
+        .saturating_add(pos.pixel_y % cell_h)
+        .min(
+            viewport_rows
+                .max(1)
+                .saturating_mul(cell_h)
+                .saturating_sub(1),
+        );
+    MouseReportPosition {
+        row,
+        pixel_y,
+        ..pos
+    }
+}
+
 pub(crate) fn app_mouse_report_position_for_snapshot(
     snapshot: &terminal41::TermSnapshot,
     pos: MouseReportPosition,
@@ -405,22 +428,12 @@ pub(crate) fn app_mouse_report_position_for_snapshot(
         return None;
     }
     let row = snapshot.host_mouse_row_at_viewport_row(pos.row)?;
-    let cell_h = cell_h.max(1);
-    let pixel_y = row
-        .saturating_mul(cell_h)
-        .saturating_add(pos.pixel_y % cell_h)
-        .min(
-            snapshot
-                .viewport_rows
-                .max(1)
-                .saturating_mul(cell_h)
-                .saturating_sub(1),
-        );
-    Some(MouseReportPosition {
+    Some(clamp_mouse_report_row(
+        pos,
         row,
-        pixel_y,
-        ..pos
-    })
+        snapshot.viewport_rows,
+        cell_h,
+    ))
 }
 
 pub(crate) fn app_mouse_report_position_for_terminal(
@@ -429,23 +442,12 @@ pub(crate) fn app_mouse_report_position_for_terminal(
     cell_h: u32,
 ) -> Option<MouseReportPosition> {
     let row = terminal.host_mouse_row_at_viewport_row(pos.row)?;
-    let cell_h = cell_h.max(1);
-    let pixel_y = row
-        .saturating_mul(cell_h)
-        .saturating_add(pos.pixel_y % cell_h)
-        .min(
-            terminal
-                .viewport()
-                .rows
-                .max(1)
-                .saturating_mul(cell_h)
-                .saturating_sub(1),
-        );
-    Some(MouseReportPosition {
+    Some(clamp_mouse_report_row(
+        pos,
         row,
-        pixel_y,
-        ..pos
-    })
+        terminal.viewport().rows,
+        cell_h,
+    ))
 }
 
 pub(super) fn app_mouse_motion_at(
