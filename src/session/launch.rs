@@ -326,6 +326,46 @@ pub(crate) struct Session {
     pub(crate) start_terminal: PendingTerminalWorker,
 }
 
+impl Session {
+    /// Apply a settled window grid directly to a provisional session before
+    /// its terminal worker task spawns, updating the PTY, input mirror, and
+    /// initial snapshot immediately.
+    pub(crate) fn resize_before_start(
+        &mut self,
+        cols: u32,
+        rows: u32,
+        fonts: &font41::FontSystem,
+    ) {
+        let Some(pending) = self.start_terminal.terminal_worker_mut() else {
+            #[cfg(test)]
+            crate::renderer::grid::resize_tab_to_grid(&self.pane, cols, rows, fonts);
+            return;
+        };
+        let pty = self.pane.pty.resize_handle();
+        let _ = terminal41::apply_host_command_sync(
+            &mut pending.task.terminal,
+            Some(&pty),
+            terminal41::HostCommand::ResizeGrid {
+                cols,
+                rows,
+                cell_width: fonts.cell_width(),
+                cell_height: fonts.cell_height(),
+                coverage: Arc::new(fonts.glyph_coverage()),
+                resize_epoch: None,
+            },
+        );
+        pending
+            .task
+            .input_mirror_publisher
+            .publish(&pending.task.terminal);
+        terminal41::publish_terminal_snapshot(
+            &mut pending.task.terminal,
+            &mut pending.task.snapshot_publisher,
+        );
+        self.pane.synced_grid = Some((cols, rows));
+    }
+}
+
 pub(crate) struct PendingTerminalWorker(PendingWorker);
 
 enum PendingWorker {
@@ -353,6 +393,22 @@ impl PendingTerminalWorker {
     #[cfg(test)]
     pub(crate) fn for_test(start: TestTerminalStart) -> Self {
         Self(PendingWorker::Test(start))
+    }
+
+    fn terminal_worker_mut(&mut self) -> Option<&mut TerminalWorker> {
+        match &mut self.0 {
+            PendingWorker::Terminal(pending) => Some(pending),
+            #[cfg(test)]
+            PendingWorker::Test(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_for_test(&self) -> Option<&Terminal> {
+        match &self.0 {
+            PendingWorker::Terminal(pending) => Some(&pending.task.terminal),
+            PendingWorker::Test(_) => None,
+        }
     }
 
     pub(crate) fn start(self) -> io::Result<()> {
@@ -638,12 +694,13 @@ fn spawn_session_inner(
     }
     let (snapshot_publisher, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
     let snapshot_output = Arc::new(Mutex::new(snapshot_output));
-    let terminal = Arc::new(Mutex::new(terminal));
+    let (handles, input_mirror_publisher) =
+        crate::window_host::PaneTerminalHandles::from_terminal(&terminal);
     let recorder = RecorderControl::new();
 
     let pane = PaneSession::new(
         id,
-        terminal,
+        handles,
         snapshot_output,
         terminal_thread,
         pty,
@@ -661,8 +718,10 @@ fn spawn_session_inner(
         id,
         events,
         &pane,
+        terminal,
         pty_reader,
         snapshot_publisher,
+        input_mirror_publisher,
         completion,
     );
     Ok(Session {
@@ -671,12 +730,15 @@ fn spawn_session_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_terminal_worker(
     id: ViewId,
     events: WindowEventSender,
     pane: &PaneSession,
+    terminal: Terminal,
     pty_reader: pty_pipe41::PtyReader,
     snapshot_publisher: terminal41::TermSnapshotPublisher,
+    input_mirror_publisher: terminal41::InputMirrorPublisher,
     completion: Option<LaunchCommandCompletion>,
 ) -> PendingTerminalWorker {
     let snapshots = pane.snapshot_output.clone();
@@ -699,11 +761,11 @@ fn prepare_terminal_worker(
     let drain_recorder = pane.recorder.clone();
     let task = terminal41::TerminalTaskSpec {
         name: format!("terminal-{}", id.0),
-        terminal: pane.terminal.raw_arc().clone(),
+        terminal,
         pty_reader,
         pty_resize: Some(resize),
         snapshot_publisher,
-        input_mirror_publisher: pane.terminal.publisher(),
+        input_mirror_publisher,
         snapshot_ready: Box::new(move || snapshot_route.notify_published_snapshot(&snapshots)),
         tee_read: Box::new(move |bytes| {
             handle_pty_output(

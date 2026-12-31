@@ -573,13 +573,13 @@ impl InputMirror {
     }
 }
 
-/// Lock-free publisher for [`InputMirror`] updates from the terminal owner.
+/// Lock-free publisher for [`InputMirror`] updates from the sole terminal
+/// owner.
 ///
-/// `Clone` is transitional while host-side mutations still share `Terminal`
-/// behind a mutex; taking `&Terminal` in [`Self::publish`] requires callers to
-/// hold the terminal lock across capture and store so updates remain strictly
-/// ordered.
-#[derive(Clone, Debug)]
+/// Intentionally non-`Clone`: only the task that owns the [`Terminal`] holds
+/// the publisher, so updates stay strictly ordered with respect to terminal
+/// mutations without a mutex.
+#[derive(Debug)]
 pub struct InputMirrorPublisher {
     shared: Arc<ArcSwap<InputMirror>>,
 }

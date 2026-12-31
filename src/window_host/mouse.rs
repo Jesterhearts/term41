@@ -2930,13 +2930,7 @@ mod displayed_selection_tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            host.input.endpoints[&left]
-                .terminal
-                .lock()
-                .viewport_offset()
-                > 0
-        );
+        assert!(host.input.endpoints[&left].input_mirror().viewport_offset > 0);
     }
 
     #[cfg(unix)]
@@ -3255,7 +3249,7 @@ mod displayed_selection_tests {
         let chrome = capture_pointer_chrome(&host);
         assert!(open_gutter_popup(&mut host, chrome));
         assert!(
-            host.input.endpoints[&left].terminal.lock().has_selection(),
+            host.input.endpoints[&left].input_mirror().has_selection,
             "open_gutter_popup did not select command on left"
         );
         host.input.endpoints[&left].wake_terminal();

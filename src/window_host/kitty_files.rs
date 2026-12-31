@@ -20,6 +20,7 @@ use super::PermissionDecision;
 use super::TabMessage;
 use super::ViewId;
 use super::WindowHost;
+#[cfg(test)]
 use super::interaction::PtyWriteKind;
 use crate::app_events::WindowProxy;
 use crate::session::SessionRoute;
@@ -359,7 +360,9 @@ fn flush_kitty_file_denials(
             replies.len(),
         )) as terminal41::HostCommandSlot
     });
-    if let Some(effects) = target.run_host_command(HostCommand::KittyFileDenials { replies, slot })
+    let effects = target.run_host_command(HostCommand::KittyFileDenials { replies, slot });
+    #[cfg(test)]
+    if let Some(effects) = effects
         && !effects.host_bytes.is_empty()
     {
         let queued = target.terminal.lock().queue_host_reply(&effects.host_bytes);
@@ -367,6 +370,8 @@ fn flush_kitty_file_denials(
             host.show_pty_write_error(error, PtyWriteKind::Reply);
         }
     }
+    #[cfg(not(test))]
+    let _ = (host, effects);
 }
 
 fn apply_kitty_file_reply(
@@ -386,16 +391,21 @@ fn apply_kitty_file_reply(
             1,
         )) as terminal41::HostCommandSlot
     });
-    if let Some(effects) = target.run_host_command(HostCommand::ApplyKittyFile {
+    let effects = target.run_host_command(HostCommand::ApplyKittyFile {
         file: Box::new(file),
         slot,
-    }) && !effects.host_bytes.is_empty()
+    });
+    #[cfg(test)]
+    if let Some(effects) = effects
+        && !effects.host_bytes.is_empty()
     {
         let queued = target.terminal.lock().queue_host_reply(&effects.host_bytes);
         if let Err(error) = queued {
             host.show_pty_write_error(error, PtyWriteKind::Reply);
         }
     }
+    #[cfg(not(test))]
+    let _ = (host, effects);
 }
 
 #[cfg(all(test, unix))]

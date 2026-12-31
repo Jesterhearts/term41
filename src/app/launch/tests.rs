@@ -1197,18 +1197,16 @@ fn shell_runs_before_window_settles_and_receives_the_final_grid() {
         panic!("expected a shell session");
     };
     assert!(address == setup.address);
-    let tab = spawned.session.unwrap().pane;
-    let terminal = tab.terminal.lock();
+    let session = spawned.session.unwrap();
+    let tab = session.pane;
+    let terminal = session.start_terminal.terminal_for_test().unwrap();
     let viewport = terminal.viewport();
     assert_eq!(viewport.cols, 103);
     assert_eq!(
         terminal41::view::total_rows(terminal.active(), viewport),
         37
     );
-    assert!(
-        tab.pty
-            .is_current_geometry(session::pty_geometry(&terminal))
-    );
+    assert!(tab.pty.is_current_geometry(session::pty_geometry(terminal)));
 }
 
 #[cfg(unix)]
@@ -1572,6 +1570,12 @@ fn both_window_startup_paths_use_reloaded_child_settings() {
     wait_for_features(&settled_dir);
     for session in [early.session.unwrap(), settled.session.unwrap()] {
         assert!(session.pane.pty.shell_prompt_token().is_some());
-        assert!(session.pane.terminal.lock().macro_feature_enabled());
+        assert!(
+            session
+                .start_terminal
+                .terminal_for_test()
+                .unwrap()
+                .macro_feature_enabled()
+        );
     }
 }

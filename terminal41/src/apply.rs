@@ -196,7 +196,7 @@ impl Terminal {
 }
 
 pub(crate) fn echo_keyboard_input_with_access(
-    mut access: TerminalAccess<'_, '_>,
+    mut access: TerminalAccess<'_>,
     bytes: &[u8],
 ) -> bool {
     let pane = access.pane();
@@ -234,7 +234,7 @@ pub(crate) fn echo_keyboard_input_with_access(
 /// directly and should not be passed here.
 #[must_use]
 pub(crate) fn apply(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     action: Action<'_>,
     effects: &mut TerminalEffects,
     pending_osc: Option<&crate::osc::PendingOscGuard>,
@@ -258,7 +258,7 @@ pub(crate) fn apply(
 }
 
 fn apply_action(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     action: Action<'_>,
     effects: &mut TerminalEffects,
     pending_osc: Option<&crate::osc::PendingOscGuard>,
@@ -408,7 +408,7 @@ fn apply_action(
 }
 
 pub(crate) fn apply_columns(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     cols: u16,
     effects: &mut TerminalEffects,
 ) -> bool {
@@ -505,12 +505,12 @@ fn begin_action(
 }
 
 pub(crate) fn run_planned_action(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     plan: ActionPlan,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
     apply_fn: impl FnOnce(
-        &mut TerminalAccess<'_, '_>,
+        &mut TerminalAccess<'_>,
         &mut SnapshotDirtyScope,
         &mut TerminalEffects,
     ) -> dispatch::PendingApplication,
@@ -555,7 +555,7 @@ pub(crate) fn run_planned_action(
 }
 
 pub(crate) fn run_pane_action(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     plan: ActionPlan,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
@@ -579,7 +579,7 @@ pub(crate) fn run_pane_action(
 }
 
 fn apply_basic(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     action: dispatch::BasicAction<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
@@ -615,7 +615,7 @@ fn apply_basic(
 }
 
 fn apply_vt52(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     action: dispatch::Vt52Action<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
@@ -680,7 +680,7 @@ fn osc_action_plan(action: &dispatch::OscAction<'_>) -> ActionPlan {
 }
 
 fn apply_osc(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     action: dispatch::OscAction<'_>,
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,
@@ -713,7 +713,7 @@ fn apply_osc(
                         &captured
                     }
                 };
-                let marker = access.without_lock(|| metadata.decode());
+                let marker = access.run_blocking_inline(|| metadata.decode());
                 let (pane, views) = access.parts();
                 apply_decoded_shell_action(pane, views, revision, marker, effects);
             }
@@ -737,7 +737,7 @@ fn apply_osc(
 }
 
 fn apply_apc(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     data: &[u8],
     effects: &mut TerminalEffects,
     trusted_prompt_before: bool,

@@ -111,6 +111,7 @@ use state::MouseReportPosition;
 use state::NewTabEvent;
 use state::NewTabInput;
 pub(crate) use state::PaneSession;
+pub(crate) use state::PaneTerminalHandles;
 use state::PhysicalModifierState;
 use state::PopupRerunPasteTarget;
 #[cfg(test)]

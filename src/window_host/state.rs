@@ -127,69 +127,111 @@ pub(crate) enum RecordingStart {
     Canceled,
 }
 
-/// Transitional mutex wrapper that publishes [`terminal41::InputMirror`]
-/// whenever UI-thread code mutates [`Terminal`] through [`std::ops::DerefMut`].
-///
-/// Removed once sole `Terminal` ownership moves into the parser worker task.
-#[derive(Clone)]
-pub(crate) struct SyncedTerminal {
-    terminal: Arc<Mutex<Terminal>>,
-    publisher: terminal41::InputMirrorPublisher,
+/// Read-only handles and initial flags extracted from a [`Terminal`] before
+/// moving sole ownership of the terminal into the parser worker task.
+pub(crate) struct PaneTerminalHandles {
+    pub(crate) clipboard: clip41::Clipboard,
+    pub(crate) input_mirror: terminal41::InputMirrorReader,
+    pub(crate) kitty_file_policy: terminal41::KittyFilePolicyHandle,
+    pub(crate) view_hidden: bool,
 }
 
+impl PaneTerminalHandles {
+    pub(crate) fn from_terminal(terminal: &Terminal) -> (Self, terminal41::InputMirrorPublisher) {
+        let (publisher, input_mirror) = terminal41::input_mirror_channel(terminal);
+        let handles = Self {
+            clipboard: terminal.pane().clipboard.clone(),
+            input_mirror,
+            kitty_file_policy: terminal.kitty_file_policy_handle(),
+            view_hidden: terminal.is_view_hidden(),
+        };
+        (handles, publisher)
+    }
+}
+
+/// Test-only holder for an unstarted [`Terminal`] in synchronous unit tests
+/// that do not spawn the parser worker task.
+///
+/// Once a test moves the terminal into a worker via [`Self::take_for_worker`]
+/// (or constructs a real session via `PaneSession::new`), the slot becomes
+/// empty and no mutex is shared with the running parser task.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SyncedTerminal {
+    slot: Arc<Mutex<Option<(Terminal, terminal41::InputMirrorPublisher)>>>,
+}
+
+#[cfg(test)]
 pub(crate) struct SyncedTerminalGuard<'a> {
-    guard: parking_lot::MutexGuard<'a, Terminal>,
-    publisher: &'a terminal41::InputMirrorPublisher,
+    guard: parking_lot::MutexGuard<'a, Option<(Terminal, terminal41::InputMirrorPublisher)>>,
     mutated: bool,
 }
 
+#[cfg(test)]
 impl SyncedTerminal {
     pub(crate) fn new(
-        terminal: Arc<Mutex<Terminal>>,
+        terminal: Terminal,
         publisher: terminal41::InputMirrorPublisher,
     ) -> Self {
         Self {
-            terminal,
-            publisher,
+            slot: Arc::new(Mutex::new(Some((terminal, publisher)))),
         }
     }
 
+    pub(crate) fn moved_to_worker() -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn is_present(&self) -> bool {
+        self.slot.lock().is_some()
+    }
+
     pub(crate) fn lock(&self) -> SyncedTerminalGuard<'_> {
+        let guard = self.slot.lock();
+        assert!(
+            guard.is_some(),
+            "terminal ownership has moved to the parser worker task"
+        );
         SyncedTerminalGuard {
-            guard: self.terminal.lock(),
-            publisher: &self.publisher,
+            guard,
             mutated: false,
         }
     }
 
-    pub(crate) fn raw_arc(&self) -> &Arc<Mutex<Terminal>> {
-        &self.terminal
-    }
-
-    pub(crate) fn publisher(&self) -> terminal41::InputMirrorPublisher {
-        self.publisher.clone()
+    pub(crate) fn take_for_worker(&self) -> (Terminal, terminal41::InputMirrorPublisher) {
+        self.slot
+            .lock()
+            .take()
+            .expect("terminal ownership was already moved to the parser worker task")
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for SyncedTerminalGuard<'_> {
     type Target = Terminal;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        &self.guard.as_ref().expect("checked present on lock").0
     }
 }
 
+#[cfg(test)]
 impl std::ops::DerefMut for SyncedTerminalGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.mutated = true;
-        &mut self.guard
+        &mut self.guard.as_mut().expect("checked present on lock").0
     }
 }
 
+#[cfg(test)]
 impl Drop for SyncedTerminalGuard<'_> {
     fn drop(&mut self) {
-        if self.mutated {
-            self.publisher.publish(&self.guard);
+        if self.mutated
+            && let Some((terminal, publisher)) = self.guard.as_ref()
+        {
+            publisher.publish(terminal);
         }
     }
 }
@@ -197,6 +239,7 @@ impl Drop for SyncedTerminalGuard<'_> {
 pub(crate) struct PaneSession {
     pub(crate) id: ViewId,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+    #[cfg(test)]
     pub(crate) terminal: SyncedTerminal,
     pub(crate) clipboard: clip41::Clipboard,
     pub(crate) input_mirror: terminal41::InputMirrorReader,
@@ -257,23 +300,23 @@ impl PaneSession {
     }
 
     /// Submit a typed [`terminal41::HostCommand`] to the terminal worker task
-    /// via its `host_commands_pending` queue. When no worker has started yet
-    /// (such as synchronous unit tests), execute it inline and return the
-    /// resulting effects.
+    /// via its `host_commands_pending` queue. In synchronous unit tests whose
+    /// worker has never started, execute it inline against the test-only
+    /// unstarted terminal and return the resulting effects.
     pub(crate) fn run_host_command(
         &self,
         command: terminal41::HostCommand,
     ) -> Option<terminal41::TerminalEffects> {
-        if self.terminal_worker.is_started() {
-            self.terminal_worker.submit_host_command(command);
-            None
-        } else {
+        #[cfg(test)]
+        if !self.terminal_worker.is_started() && self.terminal.is_present() {
             let pty = self.pty.resize_handle();
             let effects =
                 terminal41::apply_host_command_sync(&mut self.terminal.lock(), Some(&pty), command);
             self.wake_terminal();
-            Some(effects)
+            return Some(effects);
         }
+        self.terminal_worker.submit_host_command(command);
+        None
     }
 
     /// Wait until all previously submitted non-Kitty host commands have
@@ -630,7 +673,7 @@ impl PaneSession {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: ViewId,
-        terminal: Arc<Mutex<Terminal>>,
+        handles: PaneTerminalHandles,
         snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
         terminal_worker: Arc<TerminalThread>,
         pty: Pty,
@@ -640,18 +683,12 @@ impl PaneSession {
         launch: SessionLaunchData,
         route: Arc<SessionRoute>,
     ) -> Self {
-        let (clipboard, input_mirror_publisher, input_mirror, kitty_file_policy, view_hidden) = {
-            let guard = terminal.lock();
-            let (publisher, reader) = terminal41::input_mirror_channel(&guard);
-            (
-                guard.pane().clipboard.clone(),
-                publisher,
-                reader,
-                guard.kitty_file_policy_handle(),
-                guard.is_view_hidden(),
-            )
-        };
-        let terminal = SyncedTerminal::new(terminal, input_mirror_publisher);
+        let PaneTerminalHandles {
+            clipboard,
+            input_mirror,
+            kitty_file_policy,
+            view_hidden,
+        } = handles;
         let presentation_owner = crate::session::PresenterId::next();
         route.set_presenter_owner(Some(presentation_owner));
         let foreground = pty.foreground();
@@ -661,7 +698,8 @@ impl PaneSession {
         Self {
             id,
             snapshot_output,
-            terminal,
+            #[cfg(test)]
+            terminal: SyncedTerminal::moved_to_worker(),
             clipboard,
             input_mirror,
             kitty_file_policy,
@@ -690,6 +728,37 @@ impl PaneSession {
             launch,
             route,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_test(
+        id: ViewId,
+        terminal: Terminal,
+        snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
+        terminal_worker: Arc<TerminalThread>,
+        pty: Pty,
+        writer: PtyWriter,
+        window_sync_epoch: Option<u64>,
+        recorder: RecorderControl,
+        launch: SessionLaunchData,
+        route: Arc<SessionRoute>,
+    ) -> Self {
+        let (handles, publisher) = PaneTerminalHandles::from_terminal(&terminal);
+        let mut pane = Self::new(
+            id,
+            handles,
+            snapshot_output,
+            terminal_worker,
+            pty,
+            writer,
+            window_sync_epoch,
+            recorder,
+            launch,
+            route,
+        );
+        pane.terminal = SyncedTerminal::new(terminal, publisher);
+        pane
     }
 }
 
@@ -1998,7 +2067,7 @@ mod tests {
     fn synced_terminal_publishes_mirror_only_after_mutable_access() {
         let term = terminal41::test_support::TestTerm::new_80x24().inner;
         let (publisher, reader) = terminal41::input_mirror_channel(&term);
-        let synced = SyncedTerminal::new(Arc::new(Mutex::new(term)), publisher);
+        let synced = SyncedTerminal::new(term, publisher);
 
         let initial = reader.load();
         assert!(!initial.search_active);
@@ -2034,7 +2103,7 @@ mod tests {
 
         assert!(pane.sync_worker_barrier());
         assert_eq!(pane.input_mirror().viewport_offset, 0);
-        assert_eq!(pane.terminal.lock().viewport_offset(), 0);
+        assert!(!pane.terminal.is_present());
     }
 
     #[cfg(unix)]

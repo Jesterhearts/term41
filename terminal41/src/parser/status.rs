@@ -108,7 +108,7 @@ pub(crate) fn execute_status(
 }
 
 pub(super) fn apply_csi(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     params: BorrowedParams<'_>,
     intermediates: &[u8],
     action: char,

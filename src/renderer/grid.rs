@@ -142,7 +142,6 @@ mod tests {
     use pty_pipe41::Pty;
     use pty_pipe41::PtyLaunchOptions;
     use pty_pipe41::test_support::TEST_GEOMETRY;
-    use terminal41::TerminalProcessor;
     use terminal41::TerminalThread;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
@@ -163,7 +162,7 @@ mod tests {
                     [
                         "/bin/sh",
                         "-c",
-                        r"printf '\033[?2048h'; read -r line; stty size",
+                        r#"stty -echo; printf '\033[?2048h\033[4;20r\033[5G\033H\033[?6h'; while IFS= read -r line; do [ "$line" = size ] && break; printf '\033[99;1H\t\033[6n'; done; stty size"#,
                     ]
                     .map(std::ffi::OsString::from)
                     .into(),
@@ -176,9 +175,11 @@ mod tests {
         .unwrap();
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, snapshot_output) = terminal_snapshot_buffer(&mut terminal);
+        let (handles, input_mirror_publisher) =
+            crate::window_host::PaneTerminalHandles::from_terminal(&terminal);
         let mut tab = PaneSession::new(
             id,
-            Arc::new(Mutex::new(terminal)),
+            handles,
             Arc::new(Mutex::new(snapshot_output)),
             terminal_thread,
             pty,
@@ -193,17 +194,19 @@ mod tests {
         tab.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "resize-test".into(),
-                terminal: tab.terminal.raw_arc().clone(),
+                terminal,
                 pty_reader: reader,
                 pty_resize: Some(tab.pty.resize_handle()),
                 snapshot_publisher: publisher,
-                input_mirror_publisher: tab.terminal.publisher(),
+                input_mirror_publisher,
                 snapshot_ready: Box::new(|| {}),
                 tee_read: Box::new(move |bytes| {
                     let _ = output_tx.send(bytes.to_vec());
                 }),
                 deliver_effects: Box::new(move |effects| {
-                    let _ = effects_tx.send(effects.host_bytes);
+                    if !effects.host_bytes.is_empty() {
+                        let _ = effects_tx.send(effects.host_bytes);
+                    }
                 }),
                 output_drained: Box::new(|_| {}),
             })
@@ -214,10 +217,6 @@ mod tests {
             b"\x1b[48;24;80;384;640t"
         );
 
-        let mut processor = TerminalProcessor::new();
-        processor.process_bytes(&mut tab.terminal.lock(), b"\x1b[4;20r\x1b[5G\x1bH\x1b[?6h");
-        let move_to_bottom_and_tab = b"\x1b[99;1H\t\x1b[6n";
-
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         fonts.set_cell_dimensions(9, 18).unwrap();
         resize_tab_to_grid(&tab, 80, 24, &fonts);
@@ -225,16 +224,16 @@ mod tests {
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;24;80;432;720t"
         );
-        let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
-        assert_eq!(effects.host_bytes, b"\x1b[17;5R");
+        tab.writer.write(b"probe\n").unwrap();
+        assert_eq!(effects_rx.recv_timeout(timeout).unwrap(), b"\x1b[17;5R");
 
         resize_tab_to_grid(&tab, 100, 30, &fonts);
         assert_eq!(
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;30;100;540;900t"
         );
-        let effects = processor.process_bytes(&mut tab.terminal.lock(), move_to_bottom_and_tab);
-        assert_eq!(effects.host_bytes, b"\x1b[30;5R");
+        tab.writer.write(b"probe\n").unwrap();
+        assert_eq!(effects_rx.recv_timeout(timeout).unwrap(), b"\x1b[30;5R");
 
         // A settings reload also runs for tabs that have not been activated.
         let config = config41::Config {
@@ -246,7 +245,7 @@ mod tests {
             effects_rx.recv_timeout(timeout).unwrap(),
             b"\x1b[48;29;100;522;900t"
         );
-        tab.writer.write(b"\n").unwrap();
+        tab.writer.write(b"size\n").unwrap();
         let mut output = Vec::new();
         while !output
             .windows(b"29 100\r\n".len())

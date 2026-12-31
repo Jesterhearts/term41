@@ -412,17 +412,6 @@ impl Terminal {
         )
     }
 
-    /// Release the shared terminal lock while rendering an approved frame.
-    pub fn apply_prepared_kitty_file_shared(
-        guard: &mut parking_lot::MutexGuard<'_, Self>,
-        file: crate::PreparedKittyFile,
-    ) -> crate::TerminalEffects {
-        crate::graphics::apply_kitty_file_with_access(
-            crate::processing::TerminalAccess::Shared(guard),
-            file,
-        )
-    }
-
     /// Reject one kitty graphics file request.
     pub fn deny_kitty_file_request(
         &mut self,

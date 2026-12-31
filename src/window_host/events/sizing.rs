@@ -340,11 +340,12 @@ pub(crate) fn request_window_size_for_tab(
         return;
     };
     let mirror = endpoint.input_mirror();
-    let (cols, rows) = if endpoint
+    let has_pending_resize = endpoint
         .pending_grid_resize_epoch
         .is_some_and(|epoch| mirror.host_resize_epoch < epoch)
-        && let Some(synced) = endpoint.synced_grid
-    {
+        || (!endpoint.terminal_worker.is_started()
+            && endpoint.terminal_worker.has_pending_host_commands());
+    let (cols, rows) = if has_pending_resize && let Some(synced) = endpoint.synced_grid {
         synced
     } else {
         (mirror.viewport_cols, mirror.total_rows)

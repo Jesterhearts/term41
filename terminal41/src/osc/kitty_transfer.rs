@@ -775,7 +775,7 @@ impl<'a> ChunkJob<'a> {
 }
 
 fn apply_data_chunk(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     effects: &mut TerminalEffects,
     chunk: Chunk<'_>,
 ) {
@@ -790,7 +790,7 @@ fn apply_data_chunk(
     let result = match application {
         ChunkApplication::Applied(result) => result,
         ChunkApplication::Decode(mut job) => {
-            let result = access.without_lock(|| job.decode());
+            let result = access.run_blocking_inline(|| job.decode());
             let protocol = &mut access.pane().protocol;
             let limit = protocol.limits.inline_graphics_payload_bytes;
             let Some(result) =
@@ -880,7 +880,7 @@ impl ArchiveOffload {
 
 pub(super) fn apply(
     parsed: TransferPacket<'_>,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     if let Some(chunk) = Chunk::from_packet(&parsed) {
@@ -918,7 +918,7 @@ pub(super) fn apply(
 }
 
 pub(crate) fn complete_archive(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedArchiveOffload,
     effects: &mut TerminalEffects,
 ) {

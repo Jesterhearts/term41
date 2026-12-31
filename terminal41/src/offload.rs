@@ -72,7 +72,7 @@ impl OffloadJob {
 /// Commit a completed off-thread job back onto terminal state. Returns any
 /// follow-up job that must run before parsing later PTY bytes.
 pub(crate) fn complete_offload(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedOffload,
     effects: &mut TerminalEffects,
 ) -> Option<Box<OffloadJob>> {
@@ -107,9 +107,9 @@ pub(crate) fn complete_offload(
 }
 
 fn run_graphics_commit(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     effects: &mut TerminalEffects,
-    commit: impl FnOnce(&mut TerminalAccess<'_, '_>, &mut TerminalEffects) -> PendingApplication,
+    commit: impl FnOnce(&mut TerminalAccess<'_>, &mut TerminalEffects) -> PendingApplication,
 ) -> Option<Box<OffloadJob>> {
     let trusted_prompt = access.pane().trusted_shell_prompt();
     let pending = apply::run_planned_action(
@@ -136,7 +136,7 @@ fn unwrap_follow_up(pending: PendingApplication) -> Option<Box<OffloadJob>> {
 
 #[cfg(test)]
 pub(crate) fn run_pending_inline(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     pending: PendingApplication,
     effects: &mut TerminalEffects,
 ) {

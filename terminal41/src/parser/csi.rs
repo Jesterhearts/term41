@@ -80,7 +80,7 @@ fn private_modes_preserve_search(params: &BorrowedParams<'_>) -> bool {
 }
 
 fn run_csi(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     plan: ActionPlan,
     cancel_wrap: bool,
     effects: &mut TerminalEffects,
@@ -103,7 +103,7 @@ fn run_csi(
 }
 
 fn run_state(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     search: SearchDirtyScope,
     cancel_wrap: bool,
     effects: &mut TerminalEffects,
@@ -124,7 +124,7 @@ fn run_state(
 }
 
 fn run_resize(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     plan: ActionPlan,
     action: ResizeAction,
     effects: &mut TerminalEffects,
@@ -143,13 +143,13 @@ fn run_resize(
     )
 }
 
-fn ignore_csi(access: &mut TerminalAccess<'_, '_>) -> PendingApplication {
+fn ignore_csi(access: &mut TerminalAccess<'_>) -> PendingApplication {
     access.pane().active.grapheme_continuation = false;
     PendingApplication::None
 }
 
 fn run_query(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     effects: &mut TerminalEffects,
     query_fn: impl FnOnce(ControlState<'_>, &mut Vec<u8>),
 ) -> PendingApplication {
@@ -216,7 +216,7 @@ fn synchronized_update_index(modes: BorrowedParams<'_>) -> Option<usize> {
 }
 
 fn apply_private_mode_chunk(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     modes: BorrowedParams<'_>,
     operation: PrivateModeOperation,
     effects: &mut TerminalEffects,
@@ -253,7 +253,7 @@ fn apply_private_mode_chunk(
 }
 
 fn apply_private_mode_csi(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     modes: BorrowedParams<'_>,
     operation: PrivateModeOperation,
     effects: &mut TerminalEffects,
@@ -296,7 +296,7 @@ fn apply_private_mode_csi(
 }
 
 fn apply_plain_csi(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     params: BorrowedParams<'_>,
     action: char,
     effects: &mut TerminalEffects,
@@ -471,7 +471,7 @@ fn apply_plain_csi(
 }
 
 pub(crate) fn apply_csi(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     params: &Params,
     intermediates: &[u8],
     action: char,

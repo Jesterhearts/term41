@@ -23,7 +23,10 @@ use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::host_command::enqueue_coalesced;
+use crate::host_command::execute_host_command;
+use crate::processing::drain_host_reports;
 use crate::runtime;
+use crate::snapshot::publish_terminal_snapshot_at;
 
 // Keep terminal parsing off the PTY reactor. Each task owns one parser
 // and yields between batches so busy tabs share a bounded number of CPUs.
@@ -107,7 +110,7 @@ pub type OutputDrained = Box<dyn FnOnce(TerminalOutputEnd) + Send>;
 /// Inputs and host callbacks for one terminal worker.
 pub struct TerminalTaskSpec {
     pub name: String,
-    pub terminal: Arc<Mutex<Terminal>>,
+    pub terminal: Terminal,
     pub pty_reader: PtyReader,
     pub pty_resize: Option<PtyResize>,
     pub snapshot_publisher: TermSnapshotPublisher,
@@ -150,6 +153,11 @@ impl TerminalThread {
     /// commands.
     pub fn is_accepting_commands(&self) -> bool {
         self.is_started() && !self.has_failed() && !self.stop.load(Ordering::Acquire)
+    }
+
+    /// Whether at least one host command is currently queued on this handle.
+    pub fn has_pending_host_commands(&self) -> bool {
+        self.host_commands_pending.load(Ordering::Acquire)
     }
 
     /// Queue a host command to run with exclusive terminal access on the
@@ -216,10 +224,10 @@ impl TerminalThread {
     ) -> std::io::Result<()> {
         let TerminalTaskSpec {
             name,
-            terminal,
+            mut terminal,
             pty_reader,
             pty_resize,
-            snapshot_publisher,
+            mut snapshot_publisher,
             input_mirror_publisher,
             snapshot_ready,
             tee_read,
@@ -248,23 +256,70 @@ impl TerminalThread {
                 return Err(err);
             }
         };
+
+        // Drain leading startup-reconciliation commands (settings, permissions,
+        // geometry, visibility) synchronously while this thread still owns
+        // `terminal`, so frame 1 and immediate UI input observe reconciled
+        // state before any PTY bytes are parsed. Stop at the first command
+        // carrying callbacks, replies, or offloads so it runs inside the
+        // worker task's panic boundary in strict FIFO order.
+        let mut initial_effects = TerminalEffects::default();
+        let mut ran_pre_start = false;
+        let mut pre_start = {
+            let mut queue = self.host_commands.lock();
+            self.host_commands_pending.store(false, Ordering::Release);
+            std::mem::take(&mut *queue)
+        };
+        while let Some(front) = pre_start.front() {
+            if !front.is_pre_start_reconcile_command() {
+                break;
+            }
+            let command = pre_start.pop_front().expect("checked front");
+            let outcome = execute_host_command(
+                &mut terminal,
+                pty_resize.as_ref(),
+                &name,
+                command,
+                &mut initial_effects,
+            );
+            debug_assert!(outcome.reply.is_none() && outcome.offload.is_none());
+            let mut report_effects = TerminalEffects::default();
+            drain_host_reports(&mut terminal.pane, &mut report_effects);
+            initial_effects
+                .extend_in_pty_order(report_effects, &mut terminal.pane.pending_clipboard_read);
+            ran_pre_start = true;
+        }
+        if !pre_start.is_empty() {
+            let mut queue = self.host_commands.lock();
+            while let Some(cmd) = pre_start.pop_back() {
+                queue.push_front(cmd);
+            }
+            self.host_commands_pending.store(true, Ordering::Release);
+        }
+        if ran_pre_start {
+            terminal.pane.flush_palette_rows();
+            input_mirror_publisher.publish(&terminal);
+            publish_terminal_snapshot_at(&mut terminal, &mut snapshot_publisher, Instant::now());
+        }
+
         runtime.spawn(async move {
             // Recovery can still finish the output and any active prefix
             // request.
             let mut output_drained = Some(output_drained);
             let mut prefix = None;
-            let task = runtime::run_terminal_task(
-                runtime::TaskIo {
-                    name: &name,
-                    terminal,
-                    pty_reader,
-                    pty_resize,
-                    snapshot_publisher,
-                    input_mirror_publisher,
-                    snapshot_ready: &*snapshot_ready,
-                    tee_read,
-                    deliver_effects,
-                },
+            let mut io = runtime::TaskIo {
+                name: &name,
+                terminal,
+                pty_reader,
+                pty_resize,
+                snapshot_publisher,
+                input_mirror_publisher,
+                snapshot_ready: &*snapshot_ready,
+                tee_read,
+                deliver_effects,
+            };
+            let task = runtime::run_terminal_task_with_initial_effects(
+                &mut io,
                 runtime::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -274,6 +329,7 @@ impl TerminalThread {
                     host_commands_pending: &host_commands_pending,
                     host_commands: &host_commands,
                 },
+                initial_effects,
             );
             if AssertUnwindSafe(task).catch_unwind().await.is_err() {
                 failed.store(true, Ordering::Release);

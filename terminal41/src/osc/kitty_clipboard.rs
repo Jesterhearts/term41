@@ -377,21 +377,6 @@ struct ReadRequest {
     has_name: bool,
 }
 
-#[derive(PartialEq, Eq)]
-struct ReadRevision {
-    instance: super::ProtocolInstance,
-    permissions: config41::ClipboardPermissions,
-}
-
-impl ReadRevision {
-    fn capture(term: &PaneCore) -> Self {
-        Self {
-            instance: term.protocol.kitty_clipboard.counter.instance(),
-            permissions: term.protocol.feature_permissions.clipboard.clone(),
-        }
-    }
-}
-
 impl Packet<'_> {
     pub(super) fn is_write(&self) -> bool {
         self.action == b"write" || self.is_write_part()
@@ -526,7 +511,7 @@ fn parse_read(payload: &[u8]) -> Option<Operation> {
 
 fn apply_write_part(
     packet: Packet<'_>,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
 ) {
     let state = &mut access.pane().protocol.kitty_clipboard;
@@ -535,7 +520,7 @@ fn apply_write_part(
         return;
     };
     let aliases_before = transfer.aliases.len();
-    let result = access.without_lock(|| transfer.decode_part(packet));
+    let result = access.run_blocking_inline(|| transfer.decode_part(packet));
     if result.is_ok() && transfer.aliases.len() > aliases_before {
         transfer.deadline = transfer.deadline.max(now + PAYLOAD_IDLE_TIMEOUT);
     }
@@ -648,7 +633,7 @@ fn interleaved_write_parts_fail_without_replacing_clipboard_data() {
 
 pub(super) fn apply(
     mut packet: Packet<'_>,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
 ) {
     if packet.is_write_part() {
@@ -703,12 +688,12 @@ pub(super) fn apply(
 }
 
 fn decode_read_guarded(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     read_len: usize,
     decode: impl FnOnce() -> Option<ReadRequest>,
 ) -> Option<ReadRequest> {
     if read_len > super::OFF_LOCK_THRESHOLD {
-        access.without_lock_unchanged(ReadRevision::capture, decode)?
+        access.run_blocking_inline(decode)
     } else {
         decode()
     }
@@ -786,78 +771,4 @@ fn apply_decoded_read(
         operation,
         reply,
     );
-}
-
-#[test]
-fn off_lock_clipboard_read_checks_the_instance_after_decoding() {
-    use config41::PermissionPolicy;
-    use parking_lot::Mutex;
-
-    use crate::processing::TerminalAccess;
-    use crate::test_support::TestTerm;
-
-    for replace in [false, true] {
-        let mut term = TestTerm::new_80x24();
-        term.pane.clipboard = clip41::Clipboard::in_memory();
-        term.pane
-            .clipboard
-            .set(ClipboardKind::Clipboard, "replacement");
-        term.pane.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
-        term.pane.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
-        let payload = STANDARD.encode(format!("text/plain{}", " ".repeat(3300)));
-        let bytes = format!("type=read;{payload}");
-        let packet = parse_clipboard(bytes.as_bytes()).unwrap();
-        assert!(packet.read_len() > super::OFF_LOCK_THRESHOLD);
-
-        let shared = Mutex::new(term.inner);
-        let mut effects = term.effects;
-        let mut guard = shared.lock();
-        let mut access = TerminalAccess::Shared(&mut guard);
-        let read = decode_read_guarded(&mut access, packet.read_len(), || {
-            let decoded = packet.decode_read();
-            let mut locked = shared.lock();
-            if replace {
-                let permissions = locked.pane.protocol.feature_permissions.clipboard.clone();
-                locked.pane.protocol = Default::default();
-                locked.pane.protocol.feature_permissions.clipboard = permissions;
-            } else {
-                let mut tmp = TerminalEffects::default();
-                let mut inner_access = TerminalAccess::Exclusive(&mut locked);
-                apply(
-                    parse_clipboard(b"type=write").unwrap(),
-                    &mut inner_access,
-                    &mut tmp,
-                );
-            }
-            decoded
-        });
-        if let Some(read) = read {
-            let reply = KittyReply {
-                mode: access.pane().modes.c1_mode,
-                operation: "read",
-                primary: false,
-                id: String::new(),
-            };
-            apply_decoded_read(
-                access.pane(),
-                read,
-                packet,
-                ClipboardKind::Clipboard,
-                reply,
-                &mut effects,
-            );
-        }
-        effects.encode_clipboard_replies();
-        if replace {
-            assert!(effects.host_bytes.is_empty());
-        } else {
-            let encoded = STANDARD.encode("replacement");
-            assert!(
-                effects
-                    .host_bytes
-                    .windows(encoded.len())
-                    .any(|bytes| bytes == encoded.as_bytes())
-            );
-        }
-    }
 }

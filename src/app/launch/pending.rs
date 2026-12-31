@@ -572,18 +572,13 @@ pub(super) fn start_shell_worker(
             return;
         }
         let result = run_guarded_spawn(&spawn, deadline, || {
-            let Some(Ok(session)) = provisional else {
+            let Some(Ok(mut session)) = provisional else {
                 return spawn_prepared_session(prepared, grid, events.clone(), &spawn, deadline)
                     .map(Box::new)
                     .map_err(LaunchFailure::from_pty_error);
             };
             let prepared = prepared.window;
-            crate::renderer::grid::resize_tab_to_grid(
-                &session.pane,
-                grid.0,
-                grid.1,
-                &prepared.font_system,
-            );
+            session.resize_before_start(grid.0, grid.1, &prepared.font_system);
             Ok(Box::new(SpawnedSession {
                 prepared,
                 session: Some(session),

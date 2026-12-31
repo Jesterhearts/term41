@@ -5,8 +5,8 @@ use image41::iterm::ItermCommand;
 use image41::iterm::classify_file_command;
 use utils41::Instant;
 
-use super::upload::append_iterm_chunk_unlocked;
-use super::upload::append_needs_unlocked_copy;
+use super::upload::append_iterm_chunk_blocking;
+use super::upload::append_needs_blocking_scope;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
@@ -83,7 +83,7 @@ impl ItermOffload {
 
 pub(crate) fn handle_iterm_graphics(
     rest: &[u8],
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     _effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
     let Some(command) = classify_file_command(rest) else {
@@ -115,16 +115,7 @@ pub(crate) fn handle_iterm_graphics(
             return PendingApplication::None;
         }
         FileCommand::File(_) => {
-            let copied = if rest.len() > crate::processing::PARSE_SLICE {
-                let Some(copied) =
-                    access.unlocked_unchanged(|pane| pane.images.reset_revision, || rest.to_vec())
-                else {
-                    return PendingApplication::None;
-                };
-                copied
-            } else {
-                rest.to_vec()
-            };
+            let copied = rest.to_vec();
             let revision = ItermRevision::Reset(access.pane().images.reset_revision);
             (ItermOffloadSource::Single(copied), revision)
         }
@@ -138,7 +129,7 @@ pub(crate) fn handle_iterm_graphics(
 }
 
 pub(crate) fn complete_iterm_graphics(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedItermOffload,
     effects: &mut crate::TerminalEffects,
 ) {
@@ -169,7 +160,7 @@ pub(crate) fn complete_iterm_graphics(
 }
 
 fn append_iterm_part(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     chunk: &[u8],
 ) {
     let terminal = access.pane();
@@ -189,7 +180,7 @@ fn append_iterm_part(
         return;
     }
     images.iterm_upload.update(true);
-    if !append_needs_unlocked_copy(
+    if !append_needs_blocking_scope(
         chunk.len(),
         buffered,
         images.iterm_chunked.pending_payload_capacity(),
@@ -197,7 +188,7 @@ fn append_iterm_part(
         images.iterm_chunked.push(chunk, limit);
         return;
     }
-    append_iterm_chunk_unlocked(access, chunk, total, limit);
+    append_iterm_chunk_blocking(access, chunk, limit);
 }
 
 fn place_iterm_image(

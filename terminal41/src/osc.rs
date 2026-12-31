@@ -156,7 +156,7 @@ pub(crate) fn bounded_metadata(
 pub(super) fn handle_osc(
     payload: &[u8],
     terminator: vtepp::OscTerminator,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
     pending: Option<&PendingOscGuard>,
 ) -> crate::dispatch::PendingApplication {
@@ -191,14 +191,9 @@ pub(super) fn handle_osc(
     let permissions = &access.pane().protocol.feature_permissions.clipboard;
     let action = if payload.len() > OFF_LOCK_THRESHOLD {
         let permissions = permissions.clone();
-        let action = access
-            .without_lock(|| parse_osc_with_permissions(command, payload, rest, &permissions));
-        if matches!(action, ParsedOscAction::Clipboard(_))
-            && access.pane().protocol.feature_permissions.clipboard != permissions
-        {
-            return crate::dispatch::PendingApplication::None;
-        }
-        action
+        access.run_blocking_inline(|| {
+            parse_osc_with_permissions(command, payload, rest, &permissions)
+        })
     } else {
         parse_osc_with_permissions(command, payload, rest, permissions)
     };
@@ -614,7 +609,7 @@ fn apply_hyperlink(
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
     terminator: vtepp::OscTerminator,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
 ) {
     use ParsedOscAction::*;

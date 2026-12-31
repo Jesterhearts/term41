@@ -69,7 +69,7 @@ pub(super) fn handle_frame(
     params: FrameTransmitParams,
     payload: &[u8],
     decoded: KittyDecode,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
@@ -160,7 +160,7 @@ pub(super) fn finish_frame(
     params: &FrameTransmitParams,
     id: u32,
     decoded: KittyDecode,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     file_generation: Option<u64>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
@@ -233,7 +233,7 @@ fn prepare_render(
 }
 
 pub(crate) fn commit_rendered_frame(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedKittyFrameRenderOffload,
     pending_output: &mut Vec<u8>,
 ) {
@@ -281,7 +281,7 @@ pub(crate) fn commit_rendered_frame(
 pub(super) fn handle_control(
     reply: &KittyReply,
     params: &AnimationControlParams,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
@@ -308,7 +308,7 @@ pub(super) fn handle_control(
 pub(super) fn handle_composition(
     reply: &KittyReply,
     params: &FrameComposeParams,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) -> Option<Box<OffloadJob>> {

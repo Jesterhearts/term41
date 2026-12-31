@@ -289,7 +289,7 @@ impl SixelRenderOffload {
 }
 
 pub(crate) fn complete_sixel_measure(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedSixelMeasureOffload,
 ) -> Option<Box<OffloadJob>> {
     let raster = completed.raster?;
@@ -298,7 +298,7 @@ pub(crate) fn complete_sixel_measure(
 }
 
 pub(crate) fn complete_sixel_render(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedSixelRenderOffload,
 ) -> Option<Box<OffloadJob>> {
     let CompletedSixelRenderOffload {

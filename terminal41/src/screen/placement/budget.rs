@@ -21,7 +21,7 @@ pub(crate) const MAX_DIRECT_PLACEMENTS_PER_CELL: usize = 16;
 /// Kitty frame edits and sixels share this counter across both screens.
 /// Each admission checks the total against the requesting protocol's limit.
 /// Retained pixels have separate charges so a full store can still redraw.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct RenderBudget(Arc<AtomicUsize>);
 
 impl RenderBudget {

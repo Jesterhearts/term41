@@ -35,9 +35,8 @@ use self::placement::placement_anchor;
 use self::placement::prepare_kitty_placement;
 use self::placement::remove_kitty_physical_placement;
 use self::spatial::SpatialDelete;
-use self::upload::UploadAppendOutcome;
-use self::upload::append_kitty_chunk_unlocked;
-use self::upload::append_needs_unlocked_copy;
+use self::upload::append_kitty_chunk_blocking;
+use self::upload::append_needs_blocking_scope;
 use crate::Screen;
 use crate::TerminalLimits;
 use crate::Viewport;
@@ -223,7 +222,7 @@ impl KittyAutoApprovedOffload {
 
 pub(crate) fn handle_kitty_graphics(
     data: &[u8],
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
     let Some((parsed, payload)) = parse_apc_frame(data, access) else {
@@ -265,19 +264,7 @@ pub(crate) fn handle_kitty_graphics(
     }
 
     if let Some(offload) = prepare_direct_decode_offload(action, reply, c1_mode, access.pane()) {
-        let payload = match packet.payload {
-            Cow::Owned(vec) => vec,
-            Cow::Borrowed(slice) if slice.len() > crate::processing::PARSE_SLICE => {
-                let Some(copied) = access.unlocked_unchanged(
-                    |pane| pane.images.kitty_upload.revision,
-                    || slice.to_vec(),
-                ) else {
-                    return PendingApplication::None;
-                };
-                copied
-            }
-            Cow::Borrowed(slice) => slice.to_vec(),
-        };
+        let payload = packet.payload.into_owned();
         return PendingApplication::Offload(Box::new(OffloadJob::KittyDirectDecode(
             offload.with_payload(payload),
         )));
@@ -297,7 +284,7 @@ pub(crate) fn handle_kitty_graphics(
 }
 
 pub(crate) fn complete_kitty_direct_decode(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: CompletedKittyDirectOffload,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
@@ -320,7 +307,7 @@ pub(crate) fn complete_kitty_direct_decode(
 
 fn parse_apc_frame<'a>(
     data: &'a [u8],
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
 ) -> Option<(KittyPacket, &'a [u8])> {
     let control = data.strip_prefix(b"G")?;
 
@@ -380,7 +367,7 @@ fn dispatch_kitty_command(
     reply: &KittyReply,
     payload: &[u8],
     decoded: KittyDecode,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     c1_mode: C1Mode,
     effects: &mut crate::TerminalEffects,
 ) -> Option<Box<OffloadJob>> {
@@ -629,7 +616,7 @@ pub(crate) fn receiving_kitty_continuation(
 fn assemble_kitty_command<'a>(
     parsed: KittyPacket,
     payload: &'a [u8],
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     c1_mode: C1Mode,
     output: &mut Vec<u8>,
 ) -> Option<AssembledKitty<'a>> {
@@ -685,7 +672,7 @@ fn assemble_kitty_command<'a>(
             payload: Cow::Borrowed(payload),
         });
     }
-    if !append_needs_unlocked_copy(
+    if !append_needs_blocking_scope(
         payload.len(),
         chunks.payload.len(),
         chunks.payload.capacity(),
@@ -697,21 +684,8 @@ fn assemble_kitty_command<'a>(
             .and_then(AssembledKitty::from_packet);
     }
 
-    match append_kitty_chunk_unlocked(access, parsed, payload, total, limit) {
-        UploadAppendOutcome::Complete(command) => command.and_then(AssembledKitty::from_packet),
-        UploadAppendOutcome::Rejected(response) => {
-            send_kitty_response(
-                &response,
-                response.image.image_id,
-                false,
-                "ENOSPC",
-                c1_mode,
-                output,
-            );
-            None
-        }
-        UploadAppendOutcome::Discarded => None,
-    }
+    append_kitty_chunk_blocking(access, parsed, payload, limit)
+        .and_then(AssembledKitty::from_packet)
 }
 
 fn auto_approved_offload(
@@ -729,7 +703,7 @@ fn auto_approved_offload(
 }
 
 pub(crate) fn complete_kitty_auto_approved(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     completed: CompletedKittyAutoApprovedOffload,
     pending_output: &mut Vec<u8>,
 ) -> Option<Box<OffloadJob>> {

@@ -481,6 +481,39 @@ impl HostCommand {
             Self::ApplyKittyFile { .. } | Self::KittyFileDenials { .. }
         )
     }
+
+    /// Whether this command is a pure startup-reconciliation command (no
+    /// caller callbacks, reply channels, PTY input writes, or async offloads)
+    /// that `TerminalThread::spawn` may drain synchronously before starting
+    /// the parser worker task.
+    pub(crate) fn is_pre_start_reconcile_command(&self) -> bool {
+        match self {
+            Self::ResizeGrid { .. }
+            | Self::CellDimensions { .. }
+            | Self::RetryPtySize { .. }
+            | Self::ApplySettings { .. }
+            | Self::SetFeaturePermissions(_)
+            | Self::SetHostResizePermission(_)
+            | Self::SetMonitorPixels(_)
+            | Self::SetViewHidden(_) => true,
+            Self::CycleEmojiCompatibility
+            | Self::UpdateSearch(_)
+            | Self::UpdateSearchBatch(_)
+            | Self::PasteSearch(_)
+            | Self::SyncBarrier(_)
+            | Self::ScrollPage { .. }
+            | Self::ScrollLines(_)
+            | Self::ScrollTo(_)
+            | Self::ResetViewport
+            | Self::EchoKeyboardInput(_)
+            | Self::CommitPaste(_)
+            | Self::LocatorInput { .. }
+            | Self::Selection(_)
+            | Self::OpenGutterPopup(_)
+            | Self::KittyFileDenials { .. }
+            | Self::ApplyKittyFile { .. } => false,
+        }
+    }
 }
 
 /// Push `command` onto `queue`, collapsing any older superseded commands in

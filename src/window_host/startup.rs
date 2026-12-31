@@ -561,7 +561,9 @@ fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_
     assert_eq!(first.scene.images.len(), 1);
     first.commit_if_presented(&tab.route, true);
     fail_terminal_worker(&mut tab, reader);
-    tab.terminal.lock().resize(40, 10);
+    // Simulate a resize epoch requested while the worker can no longer publish
+    // the resized grid.
+    let _ = tab.route.begin_resize_epoch();
 
     let frame = prepare_software_terminal_frame(&saved, &tab);
     let mut launch_presented = false;

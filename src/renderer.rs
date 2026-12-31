@@ -99,17 +99,18 @@ pub(crate) mod test_support {
         pane: &mut PaneSession,
         reader: pty_pipe41::PtyReader,
     ) {
-        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut pane.terminal.lock());
+        let (mut terminal, input_mirror_publisher) = pane.terminal.take_for_worker();
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let (finished, failure) = mpsc::channel();
         let publication_attempted = AtomicBool::new(false);
         pane.terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "failed-render-test-worker".into(),
-                terminal: pane.terminal.raw_arc().clone(),
+                terminal,
                 pty_reader: reader,
                 pty_resize: None,
                 snapshot_publisher: publisher,
-                input_mirror_publisher: pane.terminal.publisher(),
+                input_mirror_publisher,
                 snapshot_ready: Box::new(move || {
                     // The worker calls this again to report its failure.
                     assert!(

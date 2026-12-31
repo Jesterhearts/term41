@@ -181,7 +181,7 @@ fn hook_payload_limit(
 
 pub(crate) fn dispatch_hook(
     hook: HookState,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     use crate::snapshot_dirty::ProtocolBaseline;

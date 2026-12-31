@@ -477,7 +477,6 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use clip41::Clipboard;
-    use parking_lot::Mutex;
 
     use super::super::osc52::INLINE_REPLY_TEXT_BYTES;
     use super::super::osc52::MAX_REPLY_TEXT_BYTES;
@@ -532,15 +531,14 @@ mod tests {
     }
 
     #[test]
-    fn shared_parser_stages_large_osc52_text_before_encoding() {
-        let term = clipboard_test_term(PermissionPolicy::Allow);
+    fn worker_parser_stages_large_osc52_text_before_encoding() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
         let text = "snapshot".repeat(INLINE_REPLY_TEXT_BYTES) + "!";
         term.pane.clipboard.set(ClipboardKind::Clipboard, &text);
-        let terminal = Mutex::new(term.inner);
         let query = b"\x1b G\x9d52;c;?\x9c";
         let input = [query.as_slice(), b"\x1b[5n"].concat();
         let (consumed, mut effects) = crate::TerminalProcessor::new().process(
-            crate::processing::TerminalAccess::Shared(&mut terminal.lock()),
+            crate::processing::TerminalAccess::Worker(&mut term.inner),
             &input,
             None,
         );
@@ -549,11 +547,7 @@ mod tests {
         assert_eq!(effects.clipboard_replies.len(), 1);
         assert!(effects.clipboard_replies[0].needs_encoding());
 
-        terminal
-            .lock()
-            .pane
-            .clipboard
-            .set(ClipboardKind::Clipboard, "new");
+        term.pane.clipboard.set(ClipboardKind::Clipboard, "new");
         effects.encode_clipboard_replies();
         assert!(effects.clipboard_replies.is_empty());
         let encoded = effects

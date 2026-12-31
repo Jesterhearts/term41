@@ -4729,9 +4729,8 @@ mod tests {
         recorder
             .start(prepared, move |result| finished.send(result).unwrap())
             .unwrap();
-        let terminal = endpoint.terminal.raw_arc().clone();
-        let input_mirror_publisher = endpoint.terminal.publisher();
-        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal.lock());
+        let (mut terminal, input_mirror_publisher) = endpoint.terminal.take_for_worker();
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 

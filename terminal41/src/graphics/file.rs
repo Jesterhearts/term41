@@ -56,12 +56,12 @@ use crate::snapshot_dirty::DirtyHint;
 use crate::snapshot_dirty::ProtocolBaseline;
 
 pub(crate) fn apply_kitty_file_with_access(
-    mut access: TerminalAccess<'_, '_>,
+    mut access: TerminalAccess<'_>,
     file: PreparedKittyFile,
 ) -> TerminalEffects {
     let (mut effects, frame_offload) = start_kitty_file_with_access(&mut access, file);
     if let Some(frame_offload) = frame_offload {
-        let completed = access.without_lock(|| frame_offload.run());
+        let completed = frame_offload.run();
         let frame_effects = finish_kitty_file_frame(&mut access, completed);
         effects
             .host_bytes
@@ -74,7 +74,7 @@ pub(crate) fn apply_kitty_file_with_access(
 }
 
 pub(crate) fn start_kitty_file_with_access(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     file: PreparedKittyFile,
 ) -> (TerminalEffects, Option<animation::KittyFrameRenderOffload>) {
     if file.denied {
@@ -100,7 +100,7 @@ pub(crate) fn start_kitty_file_with_access(
 }
 
 pub(crate) fn finish_kitty_file_frame(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     completed: animation::CompletedKittyFrameRenderOffload,
 ) -> TerminalEffects {
     let (pane_before, view_before, baseline) = {
@@ -688,7 +688,7 @@ pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> KittyDeco
 }
 
 pub(super) fn apply_decoded_kitty_file(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     request: KittyFileRequest,
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,
@@ -706,7 +706,7 @@ pub(super) fn apply_decoded_kitty_file(
 }
 
 fn apply_decoded_kitty_file_request(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     request: KittyFileRequest,
     decoded: KittyDecode,
     pending_output: &mut Vec<u8>,

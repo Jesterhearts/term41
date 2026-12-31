@@ -276,7 +276,7 @@ fn apply_esc_forward_index(
 }
 
 pub(crate) fn apply_esc(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     intermediates: &[u8],
     byte: u8,
     effects: &mut TerminalEffects,

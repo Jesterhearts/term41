@@ -625,8 +625,8 @@ mod tests {
         host: &WindowHost,
         tab: ViewId,
     ) -> CommandEditorContext {
-        let terminal = host.input.endpoints[&tab].terminal.lock();
-        crate::window_host::command_editor::command_editor_view_context(&terminal)
+        let mirror = host.input.endpoints[&tab].input_mirror();
+        crate::window_host::command_editor::command_editor_view_context_from_mirror(&mirror)
             .unwrap_or_default()
     }
 

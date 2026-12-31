@@ -202,7 +202,7 @@ pub(super) fn apply_vt52_action(
 
 pub(super) fn apply_osc_action(
     action: OscAction<'_>,
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut crate::processing::TerminalAccess<'_>,
     effects: &mut TerminalEffects,
     pending: Option<&crate::osc::PendingOscGuard>,
 ) -> PendingApplication {

@@ -755,4 +755,106 @@ mod tests {
         assert!(window.input.endpoints.is_empty());
         assert!(window.session.should_exit);
     }
+
+    #[test]
+    fn install_new_tab_reconciles_pre_start_grid_synchronously_before_first_output() {
+        let (mut window, _) = headless_host();
+        let first = ViewId(1);
+        let second = ViewId(2);
+        let (t1, _r1) = test_tab_pty(first, "exec cat");
+        window.install_test_tabs(vec![t1]);
+
+        let launch_epoch = window.session.window_resize_epoch;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let guard = SessionSpawnGuard::new(deadline);
+        let session = session::spawn_session_before(
+            session::SessionRequest {
+                id: second,
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Some(pty_pipe41::LaunchCommand::Argv(
+                    // Emit cursor positioning past column 80 immediately; on
+                    // the stale 80-col launch grid this would clamp to col 80
+                    // and wrap, whereas on the reconciled 100x30 grid it lands
+                    // at 0-based col 84 on row 0.
+                    ["/bin/sh", "-c", "printf '\\033[1;85HMARKER'; exec cat"]
+                        .map(std::ffi::OsString::from)
+                        .into(),
+                )),
+                environment: None,
+                umask: None,
+                window_sync_epoch: Some(launch_epoch),
+            },
+            &window.session.config,
+            &window.session.font_system,
+            window.session.host_wake.clone(),
+            window.render.event_proxy.event_sender(),
+            &guard.spawn,
+            deadline,
+        )
+        .expect("spawn session");
+        assert!(!session.pane.terminal_worker.is_started());
+
+        // Resize the window while the new tab is still launching.
+        let layout = crate::window_host::geometry::LayoutMetrics {
+            tab_count: 2,
+            ..window.layout_metrics()
+        };
+        let resized_pixels = layout.grid_pixels((100, 30));
+        window.metrics.window_size = resized_pixels;
+        window.notify_window_grid_changed();
+
+        let focus_request = window.begin_tab_focus();
+        window.install_new_tab(
+            session,
+            focus_request,
+            TabLaunchTarget::NewTab(NewTabPlacement::End),
+        );
+
+        let pane = &window.input.endpoints[&second];
+        // Pre-start commands drained synchronously inside start(), so no async
+        // resize epoch blocks frame 1 and InputMirror + TermSnapshot already
+        // reflect the reconciled 100x30 grid.
+        assert_eq!(pane.pending_grid_resize_epoch, None);
+        assert_eq!(pane.synced_grid, Some((100, 30)));
+        assert!(
+            !pane
+                .route
+                .has_pending_resize(pane.input_mirror().host_resize_epoch)
+        );
+        assert_eq!(
+            (
+                pane.input_mirror().viewport_cols,
+                pane.input_mirror().total_rows
+            ),
+            (100, 30)
+        );
+        {
+            let mut output = pane.snapshot_output.lock();
+            output.update();
+            let snapshot = output.read();
+            assert_eq!((snapshot.viewport_cols, snapshot.viewport_rows), (100, 30));
+        }
+
+        // The first PTY output must parse against the reconciled 100x30 grid.
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut output = pane.snapshot_output.lock();
+            output.update();
+            let snapshot = output.read();
+            let marker_at_col_84 = snapshot.viewport_cols == 100
+                && snapshot.rows[0].cells.len() >= 90
+                && snapshot.rows[0].cells[84..90].concat() == "MARKER";
+            if marker_at_col_84 {
+                break;
+            }
+            drop(output);
+            assert!(
+                Instant::now() < wait_deadline,
+                "worker did not parse initial output at reconciled 100x30 grid"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }

@@ -905,9 +905,9 @@ fn test_pty_with_options(
     )
     .unwrap();
     let (_, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
-    let mut pane = PaneSession::new(
+    let mut pane = PaneSession::new_for_test(
         id,
-        Arc::new(terminal.into()),
+        terminal,
         Arc::new(snapshot_output.into()),
         worker,
         pty,
@@ -932,7 +932,8 @@ pub(crate) fn test_running_pty(
 
     let worker = Arc::new(terminal41::TerminalThread::new());
     let (mut pane, reader) = test_pty_with_worker(id, terminal, script, worker.clone());
-    let (publisher, snapshots) = terminal41::terminal_snapshot_buffer(&mut pane.terminal.lock());
+    let (mut terminal, input_mirror_publisher) = pane.terminal.take_for_worker();
+    let (publisher, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal);
     pane.snapshot_output = Arc::new(snapshots.into());
     let output = pane.recorder.clone();
     let finish = pane.recorder.clone();
@@ -940,11 +941,11 @@ pub(crate) fn test_running_pty(
     worker
         .spawn(terminal41::TerminalTaskSpec {
             name: format!("test-terminal-{}", id.0),
-            terminal: pane.terminal.raw_arc().clone(),
+            terminal,
             pty_reader: reader,
             pty_resize: Some(pane.pty.resize_handle()),
             snapshot_publisher: publisher,
-            input_mirror_publisher: pane.terminal.publisher(),
+            input_mirror_publisher,
             snapshot_ready: Box::new(|| {}),
             tee_read: Box::new(move |bytes| output.write_chunk(bytes)),
             deliver_effects: Box::new(|_| {}),

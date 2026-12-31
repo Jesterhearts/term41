@@ -84,7 +84,7 @@ fn can_pace_scroll(
 
 pub(crate) struct TaskIo<'a> {
     pub name: &'a str,
-    pub terminal: Arc<Mutex<Terminal>>,
+    pub terminal: Terminal,
     pub pty_reader: PtyReader,
     pub pty_resize: Option<PtyResize>,
     pub snapshot_publisher: TermSnapshotPublisher,
@@ -210,18 +210,38 @@ fn spawn_pending_parser_offload(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_terminal_task(
-    mut io: TaskIo<'_>,
+    io: &mut TaskIo<'_>,
+    control: TaskControl<'_>,
+) {
+    run_terminal_task_with_clock(io, control, TerminalEffects::default(), Instant::now).await;
+}
+
+pub(crate) async fn run_terminal_task_with_initial_effects(
+    io: &mut TaskIo<'_>,
+    control: TaskControl<'_>,
+    initial_effects: TerminalEffects,
+) {
+    run_terminal_task_with_clock(io, control, initial_effects, Instant::now).await;
+}
+
+async fn run_terminal_task_with_clock(
+    io: &mut TaskIo<'_>,
     mut control: TaskControl<'_>,
+    initial_effects: TerminalEffects,
+    expiry_now: impl Fn() -> Instant,
 ) {
     let started = Instant::now();
     io.pty_reader.begin_exit_drain_window(started);
     io.terminal
-        .lock()
         .pane
         .pending_clipboard_read
         .set_task_wake(control.wake.clone());
     let mut state = TaskLoopState::new(started);
+    if !control.stop.load(Ordering::Acquire) {
+        deliver_batch(io, initial_effects);
+    }
     let mut completed_offload: Option<CompletedInFlightOffload> = None;
     while !control.stop.load(Ordering::Acquire) {
         let now = Instant::now();
@@ -233,17 +253,17 @@ pub(crate) async fn run_terminal_task(
             advance_output_prefix(&mut control, &mut io.pty_reader, state.exit_drain_cutoff);
             let mut batch = match completed.origin {
                 OffloadOrigin::Parser => {
-                    commit_completed_offload(&mut state, &mut io, &control, completed.completed)
+                    commit_completed_offload(&mut state, io, &control, completed.completed)
                 }
                 OffloadOrigin::HostKittyFile { slot } => {
                     state.parse_pty_before_kitty_file = true;
-                    commit_completed_host_kitty_file(&io, completed.completed, slot)
+                    commit_completed_host_kitty_file(io, completed.completed, slot)
                 }
             };
             spawn_pending_parser_offload(&mut state, control.stop);
             let drain = drain_host_commands(
                 &mut state,
-                &io,
+                io,
                 &control,
                 now + TERMINAL_BATCH_TIME_BUDGET,
                 &mut batch.effects,
@@ -259,7 +279,7 @@ pub(crate) async fn run_terminal_task(
             let mut batch = BatchOutcome::default();
             let drain = drain_host_commands(
                 &mut state,
-                &io,
+                io,
                 &control,
                 now + TERMINAL_BATCH_TIME_BUDGET,
                 &mut batch.effects,
@@ -267,14 +287,14 @@ pub(crate) async fn run_terminal_task(
             apply_host_command_drain(&mut batch, drain);
             batch
         } else {
-            process_batch(&mut state, &mut io, &mut control, now)
+            process_batch(&mut state, io, &mut control, now)
         };
         if control.stop.load(Ordering::Acquire) {
             break;
         }
         spawn_pending_parser_offload(&mut state, control.stop);
         let (wake_deadline, search_pending) =
-            publish_and_drain_host(&mut state, &mut io, &mut batch);
+            publish_and_drain_host(&mut state, io, &mut batch, expiry_now());
         (io.snapshot_ready)();
         if let Some(end) = batch.drained
             && let Some(notify) = control.output_drained.take()
@@ -299,7 +319,7 @@ pub(crate) async fn run_terminal_task(
         // Save buffered bytes for a closed tab. Leave the callback available
         // for recovery if the consumer panics.
         io.pty_reader
-            .drain_buffered_async(control.wake, io.tee_read)
+            .drain_buffered_async(control.wake, &*io.tee_read)
             .await;
     }
     if let Some(notify) = control.output_drained.take() {
@@ -332,22 +352,20 @@ fn commit_completed_offload(
 ) -> BatchOutcome {
     let pace_scroll = should_pace_scroll(state, &mut io.pty_reader, control);
     let mut batch = BatchOutcome::default();
-    let mut terminal = io.terminal.lock();
-    let before = terminal.pane.scroll_generation();
+    let before = io.terminal.pane.scroll_generation();
     state.processor.complete_offload(
-        TerminalAccess::Shared(&mut terminal),
+        TerminalAccess::Worker(&mut io.terminal),
         completed,
         &mut batch.effects,
     );
-    batch.pace_scroll = pace_scroll && terminal.pane.pace_scroll_since(before);
+    batch.pace_scroll = pace_scroll && io.terminal.pane.pace_scroll_since(before);
     apply_pty_text_area_resize(
-        &mut terminal,
+        &mut io.terminal,
         io.pty_resize.as_ref(),
         io.name,
         &mut batch.effects,
     );
-    io.input_mirror_publisher.publish(&terminal);
-    parking_lot::MutexGuard::unlock_fair(terminal);
+    io.input_mirror_publisher.publish(&io.terminal);
     // Resume parsing remaining buffered bytes, new PTY output, or EOF once
     // this offload finishes (sleeping a frame first if placement scrolled).
     batch.hit_budget = !state.processor.has_pending_offload();
@@ -355,7 +373,7 @@ fn commit_completed_offload(
 }
 
 fn commit_completed_host_kitty_file(
-    io: &TaskIo<'_>,
+    io: &mut TaskIo<'_>,
     completed: crate::offload::CompletedOffload,
     slot: Option<HostCommandSlot>,
 ) -> BatchOutcome {
@@ -363,25 +381,22 @@ fn commit_completed_host_kitty_file(
         unreachable!("host Kitty file offload can only run KittyFrameRender");
     };
     let mut batch = BatchOutcome::default();
-    {
-        let mut terminal = io.terminal.lock();
-        let mut file_effects = crate::graphics::finish_kitty_file_frame(
-            &mut TerminalAccess::Exclusive(&mut terminal),
-            frame,
-        );
-        let reply_bytes = std::mem::take(&mut file_effects.host_bytes);
-        terminal.append_pty_replies(&mut batch.effects, reply_bytes);
-        batch
-            .effects
-            .extend_in_pty_order(file_effects, &mut terminal.pane.pending_clipboard_read);
-        let mut report_effects = TerminalEffects::default();
-        drain_host_reports(&mut terminal.pane, &mut report_effects);
-        batch
-            .effects
-            .extend_in_pty_order(report_effects, &mut terminal.pane.pending_clipboard_read);
-        io.input_mirror_publisher.publish(&terminal);
-        parking_lot::MutexGuard::unlock_fair(terminal);
-    }
+    let mut file_effects = crate::graphics::finish_kitty_file_frame(
+        &mut TerminalAccess::Exclusive(&mut io.terminal),
+        frame,
+    );
+    let reply_bytes = std::mem::take(&mut file_effects.host_bytes);
+    io.terminal
+        .append_pty_replies(&mut batch.effects, reply_bytes);
+    batch
+        .effects
+        .extend_in_pty_order(file_effects, &mut io.terminal.pane.pending_clipboard_read);
+    let mut report_effects = TerminalEffects::default();
+    drain_host_reports(&mut io.terminal.pane, &mut report_effects);
+    batch
+        .effects
+        .extend_in_pty_order(report_effects, &mut io.terminal.pane.pending_clipboard_read);
+    io.input_mirror_publisher.publish(&io.terminal);
     drop(slot);
     batch.hit_budget = true;
     batch
@@ -480,7 +495,7 @@ fn pop_host_command(
 
 fn drain_host_commands(
     state: &mut TaskLoopState,
-    io: &TaskIo<'_>,
+    io: &mut TaskIo<'_>,
     control: &TaskControl<'_>,
     deadline: Instant,
     effects: &mut TerminalEffects,
@@ -508,22 +523,17 @@ fn drain_host_commands(
             PopHostCommand::Command(command) => command,
         };
         executed += 1;
-        let outcome = {
-            let mut terminal = io.terminal.lock();
-            let outcome = execute_host_command(
-                &mut terminal,
-                io.pty_resize.as_ref(),
-                io.name,
-                command,
-                effects,
-            );
-            let mut report_effects = TerminalEffects::default();
-            drain_host_reports(&mut terminal.pane, &mut report_effects);
-            effects.extend_in_pty_order(report_effects, &mut terminal.pane.pending_clipboard_read);
-            io.input_mirror_publisher.publish(&terminal);
-            parking_lot::MutexGuard::unlock_fair(terminal);
-            outcome
-        };
+        let outcome = execute_host_command(
+            &mut io.terminal,
+            io.pty_resize.as_ref(),
+            io.name,
+            command,
+            effects,
+        );
+        let mut report_effects = TerminalEffects::default();
+        drain_host_reports(&mut io.terminal.pane, &mut report_effects);
+        effects.extend_in_pty_order(report_effects, &mut io.terminal.pane.pending_clipboard_read);
+        io.input_mirror_publisher.publish(&io.terminal);
         if let Some(reply) = outcome.reply {
             reply.deliver();
         }
@@ -653,17 +663,16 @@ fn process_batch(
         }
         // Animate small scrolls, then catch up until the stream runs dry.
         budget.pace_scroll = should_pace_scroll(state, &mut io.pty_reader, control);
-        let mut terminal = io.terminal.lock();
-        let before = terminal.pane.scroll_generation();
+        let before = io.terminal.pane.scroll_generation();
         state.offset += state.processor.process_into(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut io.terminal),
             &state.buf[state.offset..state.read.min(state.offset + PARSE_SLICE)],
             Some(&mut budget),
             &mut batch.effects,
         );
-        batch.pace_scroll = budget.pace_scroll && terminal.pane.pace_scroll_since(before);
+        batch.pace_scroll = budget.pace_scroll && io.terminal.pane.pace_scroll_since(before);
         apply_pty_text_area_resize(
-            &mut terminal,
+            &mut io.terminal,
             io.pty_resize.as_ref(),
             io.name,
             &mut batch.effects,
@@ -671,8 +680,7 @@ fn process_batch(
         // Publish input state after each slice so wait-free key and mouse
         // readers see mode and prompt changes without waiting for the batch
         // and before any batch effects wake the window thread.
-        io.input_mirror_publisher.publish(&terminal);
-        parking_lot::MutexGuard::unlock_fair(terminal);
+        io.input_mirror_publisher.publish(&io.terminal);
         // Encoding can take most of a batch. Deliver these replies before
         // collecting more clipboard text.
         if state.processor.has_pending_offload() {
@@ -762,37 +770,34 @@ fn publish_and_drain_host(
     state: &mut TaskLoopState,
     io: &mut TaskIo<'_>,
     batch: &mut BatchOutcome,
+    expiry_now: Instant,
 ) -> (Option<Instant>, bool) {
     if batch.drained.is_some() {
-        let mut terminal = io.terminal.lock();
         let effects = state
             .processor
-            .finish_input_with_access(TerminalAccess::Shared(&mut terminal));
+            .finish_input_with_access(TerminalAccess::Worker(&mut io.terminal));
         batch
             .effects
-            .extend_in_pty_order(effects, &mut terminal.pane.pending_clipboard_read);
+            .extend_in_pty_order(effects, &mut io.terminal.pane.pending_clipboard_read);
         apply_pty_text_area_resize(
-            &mut terminal,
+            &mut io.terminal,
             io.pty_resize.as_ref(),
             io.name,
             &mut batch.effects,
         );
-        io.input_mirror_publisher.publish(&terminal);
+        io.input_mirror_publisher.publish(&io.terminal);
     }
     deliver_batch(io, std::mem::take(&mut batch.effects));
     let mut host_effects = TerminalEffects::default();
-    let deadline_and_search = {
-        let mut terminal = io.terminal.lock();
-        terminal.pane.flush_palette_rows();
-        publish_terminal_snapshot_at(&mut terminal, &mut io.snapshot_publisher, Instant::now());
-        // Host changes can wake the task without any new PTY output.
-        drain_host_reports(&mut terminal.pane, &mut host_effects);
-        let deadline = next_wake_deadline(&mut state.processor, &mut terminal, Instant::now());
-        io.input_mirror_publisher.publish(&terminal);
-        (deadline, terminal.search().scan_pending())
-    };
+    io.terminal.pane.flush_palette_rows();
+    publish_terminal_snapshot_at(&mut io.terminal, &mut io.snapshot_publisher, Instant::now());
+    // Host changes can wake the task without any new PTY output.
+    drain_host_reports(&mut io.terminal.pane, &mut host_effects);
+    let deadline = next_wake_deadline(&mut state.processor, &mut io.terminal, expiry_now);
+    io.input_mirror_publisher.publish(&io.terminal);
+    let search_pending = io.terminal.search().scan_pending();
     deliver_batch(io, host_effects);
-    deadline_and_search
+    (deadline, search_pending)
 }
 
 fn deliver_batch(
@@ -994,7 +999,7 @@ mod tests {
         let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
         let io = super::TaskIo {
             name: "test",
-            terminal: Arc::new(Mutex::new(terminal)),
+            terminal,
             pty_reader,
             pty_resize: None,
             snapshot_publisher,
@@ -1015,7 +1020,7 @@ mod tests {
         let (input_mirror_publisher, _) = crate::input_mirror_channel(&terminal);
         let spec = crate::TerminalTaskSpec {
             name: name.into(),
-            terminal: Arc::new(Mutex::new(terminal)),
+            terminal,
             pty_reader,
             pty_resize: None,
             snapshot_publisher,
@@ -1029,16 +1034,16 @@ mod tests {
     }
 
     fn run_task(
-        io: super::TaskIo<'_>,
+        mut io: super::TaskIo<'_>,
         stop: &Arc<AtomicBool>,
         mut output_drained: Option<Box<dyn FnOnce(crate::TerminalOutputEnd) + Send>>,
-    ) {
+    ) -> crate::Terminal {
         let host_commands_pending = AtomicBool::new(false);
         let host_commands = Mutex::default();
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &Arc::default(),
                     stop,
@@ -1049,6 +1054,7 @@ mod tests {
                     host_commands: &host_commands,
                 },
             ));
+        io.terminal
     }
 
     #[cfg(unix)]
@@ -1208,7 +1214,7 @@ mod tests {
                 );
                 for slice in input.as_bytes().chunks(super::PARSE_SLICE) {
                     let (consumed, _) =
-                        processor.process(TerminalAccess::Shared(&mut term.lock()), slice, None);
+                        processor.process(TerminalAccess::Worker(&mut term.lock()), slice, None);
                     assert_eq!(consumed, slice.len());
                 }
                 assert_eq!(
@@ -1344,18 +1350,19 @@ mod tests {
                 let mut drained = None;
                 let host_commands_pending = AtomicBool::new(false);
                 let host_commands = Mutex::default();
+                let mut io = super::TaskIo {
+                    name: "test",
+                    terminal,
+                    pty_reader: reader,
+                    pty_resize: None,
+                    snapshot_publisher: publisher,
+                    input_mirror_publisher,
+                    snapshot_ready: &|| {},
+                    tee_read: Box::new(|_| {}),
+                    deliver_effects: Box::new(deliver),
+                };
                 let mut task = pin!(super::run_terminal_task(
-                    super::TaskIo {
-                        name: "test",
-                        terminal: Arc::new(Mutex::new(terminal)),
-                        pty_reader: reader,
-                        pty_resize: None,
-                        snapshot_publisher: publisher,
-                        input_mirror_publisher,
-                        snapshot_ready: &|| {},
-                        tee_read: Box::new(|_| {}),
-                        deliver_effects: Box::new(deliver),
-                    },
+                    &mut io,
                     super::TaskControl {
                         wake: &wake,
                         stop: &stop,
@@ -1421,7 +1428,7 @@ mod tests {
         while offset < data.len() || processor.has_pending_work() {
             let mut budget = BatchBudget::new(start + Duration::from_secs(1), 1024, false);
             let (consumed, _) = processor.process(
-                TerminalAccess::Shared(&mut terminal.lock()),
+                TerminalAccess::Worker(&mut terminal.lock()),
                 &data[offset..],
                 Some(&mut budget),
             );
@@ -1579,7 +1586,7 @@ mod tests {
         };
         let io = super::TaskIo {
             name: "test",
-            terminal: Arc::new(Mutex::new(terminal)),
+            terminal,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher: publisher,
@@ -1647,7 +1654,7 @@ mod tests {
             start + Duration::from_secs(5),
         );
         assert!(!batch.pace_scroll);
-        super::publish_and_drain_host(&mut state, &mut io, &mut batch);
+        super::publish_and_drain_host(&mut state, &mut io, &mut batch, Instant::now());
         output.update();
         assert_eq!(output.read().rows[1].cells[0], "Z");
     }
@@ -1688,14 +1695,14 @@ mod tests {
         assert!(batch.hit_budget);
         assert!(state.processor.has_pending_work());
         assert_eq!(
-            io.terminal.lock().pane.active.grid.rows[0].cells[..4],
+            io.terminal.pane.active.grid.rows[0].cells[..4],
             ["x", " ", " ", " "]
         );
 
         super::process_batch(&mut state, &mut io, &mut control, Instant::now());
         assert!(!state.processor.has_pending_work());
         assert_eq!(
-            io.terminal.lock().pane.active.grid.rows[0].cells[..4],
+            io.terminal.pane.active.grid.rows[0].cells[..4],
             ["x", "x", "x", "Z"]
         );
     }
@@ -2001,7 +2008,7 @@ mod tests {
             batch = super::process_batch(&mut state, &mut io, &mut control, cutoff);
         }
         assert_eq!(batch.drained, Some(PtyOutputEnd::DrainTimeout));
-        super::publish_and_drain_host(&mut state, &mut io, &mut batch);
+        super::publish_and_drain_host(&mut state, &mut io, &mut batch, Instant::now());
         output.update();
         assert!(
             output
@@ -2165,7 +2172,7 @@ mod tests {
         let stop_on_ready = stop.clone();
         let io = super::TaskIo {
             name: "test",
-            terminal: Arc::new(Mutex::new(terminal)),
+            terminal,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher,
@@ -2210,7 +2217,7 @@ mod tests {
         let mirror_in_effects = input_mirror_reader.clone();
         let io = super::TaskIo {
             name: "test",
-            terminal: Arc::new(Mutex::new(terminal)),
+            terminal,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher,
@@ -2246,7 +2253,6 @@ mod tests {
         let terminal = TestTerm::new_80x24().inner;
         let reader = reader_with_ended_output(input.as_bytes(), pty_pipe41::PtyOutputEnd::Eof);
         let (mut io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
         let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured = replies.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2254,7 +2260,7 @@ mod tests {
         io.deliver_effects = Box::new(move |effects| {
             captured.lock().extend_from_slice(&effects.host_bytes);
         });
-        run_task(
+        let terminal = run_task(
             io,
             &stop,
             Some(Box::new(move |_| {
@@ -2263,7 +2269,7 @@ mod tests {
         );
 
         assert_eq!(
-            shared.lock().kitty_images().get(7).unwrap().frames[0].pixels,
+            terminal.kitty_images().get(7).unwrap().frames[0].pixels,
             pixels
         );
         assert_eq!(*replies.lock(), b"\x1b[0n\x1b_Gi=7;OK\x1b\\\x1b[1;1R");
@@ -2299,7 +2305,6 @@ mod tests {
         let terminal = TestTerm::new_80x24().inner;
         let reader = reader_with_ended_output(input.as_bytes(), pty_pipe41::PtyOutputEnd::Eof);
         let (mut io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
         let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured = replies.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2307,7 +2312,7 @@ mod tests {
         io.deliver_effects = Box::new(move |effects| {
             captured.lock().extend_from_slice(&effects.host_bytes);
         });
-        run_task(
+        let terminal = run_task(
             io,
             &stop,
             Some(Box::new(move |_| {
@@ -2315,9 +2320,8 @@ mod tests {
             })),
         );
 
-        let guard = shared.lock();
-        assert_eq!(guard.active().images.len(), 2);
-        let animated = guard.kitty_images().get(11).unwrap();
+        assert_eq!(terminal.active().images.len(), 2);
+        let animated = terminal.kitty_images().get(11).unwrap();
         assert_eq!(animated.frames[0].pixels, [1, 2, 3, 255]);
         assert_eq!(
             *replies.lock(),
@@ -2393,7 +2397,6 @@ mod tests {
             ready_counter.fetch_add(1, Ordering::AcqRel);
         };
         let (mut io, mut output) = test_task_io(terminal, reader, &on_ready);
-        let shared = io.terminal.clone();
         let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured_replies = replies.clone();
         io.deliver_effects = Box::new(move |effects| {
@@ -2409,9 +2412,9 @@ mod tests {
             let mut prefix = None;
             let mut drained = None;
             let host_commands_pending = AtomicBool::new(false);
-            let host_commands = Mutex::default();
+            let host_commands = Mutex::new(VecDeque::new());
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -2431,14 +2434,16 @@ mod tests {
                     .is_pending()
             );
             let before_wake = ready_count.load(Ordering::Acquire);
-            assert!(shared.lock().kitty_images().get(3).is_none());
 
-            // Simulate a host-side change (search open + host reply) and wake
-            // the task while the offload is still queued.
+            // Queue host-side work (search open + host reply) and wake the task
+            // while the offload is still queued.
             {
-                let mut guard = shared.lock();
-                guard.update_search(crate::view::SearchAction::Open);
-                guard.queue_host_reply(b"host-reply").unwrap();
+                let mut queue = host_commands.lock();
+                queue.push_back(crate::HostCommand::UpdateSearch(
+                    crate::OwnedSearchAction::Open,
+                ));
+                queue.push_back(crate::HostCommand::SetViewHidden(true));
+                host_commands_pending.store(true, Ordering::Release);
             }
             wake.notify_one();
             assert!(
@@ -2449,8 +2454,6 @@ mod tests {
             assert!(ready_count.load(Ordering::Acquire) > before_wake);
             output.update();
             assert!(output.read().search_active);
-            assert_eq!(&*replies.lock(), b"host-reply");
-            assert!(shared.lock().kitty_images().get(3).is_none());
 
             // Now stop the task while the offload is still queued; it must
             // cancel the queued job and exit without waiting for the blocker.
@@ -2465,7 +2468,8 @@ mod tests {
         runtime.block_on(blocker).unwrap();
         // Because the queued offload was aborted on stop, it must not have
         // committed the image after shutdown.
-        assert!(shared.lock().kitty_images().get(3).is_none());
+        assert!(io.terminal.kitty_images().get(3).is_none());
+        assert!(replies.lock().is_empty());
     }
 
     #[test]
@@ -2501,12 +2505,12 @@ mod tests {
         seed.process_bytes(&mut terminal, seed_seq.as_bytes());
         assert_eq!(terminal.pane.images.render_budget.used(), 0);
 
+        let budget = terminal.pane.images.render_budget.clone();
         let reader = reader_with_ended_output(
             b"\x1b_Ga=c,i=21,r=1,c=2,w=4,h=4\x1b\\",
             pty_pipe41::PtyOutputEnd::Eof,
         );
-        let (io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
+        let (mut io, _output) = test_task_io(terminal, reader, &|| {});
 
         runtime.block_on(async {
             let wake = Arc::new(tokio::sync::Notify::new());
@@ -2517,7 +2521,7 @@ mod tests {
             let host_commands_pending = AtomicBool::new(false);
             let host_commands = Mutex::default();
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -2534,7 +2538,7 @@ mod tests {
                     .await
                     .is_pending()
             );
-            assert_eq!(shared.lock().pane.images.render_budget.used(), 64);
+            assert_eq!(budget.used(), 64);
 
             // Stop while the blocking thread is STILL occupied; Drop must
             // release the queued job's RenderCharge before the blocker exits.
@@ -2543,7 +2547,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), task.as_mut())
                 .await
                 .expect("task should exit promptly on stop");
-            assert_eq!(shared.lock().pane.images.render_budget.used(), 0);
+            assert_eq!(budget.used(), 0);
         });
 
         let _ = release_tx.send(());
@@ -2579,8 +2583,16 @@ mod tests {
 
         let input = b"\x1b]1337;File=:YQ==\x07";
         let reader = reader_with_ended_output(input, pty_pipe41::PtyOutputEnd::Eof);
+        // Drive payload expiry with a controlled clock so expiry is guaranteed
+        // not to happen on the first poll, to happen on the second poll while
+        // the standalone File decode is blocked, and not to happen after the
+        // blocking pool is released.
+        let base_now = Instant::now();
+        let multipart_deadline = base_now + Duration::from_secs(300);
+        terminal.pane.images.iterm_upload.deadline = Some(multipart_deadline);
+        let revision_before = terminal.pane.images.iterm_upload.revision;
+        let expiry_clock = Arc::new(Mutex::new(base_now));
         let (mut io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
         let downloads = Arc::new(Mutex::new(Vec::new()));
         let captured = downloads.clone();
         io.deliver_effects = Box::new(move |effects| {
@@ -2595,8 +2607,9 @@ mod tests {
             let mut drained = None;
             let host_commands_pending = AtomicBool::new(false);
             let host_commands = Mutex::default();
-            let mut task = pin!(super::run_terminal_task(
-                io,
+            let clock = Arc::clone(&expiry_clock);
+            let mut task = pin!(super::run_terminal_task_with_clock(
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -2606,23 +2619,23 @@ mod tests {
                     host_commands_pending: &host_commands_pending,
                     host_commands: &host_commands,
                 },
+                crate::TerminalEffects::default(),
+                move || *clock.lock(),
             ));
 
-            // First poll parses the standalone File OSC and queues the offload.
+            // First poll parses the standalone File OSC and queues the offload
+            // while expiry_clock is still before multipart_deadline.
             assert!(
                 poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
+            assert!(downloads.lock().is_empty());
 
-            // Now expire the unrelated multipart upload while the standalone
-            // File decode is queued, and queue an output-prefix request.
-            let revision_before = {
-                let mut guard = shared.lock();
-                guard.pane.images.iterm_upload.deadline =
-                    Some(Instant::now() - Duration::from_secs(1));
-                guard.pane.images.iterm_upload.revision
-            };
+            // Advance the controlled clock past multipart_deadline while the
+            // standalone File decode is still blocked on the pool, queue an
+            // output-prefix request, and poll once so both run before release.
+            *expiry_clock.lock() = multipart_deadline + Duration::from_secs(1);
             let (prefix_tx, prefix_rx) = mpsc::channel();
             output_prefix
                 .lock()
@@ -2639,11 +2652,13 @@ mod tests {
                     .is_pending()
             );
             assert_eq!(prefix_rx.try_recv().unwrap(), Ok(()));
-            assert_ne!(
-                shared.lock().pane.images.iterm_upload.revision,
-                revision_before,
-                "unrelated multipart upload should have expired while offload waited"
-            );
+            assert!(downloads.lock().is_empty());
+
+            // Move the controlled clock back before multipart_deadline before
+            // releasing the blocking pool so post-release polls cannot expire
+            // the upload; the revision change checked below can only have
+            // occurred during the pending-offload poll above.
+            *expiry_clock.lock() = base_now;
 
             // Release the blocking pool so the standalone iTerm file completes;
             // it must NOT be discarded by the unrelated multipart expiry.
@@ -2661,6 +2676,12 @@ mod tests {
             wake.notify_one();
             let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
         });
+
+        assert_ne!(
+            io.terminal.pane.images.iterm_upload.revision, revision_before,
+            "unrelated multipart upload should have expired while offload waited"
+        );
+        assert!(io.terminal.pane.images.iterm_upload.deadline.is_none());
 
         runtime.block_on(blocker).unwrap();
         let downloads = downloads.lock();
@@ -2706,8 +2727,9 @@ mod tests {
             BASE64.encode(path.as_os_str().as_encoded_bytes())
         );
         let reader = reader_with_ended_output(input.as_bytes(), pty_pipe41::PtyOutputEnd::Eof);
+        let mut revoked_permissions = terminal.pane.protocol.feature_permissions.clone();
+        revoked_permissions.kitty_graphics_files = config41::PermissionPolicy::Deny;
         let (mut io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
         let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured = replies.clone();
         io.deliver_effects = Box::new(move |effects| {
@@ -2721,9 +2743,9 @@ mod tests {
             let mut prefix = None;
             let mut drained = None;
             let host_commands_pending = AtomicBool::new(false);
-            let host_commands = Mutex::default();
+            let host_commands = Mutex::new(VecDeque::new());
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -2743,13 +2765,21 @@ mod tests {
                     .is_pending()
             );
 
-            // Revoke Kitty file permissions while the job is still queued.
-            {
-                let mut guard = shared.lock();
-                let mut permissions = guard.pane.protocol.feature_permissions.clone();
-                permissions.kitty_graphics_files = config41::PermissionPolicy::Deny;
-                guard.set_feature_permissions(permissions);
-            }
+            // Revoke Kitty file permissions via HostCommand while the job is
+            // still queued behind the blocker.
+            host_commands
+                .lock()
+                .push_back(crate::HostCommand::SetFeaturePermissions(Box::new(
+                    revoked_permissions,
+                )));
+            host_commands_pending.store(true, Ordering::Release);
+            wake.notify_one();
+            assert!(
+                poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert!(!host_commands_pending.load(Ordering::Acquire));
 
             // Release the blocker so the queued job runs; it must skip file
             // I/O (leaving the temporary file untouched on disk) and emit
@@ -2777,7 +2807,7 @@ mod tests {
             "revoked queued job must not unlink temporary media"
         );
         assert_eq!(*replies.lock(), b"\x1b_Gi=19;EPERM\x1b\\");
-        assert!(shared.lock().kitty_images().get(19).is_none());
+        assert!(io.terminal.kitty_images().get(19).is_none());
     }
 
     #[derive(Debug, Clone, Default)]
@@ -2891,7 +2921,7 @@ mod tests {
         );
         let terminal = TestTerm::new_80x24().inner;
         let reader = reader_with_ended_output(input.as_bytes(), pty_pipe41::PtyOutputEnd::Eof);
-        let (io, mut output) = test_task_io(terminal, reader, &|| {});
+        let (mut io, mut output) = test_task_io(terminal, reader, &|| {});
         let mirror_reader = io.input_mirror_publisher.reader();
         let host_commands_pending = AtomicBool::new(false);
         let host_commands = Mutex::new(VecDeque::new());
@@ -2903,7 +2933,7 @@ mod tests {
             let mut prefix = None;
             let mut drained = None;
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -3072,18 +3102,9 @@ mod tests {
             crate::HostCommand::SetViewHidden(false)
         ));
 
-        // Exceed MAX_HOST_COMMANDS_PER_SLICE and verify every command drains
-        // across turns in order.
+        // Exceed MAX_HOST_COMMANDS_PER_SLICE on a running worker and verify
+        // every command drains across turns in order.
         let worker = crate::TerminalThread::new();
-        let total = super::MAX_HOST_COMMANDS_PER_SLICE + 10;
-        for idx in 0..total {
-            assert!(
-                worker.submit_host_command(crate::HostCommand::KittyFileDenials {
-                    replies: vec![format!("{idx},").into_bytes()],
-                    slot: None,
-                })
-            );
-        }
         let terminal = TestTerm::new_80x24().inner;
         let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
         let (mut spec, _output) = test_worker_spec("bound-test", terminal, reader);
@@ -3093,6 +3114,15 @@ mod tests {
             captured.lock().extend_from_slice(&effects.host_bytes);
         });
         worker.spawn(spec).unwrap();
+        let total = super::MAX_HOST_COMMANDS_PER_SLICE + 10;
+        for idx in 0..total {
+            assert!(
+                worker.submit_host_command(crate::HostCommand::KittyFileDenials {
+                    replies: vec![format!("{idx},").into_bytes()],
+                    slot: None,
+                })
+            );
+        }
 
         let expected: String = (0..total).map(|idx| format!("{idx},")).collect();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3115,7 +3145,6 @@ mod tests {
         let terminal = TestTerm::new_80x24().inner;
         let reader = reader_with_ended_output(b"hello", pty_pipe41::PtyOutputEnd::Eof);
         let (mut io, _output) = test_task_io(terminal, reader, &|| {});
-        let shared = io.terminal.clone();
         let wake = Arc::new(tokio::sync::Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
         let output_prefix = Mutex::new(VecDeque::new());
@@ -3153,11 +3182,123 @@ mod tests {
         assert!(host_commands_pending.load(Ordering::Acquire));
         assert_eq!(prefix_rx.try_recv().unwrap(), Ok(()));
         assert!(
-            crate::snapshot_terminal(&mut shared.lock()).rows[0]
+            crate::snapshot_terminal(&mut io.terminal).rows[0]
                 .cells
                 .concat()
                 .starts_with("hello")
         );
+    }
+
+    #[test]
+    fn spawn_drains_pre_start_host_commands_synchronously_before_first_pty_parse() {
+        let worker = crate::TerminalThread::new();
+        for _ in 0..super::MAX_HOST_COMMANDS_PER_SLICE {
+            assert!(worker.submit_host_command(crate::HostCommand::SetHostResizePermission(true)));
+        }
+        assert!(worker.submit_host_command(crate::HostCommand::ResizeGrid {
+            cols: 100,
+            rows: 30,
+            cell_width: 8,
+            cell_height: 16,
+            coverage: Arc::new(DummyCoverage),
+            resize_epoch: None,
+        }));
+        assert!(worker.has_pending_host_commands());
+
+        let terminal = TestTerm::new_80x24().inner;
+        // Position the cursor past column 80 and write a marker; on an 80-col
+        // grid this clamps to column 80 and wraps, whereas on 100x30 it lands
+        // intact at column 84 (0-based) on row 0.
+        let reader = reader_with_ended_output(b"\x1b[1;85HMARKER", pty_pipe41::PtyOutputEnd::Eof);
+        let (mut spec, mut output) = test_worker_spec("pre-start-drain", terminal, reader);
+        let mirror = spec.input_mirror_publisher.reader();
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_flag = Arc::clone(&drained);
+        spec.output_drained = Box::new(move |_| {
+            drained_flag.store(true, Ordering::Release);
+        });
+
+        worker.spawn(spec).unwrap();
+
+        // Pre-start commands are already reconciled and published when spawn()
+        // returns, before waiting on the worker task.
+        assert!(!worker.has_pending_host_commands());
+        assert_eq!(
+            (mirror.load().viewport_cols, mirror.load().total_rows),
+            (100, 30)
+        );
+        output.update();
+        assert_eq!(
+            (output.read().viewport_cols, output.read().viewport_rows),
+            (100, 30)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !drained.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not drain initial PTY output"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        output.update();
+        let snapshot = output.read();
+        assert_eq!((snapshot.viewport_cols, snapshot.viewport_rows), (100, 30));
+        let row0: String = snapshot.rows[0].cells[84..90].concat();
+        assert_eq!(row0, "MARKER");
+    }
+
+    #[test]
+    fn spawn_defers_non_reconcile_commands_to_worker_panic_boundary() {
+        let worker = crate::TerminalThread::new();
+        assert!(worker.submit_host_command(crate::HostCommand::ResizeGrid {
+            cols: 96,
+            rows: 28,
+            cell_width: 8,
+            cell_height: 16,
+            coverage: Arc::new(DummyCoverage),
+            resize_epoch: None,
+        }));
+        let (barrier_tx, barrier_rx) = crate::host_reply_channel();
+        assert!(worker.submit_host_command(crate::HostCommand::SyncBarrier(barrier_tx)));
+        // A reconcile command queued behind SyncBarrier stays behind it in
+        // strict FIFO order rather than overtaking it during spawn().
+        assert!(worker.submit_host_command(crate::HostCommand::ResizeGrid {
+            cols: 110,
+            rows: 32,
+            cell_width: 8,
+            cell_height: 16,
+            coverage: Arc::new(DummyCoverage),
+            resize_epoch: None,
+        }));
+
+        let terminal = TestTerm::new_80x24().inner;
+        let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
+        let (spec, mut output) = test_worker_spec("pre-start-boundary", terminal, reader);
+        let mirror = spec.input_mirror_publisher.reader();
+        worker.spawn(spec).unwrap();
+
+        // Wait for the worker task to pass the barrier and drain the trailing
+        // resize.
+        barrier_rx
+            .recv()
+            .expect("worker task should deliver deferred barrier reply");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = mirror.load();
+            output.update();
+            let snap = output.read();
+            if (current.viewport_cols, current.total_rows) == (110, 32)
+                && (snap.viewport_cols, snap.viewport_rows) == (110, 32)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not publish trailing resize mirror and snapshot after deferred barrier"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     #[cfg(feature = "file-media")]
@@ -3219,8 +3360,7 @@ mod tests {
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         let reader = reader_with_ended_output(b"PTY-INTERLEAVE", pty_pipe41::PtyOutputEnd::Eof);
-        let (mut io, _output) = test_task_io(term.inner, reader, &|| {});
-        let shared = io.terminal.clone();
+        let (mut io, mut output) = test_task_io(term.inner, reader, &|| {});
         let replies = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured = Arc::clone(&replies);
         io.deliver_effects = Box::new(move |effects| {
@@ -3246,6 +3386,15 @@ mod tests {
             slot: Some(Box::new(DropFlag(Arc::clone(&denial_slot_dropped)))),
         });
         queue.push_back(crate::HostCommand::SetMonitorPixels(Some((2560, 1440))));
+        let (non_kitty_reply_tx, non_kitty_reply_rx) = crate::host_reply_channel();
+        queue.push_back(crate::HostCommand::Selection(Box::new(
+            crate::SelectionCommand::ReadCopy {
+                presented: None,
+                output_synchronized_hint: false,
+                clear_if_empty: false,
+                reply: non_kitty_reply_tx,
+            },
+        )));
         let host_commands = Mutex::new(queue);
 
         runtime.block_on(async {
@@ -3255,7 +3404,7 @@ mod tests {
             let mut prefix = None;
             let mut drained = None;
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -3268,24 +3417,36 @@ mod tests {
             ));
 
             // Poll once: ApplyKittyFile starts the frame offload on the
-            // blocking pool without holding the terminal mutex or letting
-            // FOLLOWUP overtake it, AND SetMonitorPixels drains in the very
-            // same turn without needing a second wake.
+            // blocking pool without letting FOLLOWUP overtake it, AND
+            // non-Kitty commands (SetMonitorPixels + ReadCopy) drain and
+            // execute in the very same turn without needing a second wake.
             assert!(
                 poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
             assert!(
-                shared.try_lock().is_some(),
-                "terminal lock must not be held while Kitty file frame renders"
+                non_kitty_reply_rx.try_recv().is_ok(),
+                "non-Kitty commands must execute while Kitty frame offload is blocked"
             );
+            {
+                let queued = host_commands.lock();
+                assert_eq!(
+                    queued.len(),
+                    2,
+                    "only deferred Kitty file commands should remain queued"
+                );
+                assert!(matches!(
+                    queued[0],
+                    crate::HostCommand::ApplyKittyFile { .. }
+                ));
+                assert!(matches!(
+                    queued[1],
+                    crate::HostCommand::KittyFileDenials { .. }
+                ));
+            }
             assert!(!frame_slot_dropped.load(Ordering::Acquire));
             assert!(!denial_slot_dropped.load(Ordering::Acquire));
-            assert_eq!(
-                shared.lock().pane.protocol.monitor_pixels,
-                Some((2560, 1440))
-            );
             assert!(
                 replies.lock().is_empty(),
                 "followup denial must not overtake in-flight Kitty file frame"
@@ -3303,8 +3464,9 @@ mod tests {
                     _ = task.as_mut() => panic!("task exited unexpectedly"),
                     _ = tokio::time::sleep(Duration::from_millis(2)) => {}
                 }
+                output.update();
                 if !saw_pty_before_second_frame
-                    && crate::snapshot_terminal(&mut shared.lock()).rows[0]
+                    && output.read().rows[0]
                         .cells
                         .concat()
                         .starts_with("PTY-INTERLEAVE")
@@ -3318,8 +3480,6 @@ mod tests {
                 *replies.lock(),
                 b"\x1b_Gi=31,r=2;OK\x1b\\\x1b_Gi=31,r=3;OK\x1b\\FOLLOWUP"
             );
-            assert!(shared.lock().kitty_images().frame_identity(31, 2).is_some());
-            assert!(shared.lock().kitty_images().frame_identity(31, 3).is_some());
             assert!(frame_slot_dropped.load(Ordering::Acquire));
             assert!(denial_slot_dropped.load(Ordering::Acquire));
 
@@ -3328,6 +3488,9 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
         });
 
+        assert_eq!(io.terminal.pane.protocol.monitor_pixels, Some((2560, 1440)));
+        assert!(io.terminal.kitty_images().frame_identity(31, 2).is_some());
+        assert!(io.terminal.kitty_images().frame_identity(31, 3).is_some());
         runtime.block_on(blocker).unwrap();
     }
 
@@ -3343,7 +3506,7 @@ mod tests {
         assert!(term.take_pending_output().is_empty());
 
         let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
-        let (io, _output) = test_task_io(term.inner, reader, &|| {});
+        let (mut io, _output) = test_task_io(term.inner, reader, &|| {});
         let wake = Arc::new(tokio::sync::Notify::new());
         let stop = Arc::new(AtomicBool::new(false));
         let output_prefix = Mutex::default();
@@ -3372,7 +3535,7 @@ mod tests {
         let mut effects = crate::TerminalEffects::default();
         super::drain_host_commands(
             &mut state,
-            &io,
+            &mut io,
             &control,
             Instant::now() + Duration::from_secs(1),
             &mut effects,
@@ -3391,14 +3554,14 @@ mod tests {
             .push(crate::io::clipboard::ClipboardReply::unguarded(
                 b"CLIP-FIRST|".to_vec(),
             ));
-        io.terminal.lock().queue_host_reply(b"REPORT-LAST").unwrap();
+        io.terminal.queue_host_reply(b"REPORT-LAST").unwrap();
         host_commands
             .lock()
             .push_back(crate::HostCommand::SetViewHidden(true));
         host_commands_pending.store(true, Ordering::Release);
         super::drain_host_commands(
             &mut state,
-            &io,
+            &mut io,
             &control,
             Instant::now() + Duration::from_secs(1),
             &mut batch_effects,
@@ -3432,9 +3595,9 @@ mod tests {
         let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
         let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
         let (input_mirror_publisher, input_mirror) = crate::input_mirror_channel(&term.inner);
-        let io = super::TaskIo {
+        let mut io = super::TaskIo {
             name: "test-locator",
-            terminal: Arc::new(Mutex::new(term.inner)),
+            terminal: term.inner,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher,
@@ -3480,7 +3643,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -3551,9 +3714,9 @@ mod tests {
         let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
         let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
         let (input_mirror_publisher, input_mirror) = crate::input_mirror_channel(&term.inner);
-        let io = super::TaskIo {
+        let mut io = super::TaskIo {
             name: "test-locator-resize",
-            terminal: Arc::new(Mutex::new(term.inner)),
+            terminal: term.inner,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher,
@@ -3602,7 +3765,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -3663,10 +3826,9 @@ mod tests {
         let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
         let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
         let (input_mirror_publisher, _input_mirror) = crate::input_mirror_channel(&term.inner);
-        let shared = Arc::new(Mutex::new(term.inner));
-        let io = super::TaskIo {
+        let mut io = super::TaskIo {
             name: "test-locator-release-resize",
-            terminal: Arc::clone(&shared),
+            terminal: term.inner,
             pty_reader: reader,
             pty_resize: None,
             snapshot_publisher,
@@ -3751,7 +3913,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let mut task = pin!(super::run_terminal_task(
-                io,
+                &mut io,
                 super::TaskControl {
                     wake: &wake,
                     stop: &stop,
@@ -3797,15 +3959,14 @@ mod tests {
             assert_eq!(release.host_bytes, b"\x1b[0&w");
             assert!(motion.unwrap().applied);
 
-            let effects = TerminalProcessor::new().process_bytes(&mut shared.lock(), b"\x1b['|");
-            // Button mask must be 0 (not stuck at 4) at post-resize cell (2,
-            // 2).
-            assert_eq!(effects.host_bytes, b"\x1b[1;0;2;2;1&w");
-
             stop.store(true, Ordering::Release);
             wake.notify_one();
             let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
         });
+
+        let effects = TerminalProcessor::new().process_bytes(&mut io.terminal, b"\x1b['|");
+        // Button mask must be 0 (not stuck at 4) at post-resize cell (2, 2).
+        assert_eq!(effects.host_bytes, b"\x1b[1;0;2;2;1&w");
     }
 
     #[test]

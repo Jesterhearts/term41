@@ -390,7 +390,7 @@ pub(super) fn mouse_report_position_on_live_scene(
         }
         None => {
             #[cfg(test)]
-            if !target.terminal_worker.is_started() {
+            if !target.terminal_worker.is_started() && target.terminal.is_present() {
                 let mut term = target.terminal.lock();
                 let mut snap = terminal41::snapshot_terminal(&mut term);
                 let prompt = snap.visuals.sticky_prompt.clone();

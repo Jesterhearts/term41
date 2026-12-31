@@ -910,7 +910,7 @@ mod tests {
         terminal_worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "recording-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
+                terminal,
                 pty_reader: output,
                 pty_resize: None,
                 snapshot_publisher: publisher,
@@ -1209,7 +1209,7 @@ mod tests {
         worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "recording-close-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
+                terminal,
                 pty_reader: reader,
                 pty_resize: None,
                 snapshot_publisher: publisher,
@@ -1291,7 +1291,7 @@ mod tests {
         worker
             .spawn(terminal41::TerminalTaskSpec {
                 name: "recording-drain-test".into(),
-                terminal: Arc::new(Mutex::new(terminal)),
+                terminal,
                 pty_reader: reader,
                 pty_resize: None,
                 snapshot_publisher: publisher,

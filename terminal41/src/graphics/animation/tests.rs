@@ -555,7 +555,7 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
 
 #[test]
 #[cfg(feature = "file-media")]
-fn shared_terminal_composes_an_approved_file_frame() {
+fn worker_terminal_composes_an_approved_file_frame() {
     let path =
         std::env::temp_dir().join(format!("term41-shared-frame-{}.rgba", std::process::id()));
     std::fs::write(&path, [0, 255, 0, 255]).unwrap();
@@ -568,16 +568,14 @@ fn shared_terminal_composes_an_approved_file_frame() {
     );
     let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
     std::fs::remove_file(path).unwrap();
-    let terminal = parking_lot::Mutex::new(term.inner);
-    let mut guard = terminal.lock();
-    let effects = crate::Terminal::apply_prepared_kitty_file_shared(&mut guard, file);
+    let effects = term.inner.apply_prepared_kitty_file(file);
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7,r=2;OK\x1b\\");
     let mut effects = crate::TerminalEffects::default();
-    let mut access = crate::processing::TerminalAccess::Shared(&mut guard);
+    let mut access = crate::processing::TerminalAccess::Worker(&mut term.inner);
     let pending = super::handle_kitty_graphics(b"Ga=c,i=7,r=2,c=1,C=1", &mut access, &mut effects);
     crate::offload::run_pending_inline(&mut access, pending, &mut effects);
     assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
-    let root = guard.pane.images.kitty_images.get(7).unwrap();
+    let root = term.inner.pane.images.kitty_images.get(7).unwrap();
     assert_eq!(root.frames[0].pixels, [0, 255, 0, 255, 255, 0, 0, 255]);
 }
 

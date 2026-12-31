@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use parking_lot::MutexGuard;
 use utils41::Instant;
 
 use crate::ClientView;
@@ -407,17 +406,24 @@ impl BatchBudget {
     }
 }
 
-pub(crate) enum TerminalAccess<'a, 'lock> {
+pub(crate) enum TerminalAccess<'a> {
+    /// Standalone exclusive access (embedders, tests, WASM): encodes
+    /// clipboard replies and flushes palette rows inline.
     Exclusive(&'a mut Terminal),
-    Shared(&'a mut MutexGuard<'lock, Terminal>),
+    /// Async parser worker exclusive access: stages large clipboard encoding
+    /// and palette row flushes for batch delivery and allows Tokio worker
+    /// handoff during inline blocking decode work.
+    #[cfg(any(test, feature = "native-session"))]
+    Worker(&'a mut Terminal),
     Session(&'a mut PaneSession),
 }
 
-impl TerminalAccess<'_, '_> {
+impl TerminalAccess<'_> {
     pub(crate) fn pane(&mut self) -> &mut PaneCore {
         match self {
             Self::Exclusive(terminal) => &mut terminal.pane,
-            Self::Shared(guard) => &mut guard.pane,
+            #[cfg(any(test, feature = "native-session"))]
+            Self::Worker(terminal) => &mut terminal.pane,
             Self::Session(session) => &mut session.pane,
         }
     }
@@ -425,25 +431,27 @@ impl TerminalAccess<'_, '_> {
     pub(crate) fn parts(&mut self) -> (&mut PaneCore, &mut [ClientView]) {
         match self {
             Self::Exclusive(terminal) => terminal.split_mut(),
-            Self::Shared(guard) => (**guard).split_mut(),
+            #[cfg(any(test, feature = "native-session"))]
+            Self::Worker(terminal) => terminal.split_mut(),
             Self::Session(session) => session.split_mut(),
         }
     }
 
-    pub(crate) fn without_lock<T>(
+    pub(crate) fn run_blocking_inline<T>(
         &mut self,
         work: impl FnOnce() -> T,
     ) -> T {
         match self {
             Self::Exclusive(_) | Self::Session(_) => work(),
-            Self::Shared(guard) => MutexGuard::unlocked(guard, || {
+            #[cfg(any(test, feature = "native-session"))]
+            Self::Worker(_) => {
                 #[cfg(not(feature = "native-session"))]
                 {
                     work()
                 }
                 // Let Tokio hand other tabs to another worker during remaining
-                // synchronous off-lock work (such as large OSC or transfer
-                // chunk decoding). Tests and embedders can use a single-thread
+                // synchronous decode work (such as large OSC or transfer chunk
+                // decoding). Tests and embedders can use a single-thread
                 // runtime.
                 #[cfg(feature = "native-session")]
                 if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
@@ -453,36 +461,8 @@ impl TerminalAccess<'_, '_> {
                 } else {
                     work()
                 }
-            }),
+            }
         }
-    }
-
-    /// Release the terminal lock while `work` runs, returning `Some(output)`
-    /// only when `token(pane)` still equals its pre-unlock value.
-    pub(crate) fn without_lock_unchanged<G: PartialEq, T>(
-        &mut self,
-        token: impl Fn(&PaneCore) -> G,
-        work: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let before = token(self.pane());
-        let output = self.without_lock(work);
-        (token(self.pane()) == before).then_some(output)
-    }
-
-    /// Release the shared terminal lock without invoking Tokio `block_in_place`
-    /// handoff, returning `Some(output)` only when `token(pane)` is unchanged.
-    /// Used for copying payloads before spawning async offloads.
-    pub(crate) fn unlocked_unchanged<G: PartialEq, T>(
-        &mut self,
-        token: impl Fn(&PaneCore) -> G,
-        work: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let before = token(self.pane());
-        let output = match self {
-            Self::Exclusive(_) | Self::Session(_) => work(),
-            Self::Shared(guard) => MutexGuard::unlocked(guard, work),
-        };
-        (token(self.pane()) == before).then_some(output)
     }
 }
 
@@ -514,7 +494,7 @@ fn paced_text_len(
 }
 
 fn apply_paced_print(
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     mut action: vtepp::Action<'_>,
     effects: &mut TerminalEffects,
     budget: &BatchBudget,
@@ -790,7 +770,7 @@ impl TerminalProcessor {
 
     pub(crate) fn process(
         &mut self,
-        access: TerminalAccess<'_, '_>,
+        access: TerminalAccess<'_>,
         data: &[u8],
         budget: Option<&mut BatchBudget>,
     ) -> (usize, TerminalEffects) {
@@ -801,7 +781,7 @@ impl TerminalProcessor {
 
     pub(crate) fn process_into(
         &mut self,
-        mut access: TerminalAccess<'_, '_>,
+        mut access: TerminalAccess<'_>,
         data: &[u8],
         mut budget: Option<&mut BatchBudget>,
         effects: &mut TerminalEffects,
@@ -893,7 +873,7 @@ impl TerminalProcessor {
 
     fn run_offload_inline(
         &mut self,
-        access: &mut TerminalAccess<'_, '_>,
+        access: &mut TerminalAccess<'_>,
         mut job: Box<crate::offload::OffloadJob>,
         effects: &mut TerminalEffects,
     ) {
@@ -927,7 +907,7 @@ impl TerminalProcessor {
     #[cfg(feature = "native-session")]
     pub(crate) fn complete_offload(
         &mut self,
-        mut access: TerminalAccess<'_, '_>,
+        mut access: TerminalAccess<'_>,
         completed: crate::offload::CompletedOffload,
         effects: &mut TerminalEffects,
     ) {
@@ -1037,7 +1017,7 @@ impl TerminalProcessor {
 
     pub(crate) fn finish_input_with_access(
         &mut self,
-        mut access: TerminalAccess<'_, '_>,
+        mut access: TerminalAccess<'_>,
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
         let pane = access.pane();
@@ -1075,7 +1055,7 @@ struct BatchScope {
 
 impl BatchScope {
     fn begin(
-        access: &mut TerminalAccess<'_, '_>,
+        access: &mut TerminalAccess<'_>,
         effects: &mut TerminalEffects,
         pace_scroll: bool,
         drain_host: bool,
@@ -1117,7 +1097,7 @@ impl BatchScope {
 
     fn finish(
         mut self,
-        access: &mut TerminalAccess<'_, '_>,
+        access: &mut TerminalAccess<'_>,
         effects: &mut TerminalEffects,
     ) {
         let (pane, views) = access.parts();
@@ -1145,7 +1125,7 @@ fn take_pty_replies(effects: &mut TerminalEffects) -> TerminalEffects {
 
 fn parse_frame_slice(
     frame: &mut ParserFrame,
-    access: &mut TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_>,
     slice: &[u8],
     budget: Option<&BatchBudget>,
     effects: &mut TerminalEffects,
@@ -1445,7 +1425,7 @@ mod tests {
         bytes: &[u8],
     ) -> TerminalEffects {
         let (consumed, effects) =
-            processor.process(TerminalAccess::Shared(&mut terminal.lock()), bytes, None);
+            processor.process(TerminalAccess::Worker(&mut terminal.lock()), bytes, None);
         assert_eq!(consumed, bytes.len());
         effects
     }
@@ -1736,7 +1716,7 @@ mod tests {
         );
 
         let (consumed, effects) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             input.as_bytes(),
             None,
         );
@@ -1925,7 +1905,7 @@ mod tests {
             budget.expire_after_checks(1);
             let input = [prefix, b"X"].concat();
             let (consumed, _) = processor.process(
-                TerminalAccess::Shared(&mut terminal),
+                TerminalAccess::Worker(&mut terminal),
                 &input,
                 Some(&mut budget),
             );
@@ -1948,7 +1928,7 @@ mod tests {
             b"\x1b]4;196;#123456\x07\x1bPq\x1b\\",
             b"\x1b]4;196;#abcdef\x07\x1bPq\x1b\\",
         ] {
-            processor.process(TerminalAccess::Shared(&mut terminal), input, None);
+            processor.process(TerminalAccess::Worker(&mut terminal), input, None);
             assert_eq!(
                 terminal.pane.active.grid.rows[live_top].meta[0].fg,
                 original
@@ -2248,7 +2228,7 @@ mod tests {
         budget.expire_after_checks(1);
         let data = [prefix, suffix].concat();
         let (consumed, effects) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             &data,
             Some(&mut budget),
         );
@@ -2302,7 +2282,7 @@ mod tests {
         let right = b"\x1b[C";
         let data = right.repeat(9);
         let (consumed, _) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             &data,
             Some(&mut budget),
         );
@@ -2311,7 +2291,7 @@ mod tests {
 
         budget.expire_after_checks(1);
         let (resumed, _) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             &data[consumed..],
             Some(&mut budget),
         );
@@ -2329,7 +2309,7 @@ mod tests {
 
         let data = b"\x1b[1$~\x1b[?2048h\x1b[0$~";
         let (consumed, effects) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             data,
             Some(&mut budget),
         );
@@ -2338,7 +2318,7 @@ mod tests {
         assert_eq!(effects.host_bytes, b"\x1b[48;23;80;368;640t");
 
         let (_, effects) = processor.process(
-            TerminalAccess::Shared(&mut terminal),
+            TerminalAccess::Worker(&mut terminal),
             b"x",
             Some(&mut budget),
         );
@@ -2381,7 +2361,7 @@ mod tests {
             let mut processor = TerminalProcessor::new();
 
             let (consumed, effects) =
-                processor.process(TerminalAccess::Shared(&mut terminal), input, None);
+                processor.process(TerminalAccess::Worker(&mut terminal), input, None);
 
             assert_eq!(consumed, input.len());
             assert!(effects.text_area_changed);
