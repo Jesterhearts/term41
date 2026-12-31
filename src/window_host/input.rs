@@ -1366,9 +1366,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::test_support::HookedBashPty;
     #[cfg(unix)]
-    use super::super::test_support::capture_pty_input;
+    use super::super::test_support::HostFixture;
     #[cfg(unix)]
-    use super::super::test_support::echo_editor_pty;
+    use super::super::test_support::capture_pty_input;
     use super::super::test_support::headless_host;
     #[cfg(target_os = "linux")]
     use super::super::test_support::hooked_bash_pty;
@@ -1489,35 +1489,19 @@ mod tests {
     #[test]
     fn physical_ctrl_c_cancels_pending_clipboard_paste_in_legacy_and_kitty_modes() {
         use super::super::paste::LocalPasteDestination;
-        use super::super::paste::request_local_paste;
 
         for (mode, expected) in [
             (b"".as_slice(), b"\x03|".as_slice()),
             (b"\x1b[>11u", b"\x1b[99;5:1u\x1b[99;5:3u|"),
         ] {
-            let (mut host, _replies) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.with_pane_mut(|pane| *pane.clipboard = clip41::Clipboard::in_memory());
-            term.pane().clipboard.set(ClipboardKind::Clipboard, "stale");
-            term.process(mode);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            request_local_paste(
-                &mut host,
-                tab,
-                ClipboardKind::Clipboard,
-                LocalPasteDestination::Terminal,
-            );
-            assert!(host.input.endpoints[&tab].pending_local_paste.is_some());
-            handle_ime_commit(&mut host, "discarded");
+            let mut fx = HostFixture::echo_bytes(mode).with_in_memory_clipboard();
+            fx.begin_paste("stale", LocalPasteDestination::Terminal);
+            assert!(fx.endpoint().pending_local_paste.is_some());
+            handle_ime_commit(&mut fx.host, "discarded");
 
-            press_physical_ctrl_c(&mut host);
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            assert!(endpoint.pending_local_paste.is_none());
-            assert_eq!(
-                capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
-                expected
-            );
+            press_physical_ctrl_c(&mut fx.host);
+            assert!(fx.endpoint().pending_local_paste.is_none());
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
@@ -1587,36 +1571,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vt52_ime_commits_send_plain_text_until_ansi_resumes() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[>24u\x1b[?2l");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = HostFixture::echo_bytes(b"\x1b[>24u\x1b[?2l");
 
-        handle_ime_commit(&mut host, "\u{754c}");
-        terminal41::TerminalProcessor::new()
-            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b<");
-        handle_ime_commit(&mut host, "\u{754c}");
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            "\u{754c}\x1b[0;1;30028u|".as_bytes()
-        );
+        handle_ime_commit(&mut fx.host, "\u{754c}");
+        fx.process_terminal_bytes(b"\x1b<");
+        handle_ime_commit(&mut fx.host, "\u{754c}");
+        assert_eq!(fx.capture_pty(), "\u{754c}\x1b[0;1;30028u|".as_bytes());
     }
 
     #[cfg(unix)]
     #[test]
     fn replayed_keys_follow_preedit_at_arrival_instead_of_preedit_at_launch() {
-        use winit::event::Ime;
+        let mut fx = HostFixture::echo_default();
 
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
-        let press = |host: &mut WindowHost, text: &str, code, queued_preedit| {
+        fx.ime_preedit("next", None);
+        let press = |fx: &mut HostFixture, text: &str, code, queued_preedit| {
             handle_platform_key_press(
-                host,
+                &mut fx.host,
                 Key::Character(text.into()),
                 KeyLocation::Standard,
                 PhysicalKey::Code(code),
@@ -1627,18 +1598,14 @@ mod tests {
                 queued_preedit,
             );
         };
-        press(&mut host, "a", KeyCode::KeyA, Some(false));
-        press(&mut host, "b", KeyCode::KeyB, None);
-        assert!(host.keyboard.ime_preedit_active);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
-        press(&mut host, "c", KeyCode::KeyC, Some(true));
-        press(&mut host, "d", KeyCode::KeyD, None);
+        press(&mut fx, "a", KeyCode::KeyA, Some(false));
+        press(&mut fx, "b", KeyCode::KeyB, None);
+        assert!(fx.host.keyboard.ime_preedit_active);
+        fx.ime_preedit("", None);
+        press(&mut fx, "c", KeyCode::KeyC, Some(true));
+        press(&mut fx, "d", KeyCode::KeyD, None);
 
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(
-            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-            b"ad|"
-        );
+        assert_eq!(fx.capture_pty(), b"ad|");
     }
 
     #[test]
@@ -1869,20 +1836,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ctrl_r_and_alt_r_toggle_regex_in_find_without_repeat_flicker() {
-        let (mut host, _) = headless_host();
-        let tab_id = crate::window_host::TabId(10);
-        let view_id = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"a.b axb");
-        let (endpoint, _reader) = test_pty(view_id, term.inner, "exec cat");
-        host.input.endpoints.insert(view_id, endpoint);
-        host.input.active_tab = Some(view_id);
-        host.session.splits.add_single_tab(tab_id, view_id, None);
-        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
+        let mut fx = HostFixture::cat(term.inner)
+            .with_keybindings(config41::keybindings::Keybindings::defaults());
+        let view_id = fx.tab;
+        fx.host
+            .session
+            .splits
+            .add_single_tab(crate::window_host::TabId(10), view_id, None);
 
-        let finish_search = |host: &WindowHost| {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let mut terminal = endpoint.terminal.lock();
+        let finish_search = |fx: &HostFixture| {
+            let terminal = fx.terminal();
+            let mut terminal = terminal.lock();
             while terminal.search().results() == terminal41::SearchResults::Pending {
                 let _ = terminal41::snapshot_terminal(&mut terminal);
             }
@@ -1890,13 +1856,13 @@ mod tests {
 
         // OpenRegexSearch action starts directly in regex mode.
         assert!(crate::window_host::actions::run_local_action(
-            &mut host,
+            &mut fx.host,
             Action::OpenRegexSearch,
             view_id,
         ));
         {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let terminal = endpoint.terminal.lock();
+            let terminal = fx.terminal();
+            let terminal = terminal.lock();
             assert!(terminal.search().is_active());
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
         }
@@ -1904,7 +1870,7 @@ mod tests {
         // OpenSearch resets to literal mode; typing "a.b" finds only literal
         // "a.b".
         assert!(crate::window_host::actions::run_local_action(
-            &mut host,
+            &mut fx.host,
             Action::OpenSearch,
             view_id,
         ));
@@ -1913,29 +1879,28 @@ mod tests {
             (".", KeyCode::Period),
             ("b", KeyCode::KeyB),
         ] {
-            press_test_key(&mut host, Key::Character(ch.into()), code, false);
-            handle_key_release(&mut host, PhysicalKey::Code(code));
+            fx.tap_key(Key::Character(ch.into()), code);
         }
-        finish_search(&host);
+        finish_search(&fx);
         {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let terminal = endpoint.terminal.lock();
+            let terminal = fx.terminal();
+            let terminal = terminal.lock();
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Literal);
             assert_eq!(terminal.search().matches().len(), 1);
         }
 
         // Ctrl+R toggles to regex mode (keeping query); repeat does not toggle
         // back, and releasing Ctrl while still holding R must not append "r".
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, false);
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
-        finish_search(&host);
+        fx.modifiers_changed(ModifiersState::CONTROL);
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, false);
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, true);
+        fx.modifiers_changed(ModifiersState::empty());
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, true);
+        fx.release_key(KeyCode::KeyR);
+        finish_search(&fx);
         {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let terminal = endpoint.terminal.lock();
+            let terminal = fx.terminal();
+            let terminal = terminal.lock();
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
             assert_eq!(terminal.search().query(), "a.b");
             assert_eq!(terminal.search().matches().len(), 2);
@@ -1943,16 +1908,16 @@ mod tests {
 
         // Alt+R toggles back to literal mode; repeat and modifier release stay
         // suppressed until KeyR is released.
-        handle_modifiers_changed(&mut host, ModifiersState::ALT);
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, false);
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        press_test_key(&mut host, Key::Character("r".into()), KeyCode::KeyR, true);
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
-        finish_search(&host);
+        fx.modifiers_changed(ModifiersState::ALT);
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, false);
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, true);
+        fx.modifiers_changed(ModifiersState::empty());
+        fx.press_key(Key::Character("r".into()), KeyCode::KeyR, true);
+        fx.release_key(KeyCode::KeyR);
+        finish_search(&fx);
         {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let terminal = endpoint.terminal.lock();
+            let terminal = fx.terminal();
+            let terminal = terminal.lock();
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Literal);
             assert_eq!(terminal.search().query(), "a.b");
             assert_eq!(terminal.search().matches().len(), 1);
@@ -1960,14 +1925,13 @@ mod tests {
 
         // Non-Latin layout Ctrl+R (Cyrillic letter Ka on physical KeyR) still
         // toggles regex.
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
-        press_test_key(&mut host, Key::Character("к".into()), KeyCode::KeyR, false);
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyR));
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        finish_search(&host);
+        fx.modifiers_changed(ModifiersState::CONTROL);
+        fx.tap_key(Key::Character("к".into()), KeyCode::KeyR);
+        fx.modifiers_changed(ModifiersState::empty());
+        finish_search(&fx);
         {
-            let endpoint = host.input.endpoints.get(&view_id).unwrap();
-            let terminal = endpoint.terminal.lock();
+            let terminal = fx.terminal();
+            let terminal = terminal.lock();
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
             assert_eq!(terminal.search().matches().len(), 2);
         }
@@ -2086,255 +2050,149 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repeating_copy_after_releasing_shift_does_not_interrupt_the_editor() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let timeout = Duration::from_secs(5);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("copy-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=copy-test\x07");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = HostFixture::echo(term.inner)
+            .with_keybindings(config41::keybindings::Keybindings::defaults())
+            .with_command_editor();
 
-        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
+        handle_ime_commit(&mut fx.host, "draft");
+        assert_eq!(fx.read_pty_until(b"draft"), b"draft");
+        fx.modifiers_changed(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        fx.press_key(Key::Character("C".into()), KeyCode::KeyC, false);
+        fx.modifiers_changed(ModifiersState::CONTROL);
+        fx.press_key(Key::Character("c".into()), KeyCode::KeyC, true);
 
-        handle_ime_commit(&mut host, "draft");
-        assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL | ModifiersState::SHIFT);
-        press_test_key(&mut host, Key::Character("C".into()), KeyCode::KeyC, false);
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
-        press_test_key(&mut host, Key::Character("c".into()), KeyCode::KeyC, true);
-
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert_eq!(
-            endpoint
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text,
-            "draft"
-        );
-        assert_eq!(
-            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
-            b"|"
-        );
+        assert_eq!(fx.editor_text(), "draft");
+        assert_eq!(fx.capture_pty(), b"|");
     }
 
     #[cfg(unix)]
     #[test]
     fn adding_control_while_c_repeats_does_not_interrupt_the_editor() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
+        let mut fx = HostFixture::echo(term.inner).with_command_editor();
 
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
+        handle_ime_commit(&mut fx.host, "draft");
+        fx.press_key(Key::Character("c".into()), KeyCode::KeyC, false);
+        fx.press_key(Key::Character("c".into()), KeyCode::KeyC, true);
+        sync_physical_control(&mut fx.host, ElementState::Pressed);
+        assert!(fx.host.keyboard.modifiers.is_empty());
+        fx.press_key(Key::Character("c".into()), KeyCode::KeyC, true);
+        fx.modifiers_changed(ModifiersState::CONTROL);
+        sync_physical_control(&mut fx.host, ElementState::Released);
+        fx.press_key(Key::Character("c".into()), KeyCode::KeyC, true);
 
-        let press_c = |host: &mut WindowHost, repeat| {
-            press_test_key(host, Key::Character("c".into()), KeyCode::KeyC, repeat);
-        };
-        handle_ime_commit(&mut host, "draft");
-        press_c(&mut host, false);
-        press_c(&mut host, true);
-        sync_physical_control(&mut host, ElementState::Pressed);
-        assert!(host.keyboard.modifiers.is_empty());
-        press_c(&mut host, true);
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
-        sync_physical_control(&mut host, ElementState::Released);
-        press_c(&mut host, true);
-
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert_eq!(
-            endpoint
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text,
-            "draftcc"
-        );
-        assert_eq!(
-            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
-            b"draftcc|"
-        );
+        assert_eq!(fx.editor_text(), "draftcc");
+        assert_eq!(fx.capture_pty(), b"draftcc|");
     }
 
     #[cfg(unix)]
     #[test]
     fn blocked_focus_reports_retry_only_the_latest_transition() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[?1004h");
-        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-        let reservations = reserve_remaining_input(&mut endpoint.writer);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let mut fx = HostFixture::echo_bytes(b"\x1b[?1004h");
+        let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
 
-        host.handle_window_event(WindowEvent::Focused(true), false);
-        host.handle_window_event(WindowEvent::Focused(false), false);
-        assert!(!host.input.window_focused);
-        let retry_at = host.input.endpoints[&tab]
-            .pending_focus_report
-            .unwrap()
-            .retry_at;
-        let retry_again_at = retry_focus_reports(&mut host, retry_at).unwrap();
+        fx.focused(true);
+        fx.focused(false);
+        assert!(!fx.host.input.window_focused);
+        let retry_at = fx.endpoint().pending_focus_report.unwrap().retry_at;
+        let retry_again_at = retry_focus_reports(&mut fx.host, retry_at).unwrap();
         assert!(retry_again_at > retry_at);
-        assert!(host.modals.toast_deadline.is_none());
+        assert!(fx.host.modals.toast_deadline.is_none());
 
         drop(reservations);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
+        fx.endpoint_mut()
             .pending_focus_report
             .as_mut()
             .unwrap()
             .retry_at = Instant::now();
-        let _ = host.tick();
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert!(endpoint.pending_focus_report.is_none());
-        assert_eq!(
-            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
-            b"\x1b[O|"
-        );
+        let _ = fx.host.tick();
+        assert!(fx.endpoint().pending_focus_report.is_none());
+        assert_eq!(fx.capture_pty(), b"\x1b[O|");
     }
 
     #[cfg(unix)]
     #[test]
     fn focus_retry_surfaces_a_closed_writer_and_clears_the_pending_report() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[?1004h");
-        let (mut endpoint, _reader) = ready_echo_pty(tab, term.inner);
-        let _reservations = reserve_remaining_input(&mut endpoint.writer);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let mut fx = HostFixture::echo_bytes(b"\x1b[?1004h");
+        let _reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
 
-        host.handle_window_event(WindowEvent::Focused(true), false);
-        let endpoint = &host.input.endpoints[&tab];
-        let retry_at = endpoint.pending_focus_report.unwrap().retry_at;
-        endpoint.writer.shutdown();
+        fx.focused(true);
+        let retry_at = fx.endpoint().pending_focus_report.unwrap().retry_at;
+        fx.endpoint().writer.shutdown();
 
-        assert_eq!(retry_focus_reports(&mut host, retry_at), None);
-        assert!(host.input.endpoints[&tab].pending_focus_report.is_none());
-        assert!(host.input.window_focused);
-        assert!(host.modals.toast_deadline.is_some());
+        assert_eq!(retry_focus_reports(&mut fx.host, retry_at), None);
+        assert!(fx.endpoint().pending_focus_report.is_none());
+        assert!(fx.host.input.window_focused);
+        assert!(fx.host.modals.toast_deadline.is_some());
     }
 
     #[cfg(unix)]
     #[test]
     fn repeating_prompt_scroll_after_releasing_modifiers_does_not_recall_history() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("scroll-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=scroll-test\x07");
-        let (mut endpoint, _reader) = test_pty(tab, term.inner, "exec cat");
-        endpoint
+        let mut fx = HostFixture::cat(term.inner)
+            .with_keybindings(config41::keybindings::Keybindings::defaults())
+            .with_command_editor();
+        fx.endpoint_mut()
             .shell_editor
             .editor
             .record_submission("older command", 20);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        host.session.config.keybindings = config41::keybindings::Keybindings::defaults();
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
-        let up = |host: &mut WindowHost, repeat| {
-            press_test_key(
-                host,
-                Key::Named(NamedKey::ArrowUp),
-                KeyCode::ArrowUp,
-                repeat,
-            );
-        };
-        let draft = |host: &WindowHost| {
-            host.render.input_state.lock().command_editor_views[&tab]
+        let draft = |fx: &HostFixture| {
+            fx.host.render.input_state.lock().command_editor_views[&fx.tab]
                 .text
                 .clone()
         };
 
-        handle_ime_commit(&mut host, "draft");
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL | ModifiersState::SHIFT);
-        up(&mut host, false);
-        up(&mut host, true);
-        handle_modifiers_changed(&mut host, ModifiersState::empty());
-        up(&mut host, true);
-        assert_eq!(draft(&host), "draft");
+        handle_ime_commit(&mut fx.host, "draft");
+        fx.modifiers_changed(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, false);
+        fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, true);
+        fx.modifiers_changed(ModifiersState::empty());
+        fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, true);
+        assert_eq!(draft(&fx), "draft");
 
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::ArrowUp));
-        up(&mut host, false);
-        assert_eq!(draft(&host), "older command");
+        fx.release_key(KeyCode::ArrowUp);
+        fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, false);
+        assert_eq!(draft(&fx), "older command");
     }
 
     #[cfg(unix)]
     #[test]
     fn shift_enter_before_modifiers_changed_inserts_a_newline_without_submitting() {
-        let tab = ViewId(1);
-        let (mut host, _events, mut reader) = echo_editor_pty(tab);
-        handle_ime_commit(&mut host, "draft");
-        sync_modifier_key_from_keyboard_event(
-            &mut host.keyboard,
-            PhysicalKey::Code(KeyCode::ShiftLeft),
-            &Key::Named(NamedKey::Shift),
-            ElementState::Pressed,
-        );
-        assert!(!host.keyboard.modifiers.shift_key());
+        let mut fx = HostFixture::echo_editor();
+        handle_ime_commit(&mut fx.host, "draft");
+        fx.set_physical_modifier(KeyCode::ShiftLeft, NamedKey::Shift, ElementState::Pressed);
+        assert!(!fx.host.keyboard.modifiers.shift_key());
 
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::Enter),
-            KeyCode::Enter,
-            false,
-        );
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
 
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert_eq!(
-            endpoint
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text,
-            "draft\n"
-        );
-        let input = capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5));
+        assert_eq!(fx.editor_text(), "draft\n");
+        let input = fx.capture_pty();
         assert!(!input.contains(&b'\r'), "unexpected submit: {input:?}");
     }
 
     #[cfg(unix)]
     #[test]
     fn repeating_physical_ctrl_m_on_russian_layout_does_not_submit_an_editor_draft() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
+        let mut fx = HostFixture::echo(term.inner).with_command_editor();
 
         let key = Key::Character("\u{44c}".into());
-        press_test_key(&mut host, key.clone(), KeyCode::KeyM, false);
-        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
-        press_test_key(&mut host, key, KeyCode::KeyM, true);
+        fx.press_key(key.clone(), KeyCode::KeyM, false);
+        fx.modifiers_changed(ModifiersState::CONTROL);
+        fx.press_key(key, KeyCode::KeyM, true);
 
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        assert_eq!(
-            endpoint
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text,
-            "\u{44c}"
-        );
-        assert_eq!(
-            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
-            "\u{44c}|".as_bytes()
-        );
+        assert_eq!(fx.editor_text(), "\u{44c}");
+        assert_eq!(fx.capture_pty(), "\u{44c}|".as_bytes());
     }
 
     #[cfg(unix)]
@@ -2415,10 +2273,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn color_table_and_cursor_queries_leave_room_for_typing_and_ctrl_c() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let mut fx = HostFixture::echo_default();
+        let tab = fx.tab;
+        let writer = &mut fx.endpoint_mut().writer;
         // Simulate a full shared queue without allocating 128 MiB of replies.
         let interactive = writer
             .reserve_write(pty_pipe41::PtyWriter::INTERACTIVE_HEADROOM)
@@ -2435,17 +2292,14 @@ mod tests {
             messages.extend(pending.publish(&replies, term.effects));
         }
         assert_eq!(messages.len(), 1);
-        host.handle_tab_message(tab, messages.pop().unwrap());
+        fx.host.handle_tab_message(tab, messages.pop().unwrap());
         assert_eq!(
-            host.render.input_state.lock().toast.take().unwrap().text,
-            "Terminal replies were dropped: the input queue is full"
+            fx.toast_text().as_deref(),
+            Some("Terminal replies were dropped: the input queue is full")
         );
-        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
-        press_ctrl_c(&mut host);
-        assert_eq!(
-            read_pty_until(&mut reader, b"\x03", Duration::from_secs(5)),
-            b"a\x03"
-        );
+        fx.press_key(Key::Character("a".into()), KeyCode::KeyA, false);
+        fx.press_ctrl_c();
+        assert_eq!(fx.read_pty_until(b"\x03"), b"a\x03");
     }
 
     #[cfg(unix)]
@@ -2507,26 +2361,22 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
-        let id = ViewId(1);
-        let (mut endpoint, _reader) = test_pty(id, term.inner, "exec cat");
-        crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
+        let mut fx = HostFixture::cat(term.inner);
+        crate::window_host::shell_editing::adopt_shell_input(fx.endpoint_mut());
         assert!(crate::window_host::shell_editing::shell_editing_active(
-            &endpoint
+            fx.endpoint()
         ));
-        let reservations = reserve_remaining_input(&mut endpoint.writer);
-        let (mut host, _) = headless_host();
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+        let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+        std::sync::Arc::make_mut(&mut fx.host.render.input_state.lock().command_editor_config)
             .enabled = false;
-        host.input.endpoints.insert(id, endpoint);
-        host.input.active_tab = Some(id);
 
-        handle_ime_commit(&mut host, "\u{754c}");
+        handle_ime_commit(&mut fx.host, "\u{754c}");
         assert!(crate::window_host::shell_editing::shell_editing_active(
-            &host.input.endpoints[&id]
+            fx.endpoint()
         ));
         assert_eq!(
-            host.render.input_state.lock().toast.as_ref().unwrap().text,
-            "Terminal input was dropped: the queue is full"
+            fx.toast_text().as_deref(),
+            Some("Terminal input was dropped: the queue is full")
         );
         drop(reservations);
     }
@@ -2534,58 +2384,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_ime_commit_preserves_history_until_shell_confirmation() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
-        let (endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-        let terminal = endpoint.terminal.clone();
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
+        let mut fx = HostFixture::echo(term.inner).with_command_editor();
+        let tab = fx.tab;
 
-        handle_ime_commit(&mut host, "echo submitted");
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::Enter),
-            KeyCode::Enter,
-            false,
-        );
+        handle_ime_commit(&mut fx.host, "echo submitted");
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+        assert_eq!(fx.read_pty_until(b"\r"), b"echo submitted\r");
+        let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+        handle_ime_commit(&mut fx.host, "\u{754c}");
         assert_eq!(
-            read_pty_until(&mut reader, b"\r", Duration::from_secs(5)),
-            b"echo submitted\r"
-        );
-        let reservations =
-            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
-        handle_ime_commit(&mut host, "\u{754c}");
-        assert_eq!(
-            host.render.input_state.lock().toast.as_ref().unwrap().text,
-            "Terminal input was dropped: the queue is full"
+            fx.toast_text().as_deref(),
+            Some("Terminal input was dropped: the queue is full")
         );
         drop(reservations);
 
         let effects = terminal41::TerminalProcessor::new().process_bytes(
-            &mut terminal.lock(),
+            &mut fx.terminal().lock(),
             b"\x1b]133;C;term41=ime-test\x07\x1b]133;D;0\x07\r\n\
               \x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07",
         );
-        apply_terminal_effects(&mut host, tab, effects);
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::ArrowUp),
-            KeyCode::ArrowUp,
-            false,
-        );
-        assert_eq!(
-            host.input.endpoints[&tab]
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text,
-            "echo submitted"
-        );
+        apply_terminal_effects(&mut fx.host, tab, effects);
+        fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, false);
+        assert_eq!(fx.editor_text(), "echo submitted");
     }
 
     #[cfg(unix)]
@@ -3170,7 +2993,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsafe_navigation_hands_the_live_line_and_following_keys_to_the_shell() {
-        let timeout = std::time::Duration::from_secs(5);
         for (key, code, modifiers, native_bytes) in [
             (
                 Key::Named(NamedKey::ArrowLeft),
@@ -3185,120 +3007,79 @@ mod tests {
                 b"\x1bb".as_slice(),
             ),
         ] {
-            let id = ViewId(1);
-            let (mut host, _, mut reader) = echo_editor_pty(id);
-
-            let press = |host: &mut WindowHost, key: Key, code, text| {
-                handle_key_press(
-                    host,
-                    key.clone(),
-                    KeyLocation::Standard,
-                    PhysicalKey::Code(code),
-                    false,
-                    key,
-                    text,
-                );
-            };
+            let mut fx = HostFixture::echo_editor();
             let line = "a\u{301}Z";
-            press(
-                &mut host,
+            fx.press_key_text(
                 Key::Character(line.into()),
                 KeyCode::KeyA,
-                Some(line.into()),
+                false,
+                Key::Character(line.into()),
+                Some(line),
             );
             assert!(
-                host.render
-                    .input_state
-                    .lock()
-                    .command_editor_views
-                    .contains_key(&id)
-            );
-
-            host.keyboard.modifiers = modifiers;
-            press(&mut host, key, code, None);
-            assert!(!crate::window_host::shell_editing::shell_editing_active(
-                &host.input.endpoints[&id]
-            ));
-            assert!(
-                !host
+                fx.host
                     .render
                     .input_state
                     .lock()
                     .command_editor_views
-                    .contains_key(&id)
+                    .contains_key(&fx.tab)
             );
 
-            host.keyboard.modifiers = ModifiersState::empty();
-            press(
-                &mut host,
-                Key::Named(NamedKey::Backspace),
-                KeyCode::Backspace,
-                None,
+            fx.set_modifiers(modifiers);
+            fx.press_key(key, code, false);
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
+                fx.endpoint()
+            ));
+            assert!(
+                !fx.host
+                    .render
+                    .input_state
+                    .lock()
+                    .command_editor_views
+                    .contains_key(&fx.tab)
             );
+
+            fx.set_modifiers(ModifiersState::empty());
+            fx.press_key(Key::Named(NamedKey::Backspace), KeyCode::Backspace, false);
             let inserted = format!("\x1b[200~{line}\x1b[201~");
             let expected = [inserted.as_bytes(), native_bytes, b"\x7f"].concat();
-            assert_eq!(read_pty_until(&mut reader, b"\x7f", timeout), expected);
+            assert_eq!(fx.read_pty_until(b"\x7f"), expected);
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn unsupported_multiline_up_keeps_the_draft_and_does_not_write_native_keys() {
-        let timeout = Duration::from_secs(5);
-        let tab = ViewId(1);
         for (shell, draft, deferred) in [
             (Some(hooks41::Shell::Bash), "one\ncafe\u{301}", false),
             (Some(hooks41::Shell::Bash), "one\ntwo\tthree", true),
             (Some(hooks41::Shell::Zsh), "one\ntwo", false),
             (None, "one\ntwo", false),
         ] {
-            let (mut host, replies, mut reader) = echo_editor_pty(tab);
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            endpoint.shell_editor.shell = shell;
-            endpoint
-                .terminal
-                .lock()
-                .pane()
-                .clipboard
-                .set(ClipboardKind::Clipboard, draft);
+            let mut fx = HostFixture::echo_editor();
+            let tab = fx.tab;
+            fx.endpoint_mut().shell_editor.shell = shell;
+            fx.set_clipboard(ClipboardKind::Clipboard, draft);
 
             if deferred {
                 assert!(request_editor_paste(
-                    &mut host,
+                    &mut fx.host,
                     tab,
                     ClipboardKind::Clipboard
                 ));
             } else {
-                handle_ime_commit(&mut host, draft);
+                handle_ime_commit(&mut fx.host, draft);
             }
-            press_test_key(
-                &mut host,
-                Key::Named(NamedKey::ArrowUp),
-                KeyCode::ArrowUp,
-                false,
-            );
+            fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, false);
             if deferred {
-                press_test_key(
-                    &mut host,
-                    Key::Named(NamedKey::Enter),
-                    KeyCode::Enter,
-                    false,
-                );
-                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
-                loop {
-                    if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                        replies.recv_timeout(timeout).unwrap()
-                    {
-                        host.handle_tab_message(id, reply);
-                        break;
-                    }
-                }
+                fx.tap_key(Key::Named(NamedKey::Enter), KeyCode::Enter);
+                fx.deliver_local_paste_reply();
             }
             assert!(crate::window_host::shell_editing::shell_editing_active(
-                &host.input.endpoints[&tab]
+                fx.endpoint()
             ));
             {
-                let state = host.render.input_state.lock();
+                let state = fx.host.render.input_state.lock();
                 let view = &state.command_editor_views[&tab];
                 assert_eq!(view.text, draft);
                 assert_eq!(view.cursor, draft.len());
@@ -3312,18 +3093,10 @@ mod tests {
                     }
                 );
             }
-            handle_ime_commit(&mut host, " appended");
-            press_test_key(
-                &mut host,
-                Key::Named(NamedKey::Enter),
-                KeyCode::Enter,
-                false,
-            );
+            handle_ime_commit(&mut fx.host, " appended");
+            fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
             let expected = format!("\x1b[200~{draft}\x1b[201~\x1b[200~ appended\x1b[201~\r");
-            assert_eq!(
-                read_pty_until(&mut reader, b"\r", timeout),
-                expected.as_bytes()
-            );
+            assert_eq!(fx.read_pty_until(b"\r"), expected.as_bytes());
         }
     }
 
@@ -3351,61 +3124,46 @@ mod tests {
         shell: hooks41::Shell,
         prompt: &[u8],
     ) {
-        let timeout = Duration::from_secs(5);
-        let tab = ViewId(1);
         for vim_mode in [false, true] {
-            let (mut host, _) = headless_host();
             let mut term = TestTerm::new_80x24();
             term.set_shell_prompt_token(Some("keyboard-test"));
             term.process(prompt);
-            let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-            endpoint.shell_editor.shell = Some(shell);
-            crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
+            let mut fx = HostFixture::echo(term.inner).with_command_editor();
+            fx.endpoint_mut().shell_editor.shell = Some(shell);
+            crate::window_host::shell_editing::adopt_shell_input(fx.endpoint_mut());
             assert!(crate::window_host::shell_editing::shell_editing_active(
-                &endpoint
+                fx.endpoint()
             ));
-            assert!(endpoint.shell_editor.editor.is_empty());
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
+            assert!(fx.endpoint().shell_editor.editor.is_empty());
             {
-                let mut state = host.render.input_state.lock();
-                std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
+                let mut state = fx.host.render.input_state.lock();
                 std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = vim_mode;
                 std::sync::Arc::make_mut(&mut state.command_editor_config)
                     .deep_history_integration = false;
             }
 
-            press_test_key(
-                &mut host,
-                Key::Named(NamedKey::ArrowUp),
-                KeyCode::ArrowUp,
-                false,
-            );
+            fx.press_key(Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp, false);
 
             assert!(!crate::window_host::shell_editing::shell_editing_active(
-                &host.input.endpoints[&tab]
+                fx.endpoint()
             ));
-            assert_eq!(read_pty_until(&mut reader, b"\x1b[A", timeout), b"\x1b[A");
+            assert_eq!(fx.read_pty_until(b"\x1b[A"), b"\x1b[A");
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
-        let timeout = Duration::from_secs(5);
-        let tab = ViewId(1);
-        let (mut host, _, mut reader) = echo_editor_pty(tab);
-        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-        endpoint.shell_editor.shell = Some(hooks41::Shell::Zsh);
+        let mut fx = HostFixture::echo_editor();
+        fx.endpoint_mut().shell_editor.shell = Some(hooks41::Shell::Zsh);
         for command in ["older", "tab\tentry", "new", "multi\nline"] {
-            endpoint.shell_editor.editor.record_submission(command, 20);
+            fx.endpoint_mut()
+                .shell_editor
+                .editor
+                .record_submission(command, 20);
         }
-        let press = |host: &mut WindowHost, key, code| {
-            press_test_key(host, Key::Named(key), code, false);
-            handle_key_release(host, PhysicalKey::Code(code));
-        };
-        handle_ime_commit(&mut host, "draft");
-        press(&mut host, NamedKey::ArrowLeft, KeyCode::ArrowLeft);
+        handle_ime_commit(&mut fx.host, "draft");
+        fx.tap_key(Key::Named(NamedKey::ArrowLeft), KeyCode::ArrowLeft);
 
         for (key, code, text, cursor) in [
             (NamedKey::ArrowUp, KeyCode::ArrowUp, "new", 3),
@@ -3413,16 +3171,16 @@ mod tests {
             (NamedKey::ArrowDown, KeyCode::ArrowDown, "new", 3),
             (NamedKey::ArrowDown, KeyCode::ArrowDown, "draft", 4),
         ] {
-            press(&mut host, key, code);
-            let state = host.render.input_state.lock();
-            let view = &state.command_editor_views[&tab];
+            fx.tap_key(Key::Named(key), code);
+            let state = fx.host.render.input_state.lock();
+            let view = &state.command_editor_views[&fx.tab];
             assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
             assert!(state.toast.is_none());
         }
         let expected = b"\x1b[200~draft\x1b[201~\x1b[D\x1b[C\x7f\x7f\x7f\x7f\x7f\x1b[200~new\x1b[201~\
                          \x7f\x7f\x7f\x1b[200~older\x1b[201~\x7f\x7f\x7f\x7f\x7f\x1b[200~new\x1b[201~\
                          \x7f\x7f\x7f\x1b[200~draft\x1b[201~\x1b[D";
-        assert_eq!(read_pty_until(&mut reader, expected, timeout), expected);
+        assert_eq!(fx.read_pty_until(expected), expected);
     }
 
     #[cfg(target_os = "linux")]
@@ -3711,94 +3469,64 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn escape_cancels_nonportable_default_drafts_without_replaying_them() {
-        let timeout = Duration::from_secs(5);
-        let tab = ViewId(1);
         for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
-            let (mut host, replies, mut reader) = echo_editor_pty(tab);
-            host.input.endpoints[&tab]
-                .terminal
-                .lock()
-                .pane()
-                .clipboard
-                .set(ClipboardKind::Clipboard, draft);
-            let press = |host: &mut WindowHost, key: NamedKey, code| {
-                press_test_key(host, Key::Named(key), code, false);
-                handle_key_release(host, PhysicalKey::Code(code));
-            };
+            let mut fx = HostFixture::echo_editor();
+            let tab = fx.tab;
+            fx.set_clipboard(ClipboardKind::Clipboard, draft);
 
             let paste = format!("\x1b[200~{draft}\x1b[201~");
             if deferred {
                 assert!(request_editor_paste(
-                    &mut host,
+                    &mut fx.host,
                     tab,
                     ClipboardKind::Clipboard
                 ));
-                press(&mut host, NamedKey::Escape, KeyCode::Escape);
-                press(&mut host, NamedKey::Enter, KeyCode::Enter);
-                loop {
-                    if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                        replies.recv_timeout(timeout).unwrap()
-                    {
-                        host.handle_tab_message(id, reply);
-                        break;
-                    }
-                }
+                fx.tap_key(Key::Named(NamedKey::Escape), KeyCode::Escape);
+                fx.tap_key(Key::Named(NamedKey::Enter), KeyCode::Enter);
+                fx.deliver_local_paste_reply();
                 assert_eq!(
-                    host.render.input_state.lock().toast.as_ref().unwrap().text,
-                    "Queued editor actions canceled after leaving the editor"
+                    fx.toast_text().as_deref(),
+                    Some("Queued editor actions canceled after leaving the editor")
                 );
             } else {
-                handle_ime_commit(&mut host, draft);
+                handle_ime_commit(&mut fx.host, draft);
+                assert_eq!(fx.read_pty_until(b"\x1b[201~"), paste.as_bytes());
+                let reserved = reserve_remaining_input(&mut fx.endpoint_mut().writer);
+                fx.tap_key(Key::Named(NamedKey::Escape), KeyCode::Escape);
                 assert_eq!(
-                    read_pty_until(&mut reader, b"\x1b[201~", timeout),
-                    paste.as_bytes()
-                );
-                let reserved = reserve_remaining_input(
-                    &mut host.input.endpoints.get_mut(&tab).unwrap().writer,
-                );
-                press(&mut host, NamedKey::Escape, KeyCode::Escape);
-                assert_eq!(
-                    host.render.input_state.lock().command_editor_views[&tab].text,
+                    fx.host.render.input_state.lock().command_editor_views[&tab].text,
                     draft
                 );
                 drop(reserved);
-                press(&mut host, NamedKey::Escape, KeyCode::Escape);
+                fx.tap_key(Key::Named(NamedKey::Escape), KeyCode::Escape);
             }
-            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
-            assert!(endpoint.shell_editor.editor.is_empty());
+            assert!(fx.endpoint().shell_editor.editor.is_empty());
             assert!(!crate::window_host::shell_editing::shell_editing_active(
-                endpoint
+                fx.endpoint()
             ));
             assert!(
-                !host
+                !fx.host
                     .render
                     .input_state
                     .lock()
                     .command_editor_views
                     .contains_key(&tab)
             );
-            crate::window_host::shell_editing::adopt_shell_input(endpoint);
+            crate::window_host::shell_editing::adopt_shell_input(fx.endpoint_mut());
             assert!(!crate::window_host::shell_editing::shell_editing_active(
-                endpoint
+                fx.endpoint()
             ));
-            endpoint.writer.write(b"|").unwrap();
             let expected = if deferred {
                 format!("{paste}\x03|")
             } else {
                 "\x03|".into()
             };
-            assert_eq!(
-                read_pty_until(&mut reader, b"|", timeout),
-                expected.as_bytes()
-            );
+            assert_eq!(fx.capture_pty(), expected.as_bytes());
 
-            terminal41::TerminalProcessor::new().process_bytes(
-                &mut endpoint.terminal.lock(),
-                b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07",
-            );
-            crate::window_host::shell_editing::adopt_shell_input(endpoint);
+            fx.process_terminal_bytes(b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            crate::window_host::shell_editing::adopt_shell_input(fx.endpoint_mut());
             assert!(crate::window_host::shell_editing::shell_editing_active(
-                endpoint
+                fx.endpoint()
             ));
         }
     }
@@ -3898,36 +3626,21 @@ mod tests {
     fn vim_escape_keeps_normal_mode_when_the_shell_cursor_cannot_move_portably() {
         use commands41::CommandEditorCursorStyle;
 
-        let tab = ViewId(1);
-        let (mut host, _, mut reader) = echo_editor_pty(tab);
-        let timeout = Duration::from_secs(5);
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
+        let mut fx = HostFixture::echo_editor();
+        std::sync::Arc::make_mut(&mut fx.host.render.input_state.lock().command_editor_config)
             .vim_mode = true;
-        let press = |host: &mut WindowHost, key: Key, code| {
-            press_test_key(host, key, code, false);
-        };
-        press(&mut host, Key::Character("i".into()), KeyCode::KeyI);
-        handle_ime_commit(&mut host, "caf\u{e9}");
-        press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
-        press(&mut host, Key::Named(NamedKey::Tab), KeyCode::Tab);
-        press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
+        fx.press_key(Key::Character("i".into()), KeyCode::KeyI, false);
+        handle_ime_commit(&mut fx.host, "caf\u{e9}");
+        fx.press_key(Key::Named(NamedKey::Escape), KeyCode::Escape, false);
+        fx.press_key(Key::Named(NamedKey::Tab), KeyCode::Tab, false);
+        fx.press_key(Key::Character("x".into()), KeyCode::KeyX, false);
         {
-            let state = host.render.input_state.lock();
-            let view = &state.command_editor_views[&tab];
+            let state = fx.host.render.input_state.lock();
+            let view = &state.command_editor_views[&fx.tab];
             assert_eq!(view.cursor_style, CommandEditorCursorStyle::Block);
             assert_eq!(view.text, "caf\u{e9}");
         }
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
-            b"\x1b[200~caf\xc3\xa9\x1b[201~|"
-        );
+        assert_eq!(fx.capture_pty(), b"\x1b[200~caf\xc3\xa9\x1b[201~|");
     }
 
     #[cfg(unix)]
@@ -4406,31 +4119,25 @@ mod tests {
                 b"\x1b[32;1:1;160u\x1b[32;1:3u\x1b[32;1:1;32u\x1b[32;1:3u\x1b[32;2:1;32u\x1b[32;2:3u\x1b[32;5:1u\x1b[32;5:3u\x1b[32;3:1;32u\x1b[32;3:3u|",
             ),
         ] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(mode);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
-
+            let mut fx = HostFixture::echo_bytes(mode);
             let key = Key::Named(NamedKey::Space);
-            let physical = PhysicalKey::Code(KeyCode::Space);
-            let press = |host: &mut WindowHost, repeat, text: Option<&str>, modified: Option<&str>| {
-                handle_platform_key_press(
-                    host,
-                    key.clone(),
-                    KeyLocation::Standard,
-                    physical,
-                    repeat,
-                    key.clone(),
-                    text,
-                    modified,
-                    None,
-                );
-            };
-            press(&mut host, false, None, None);
-            press(&mut host, true, Some(" "), Some(" "));
-            handle_key_release(&mut host, physical);
+            let press =
+                |fx: &mut HostFixture, repeat, text: Option<&str>, modified: Option<&str>| {
+                    handle_platform_key_press(
+                        &mut fx.host,
+                        key.clone(),
+                        KeyLocation::Standard,
+                        PhysicalKey::Code(KeyCode::Space),
+                        repeat,
+                        key.clone(),
+                        text,
+                        modified,
+                        None,
+                    );
+                };
+            press(&mut fx, false, None, None);
+            press(&mut fx, true, Some(" "), Some(" "));
+            fx.release_key(KeyCode::Space);
             for (modifiers, text, modified) in [
                 (M::empty(), "\u{a0}", "\u{a0}"),
                 (M::empty(), " ", " "),
@@ -4438,44 +4145,37 @@ mod tests {
                 (M::CONTROL, " ", "\0"),
                 (M::ALT, " ", " "),
             ] {
-                handle_modifiers_changed(&mut host, modifiers);
-                press(&mut host, false, Some(text), Some(modified));
-                handle_key_release(&mut host, physical);
+                fx.modifiers_changed(modifiers);
+                press(&mut fx, false, Some(text), Some(modified));
+                fx.release_key(KeyCode::Space);
             }
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn intermediate_compose_space_does_not_enter_local_text_fields() {
-        let (mut host, _) = headless_host();
-        host.input.active_tab = Some(ViewId(1));
-        crate::window_host::command_palette::open_command_palette(&mut host);
+        let mut fx = HostFixture::new();
+        fx.host.input.active_tab = Some(fx.tab);
+        crate::window_host::command_palette::open_command_palette(&mut fx.host);
         let key = Key::Named(NamedKey::Space);
-        let physical = PhysicalKey::Code(KeyCode::Space);
         for text in [None, Some("\u{a0}")] {
             handle_platform_key_press(
-                &mut host,
+                &mut fx.host,
                 key.clone(),
                 KeyLocation::Standard,
-                physical,
+                PhysicalKey::Code(KeyCode::Space),
                 false,
                 key.clone(),
                 text,
                 text,
                 None,
             );
-            handle_key_release(&mut host, physical);
+            fx.release_key(KeyCode::Space);
             assert_eq!(
-                host.render
+                fx.host
+                    .render
                     .input_state
                     .lock()
                     .modals
@@ -4498,35 +4198,13 @@ mod tests {
                 b"\x1b[32;1:1;180u\x1b[32;1:2;32u\x1b[32;1:3u|",
             ),
         ] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let mut term = TestTerm::new_80x24();
-            term.process(mode);
-            let mut reader = attach_echo_pty(&mut host, tab, term.inner);
-            let timeout = Duration::from_secs(5);
-
+            let mut fx = HostFixture::echo_bytes(mode);
             let key = Key::Named(NamedKey::Space);
-            let physical = PhysicalKey::Code(KeyCode::Space);
             for (repeat, text) in [(false, "´"), (true, " ")] {
-                handle_key_press(
-                    &mut host,
-                    key.clone(),
-                    KeyLocation::Standard,
-                    physical,
-                    repeat,
-                    key.clone(),
-                    Some(text.into()),
-                );
+                fx.press_key_text(key.clone(), KeyCode::Space, repeat, key.clone(), Some(text));
             }
-            handle_key_release(&mut host, physical);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            fx.release_key(KeyCode::Space);
+            assert_eq!(fx.capture_pty(), expected);
         }
     }
 
@@ -4540,87 +4218,59 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (mut host, _) = headless_host();
-        let id = ViewId(1);
-        let (endpoint, _reader) = test_pty(id, term.inner, "exec cat");
-        host.input.endpoints.insert(id, endpoint);
-        host.input.active_tab = Some(id);
-        host.session.config.keybindings = Keybindings::from_config(vec![Keybinding {
-            key: KeySpec::Char('k'),
-            mods: ModifiersState::CONTROL.into(),
-            action: Some(Action::OpenSearch),
-        }]);
-        {
-            let mut state = host.render.input_state.lock();
-            std::sync::Arc::make_mut(&mut state.command_editor_config).enabled = true;
-            std::sync::Arc::make_mut(&mut state.command_editor_config).vim_mode = false;
-        }
-        let type_text = |host: &mut WindowHost| {
-            handle_key_press(
-                host,
+        let mut fx = HostFixture::cat(term.inner)
+            .with_keybindings(Keybindings::from_config(vec![Keybinding {
+                key: KeySpec::Char('k'),
+                mods: ModifiersState::CONTROL.into(),
+                action: Some(Action::OpenSearch),
+            }]))
+            .with_command_editor();
+        std::sync::Arc::make_mut(&mut fx.host.render.input_state.lock().command_editor_config)
+            .vim_mode = false;
+        let type_text = |fx: &mut HostFixture| {
+            fx.press_key_text(
                 Key::Character("x".into()),
-                KeyLocation::Standard,
-                PhysicalKey::Code(KeyCode::KeyX),
+                KeyCode::KeyX,
                 false,
                 Key::Character("x".into()),
-                Some("\u{00b4}x".into()),
+                Some("\u{00b4}x"),
             );
-            handle_ime_commit(host, "\u{754c}");
-        };
-        let draft = |host: &mut WindowHost| {
-            host.input
-                .endpoints
-                .get_mut(&id)
-                .unwrap()
-                .shell_editor
-                .editor
-                .view(&commands41::EditorSettings::default())
-                .text
+            handle_ime_commit(&mut fx.host, "\u{754c}");
         };
         let expected = "\u{00b4}x\u{754c}";
-        type_text(&mut host);
-        assert_eq!(draft(&mut host), expected);
+        type_text(&mut fx);
+        assert_eq!(fx.editor_text(), expected);
 
-        host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-            view_id: id,
+        fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
+            view_id: fx.tab,
             text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 0.0,
             duration_text: None,
             hovered_item: None,
         });
-        for key in [NamedKey::Escape, NamedKey::ArrowLeft] {
-            let physical = if key == NamedKey::Escape {
-                KeyCode::Escape
-            } else {
-                KeyCode::ArrowLeft
-            };
-            press_test_key(&mut host, Key::Named(key), physical, false);
+        for (key, code) in [
+            (NamedKey::Escape, KeyCode::Escape),
+            (NamedKey::ArrowLeft, KeyCode::ArrowLeft),
+        ] {
+            fx.press_key(Key::Named(key), code, false);
         }
-        assert!(host.render.input_state.lock().gutter_popup.is_none());
-        assert_eq!(draft(&mut host), expected);
+        assert!(fx.host.render.input_state.lock().gutter_popup.is_none());
+        assert_eq!(fx.editor_text(), expected);
 
-        host.keyboard.modifiers = ModifiersState::CONTROL;
-        press_test_key(&mut host, Key::Character("k".into()), KeyCode::KeyK, false);
-        assert!(
-            host.input.endpoints[&id]
-                .terminal
-                .lock()
-                .search()
-                .is_active()
-        );
-        assert_eq!(draft(&mut host), expected);
-        host.keyboard.modifiers = ModifiersState::empty();
-        type_text(&mut host);
-        assert_eq!(
-            host.input.endpoints[&id].terminal.lock().search().query(),
-            expected
-        );
+        fx.set_modifiers(ModifiersState::CONTROL);
+        fx.press_key(Key::Character("k".into()), KeyCode::KeyK, false);
+        assert!(fx.terminal().lock().search().is_active());
+        assert_eq!(fx.editor_text(), expected);
+        fx.set_modifiers(ModifiersState::empty());
+        type_text(&mut fx);
+        assert_eq!(fx.terminal().lock().search().query(), expected);
 
-        crate::window_host::command_palette::open_command_palette(&mut host);
-        type_text(&mut host);
+        crate::window_host::command_palette::open_command_palette(&mut fx.host);
+        type_text(&mut fx);
         assert_eq!(
-            host.render
+            fx.host
+                .render
                 .input_state
                 .lock()
                 .modals
@@ -4710,29 +4360,21 @@ mod tests {
     #[test]
     fn dec_modifier_press_reports_backpressure_without_an_orphan_release() {
         for headroom in [0, b"\x1b_:0040\x1b\\".len()] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let (mut endpoint, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
-            let release_room = endpoint.writer.reserve_write(headroom).unwrap();
-            let reservations = reserve_remaining_input(&mut endpoint.writer);
+            let mut fx = HostFixture::echo(dec_modifier_test_terminal());
+            let release_room = fx.endpoint_mut().writer.reserve_write(headroom).unwrap();
+            let reservations = reserve_remaining_input(&mut fx.endpoint_mut().writer);
             drop(release_room);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
 
-            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+            fx.modifiers_changed(ModifiersState::CONTROL);
             assert_eq!(
-                host.render.input_state.lock().toast.as_ref().unwrap().text,
-                "Terminal input was dropped: the queue is full"
+                fx.toast_text().as_deref(),
+                Some("Terminal input was dropped: the queue is full")
             );
-            assert!(host.keyboard.dec_modifier_owners[1].is_none());
+            assert!(fx.host.keyboard.dec_modifier_owners[1].is_none());
             drop(reservations);
 
-            handle_modifiers_changed(&mut host, ModifiersState::empty());
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(
-                capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
-                b"|"
-            );
+            fx.modifiers_changed(ModifiersState::empty());
+            assert_eq!(fx.capture_pty(), b"|");
         }
     }
 
@@ -4740,30 +4382,24 @@ mod tests {
     #[test]
     fn dec_modifier_release_reports_a_closed_writer() {
         for cleanup in [false, true] {
-            let (mut host, _) = headless_host();
-            let tab = ViewId(1);
-            let (endpoint, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
-            let shutdown = endpoint.writer.input_shutdown_handle();
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
-            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+            let mut fx = HostFixture::echo(dec_modifier_test_terminal());
+            let tab = fx.tab;
+            let shutdown = fx.endpoint().writer.input_shutdown_handle();
+            fx.modifiers_changed(ModifiersState::CONTROL);
             let press = b"\x1b_:0041\x1b\\";
-            assert_eq!(
-                read_pty_until(&mut reader, press, Duration::from_secs(5)),
-                press
-            );
+            assert_eq!(fx.read_pty_until(press), press);
             shutdown.stop();
 
             if cleanup {
-                release_tab_keys(&mut host, tab);
+                release_tab_keys(&mut fx.host, tab);
             } else {
-                handle_modifiers_changed(&mut host, ModifiersState::empty());
+                fx.modifiers_changed(ModifiersState::empty());
             }
             assert_eq!(
-                host.render.input_state.lock().toast.as_ref().unwrap().text,
-                "Terminal input was dropped: the writer is closed"
+                fx.toast_text().as_deref(),
+                Some("Terminal input was dropped: the writer is closed")
             );
-            assert!(host.keyboard.dec_modifier_owners[1].is_none());
+            assert!(fx.host.keyboard.dec_modifier_owners[1].is_none());
         }
     }
 
@@ -4821,37 +4457,34 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn empty_fish_prompt_keeps_editor_ownership_after_ctrl_c() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, mut reader) = ready_echo_pty(tab, term.inner);
-        let timeout = Duration::from_secs(5);
-        endpoint.shell_editor.shell = Some(hooks41::Shell::Fish);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
-            .enabled = true;
+        let mut fx = HostFixture::echo(term.inner).with_command_editor();
+        let tab = fx.tab;
+        fx.endpoint_mut().shell_editor.shell = Some(hooks41::Shell::Fish);
 
-        press_ctrl_c(&mut host);
-        let endpoint = &host.input.endpoints[&tab];
-        assert_eq!(endpoint.terminal.lock().shell_prompt_id(), prompt);
+        fx.press_ctrl_c();
+        assert_eq!(fx.terminal().lock().shell_prompt_id(), prompt);
         assert!(crate::window_host::shell_editing::shell_editing_active(
-            endpoint
+            fx.endpoint()
         ));
         assert_eq!(
-            crate::window_host::paste::insert_command_editor_text(&mut host, tab, "draft".into()),
+            crate::window_host::paste::insert_command_editor_text(
+                &mut fx.host,
+                tab,
+                "draft".into()
+            ),
             Ok(super::super::paste::EditorPasteOutcome::Applied)
         );
-        assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
+        assert_eq!(fx.read_pty_until(b"draft"), b"draft");
 
-        press_ctrl_c(&mut host);
+        fx.press_ctrl_c();
         assert!(!crate::window_host::shell_editing::shell_editing_active(
-            &host.input.endpoints[&tab]
+            fx.endpoint()
         ));
-        assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
+        assert_eq!(fx.read_pty_until(b"\x03"), b"\x03");
     }
 
     #[cfg(unix)]
@@ -5178,93 +4811,59 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn recording_confirmation_requires_a_fresh_enter_press() {
-        let (mut host, _) = headless_host();
-        let tab = ViewId(1);
-        let mut reader = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
-        let timeout = Duration::from_secs(5);
-
-        host.session
-            .splits
-            .add_single_tab(crate::window_host::TabId(1), ViewId(1), None);
-        host.sync_input_state();
-        host.set_test_cell_metrics(8, 16, 0);
+        let mut fx = HostFixture::echo_default();
+        let tab = fx.tab;
+        fx.set_cell_metrics(1, None);
+        fx.host.sync_input_state();
         let mut palette = crate::window_host::command_palette::command_palette_view();
         crate::window_host::command_palette::set_command_palette_query(
             &mut palette,
             "Toggle output recording".into(),
         );
-        host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
-        host.sync_palette_view();
+        fx.host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
+        fx.host.sync_palette_view();
 
-        let physical = PhysicalKey::Code(KeyCode::Enter);
-        let press = |host: &mut WindowHost, repeat| {
-            press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, repeat);
-        };
-        let size = host.metrics.window_size;
-        host.metrics.window_size.1 = 40;
-        press(&mut host, false);
-        assert!(host.render.input_state.lock().modals.recording.is_none());
+        let size = fx.host.metrics.window_size;
+        fx.host.metrics.window_size.1 = 40;
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+        assert!(fx.host.render.input_state.lock().modals.recording.is_none());
         assert!(
-            host.render
+            fx.host
+                .render
                 .input_state
                 .lock()
                 .modals
                 .command_palette()
                 .is_some()
         );
-        handle_key_release(&mut host, physical);
-        host.metrics.window_size = size;
-        press(&mut host, false);
-        assert!(host.render.input_state.lock().modals.recording.is_some());
+        fx.release_key(KeyCode::Enter);
+        fx.host.metrics.window_size = size;
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+        assert!(fx.host.render.input_state.lock().modals.recording.is_some());
         let dir = tempfile::tempdir().unwrap();
         crate::window_host::recording::show_recording_start_popup(
-            &mut host,
+            &mut fx.host,
             tab,
             dir.path().join("test-recording"),
         );
-        press(&mut host, true);
-        assert!(host.render.input_state.lock().modals.recording.is_some());
-        assert!(
-            host.input.endpoints[&tab].recording_start == super::super::state::RecordingStart::Idle
-        );
-        handle_key_release(&mut host, physical);
-        press(&mut host, false);
-        assert!(host.render.input_state.lock().modals.recording.is_some());
-        handle_key_release(&mut host, physical);
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+        assert!(fx.host.render.input_state.lock().modals.recording.is_some());
+        assert!(fx.endpoint().recording_start == super::super::state::RecordingStart::Idle);
+        fx.release_key(KeyCode::Enter);
+        fx.tap_key(Key::Named(NamedKey::Enter), KeyCode::Enter);
+        assert!(fx.host.render.input_state.lock().modals.recording.is_some());
         for height in [40, size.1] {
-            host.metrics.window_size.1 = height;
-            {
-                let layout = host.layout_metrics();
-                let geometry = layout.consent_geometry(host.metrics.window_size);
-                host.render
-                    .input_state
-                    .lock()
-                    .modals
-                    .recording
-                    .as_ref()
-                    .unwrap()
-                    .view()
-                    .acknowledge_if_readable(geometry, layout.gutter_width as f32, Instant::now());
-            }
-            press(&mut host, false);
+            fx.host.metrics.window_size.1 = height;
+            fx.present_active_dialog();
+            fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, false);
             if height == 40 {
-                assert!(host.render.input_state.lock().modals.recording.is_some());
-                handle_key_release(&mut host, physical);
+                assert!(fx.host.render.input_state.lock().modals.recording.is_some());
+                fx.release_key(KeyCode::Enter);
             }
         }
-        assert!(host.render.input_state.lock().modals.recording.is_none());
-        assert!(
-            host.input.endpoints[&tab].recording_start
-                == super::super::state::RecordingStart::Preparing
-        );
-        press(&mut host, true);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+        assert!(fx.host.render.input_state.lock().modals.recording.is_none());
+        assert!(fx.endpoint().recording_start == super::super::state::RecordingStart::Preparing);
+        fx.press_key(Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+        assert_eq!(fx.capture_pty(), b"|");
     }
 }

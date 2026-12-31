@@ -70,6 +70,15 @@ impl HostFixture {
         Self::echo(term.inner)
     }
 
+    pub(crate) fn echo_editor() -> Self {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+        Self::echo(term.inner)
+            .with_in_memory_clipboard()
+            .with_command_editor()
+    }
+
     pub(crate) fn cat(terminal: Terminal) -> Self {
         let mut fixture = Self::new();
         let (endpoint, reader) = test_pty(fixture.tab, terminal, "exec cat");
@@ -129,6 +138,27 @@ impl HostFixture {
         bytes: &[u8],
     ) {
         terminal41::TerminalProcessor::new().process_bytes(&mut self.terminal().lock(), bytes);
+    }
+
+    pub(crate) fn present_active_dialog(&self) {
+        let layout = self.host.layout_metrics();
+        let geometry = layout.consent_geometry(self.host.metrics.window_size);
+        let state = self.host.render.input_state.lock();
+        let overlays = state.overlays();
+        overlays.resolve().record_dialog_presentation(
+            renderer41::DialogPresentation::Complete,
+            geometry,
+            layout.gutter_width as f32,
+            std::time::Instant::now(),
+        );
+    }
+
+    pub(crate) fn editor_text(&self) -> String {
+        self.endpoint()
+            .shell_editor
+            .editor
+            .view(&commands41::EditorSettings::default())
+            .text
     }
 
     pub(crate) fn toast_text(&self) -> Option<String> {
