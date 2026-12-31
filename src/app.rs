@@ -52,6 +52,8 @@ mod tab_drop;
 mod tab_move;
 mod tab_preview;
 #[cfg(target_os = "linux")]
+mod wayland_activation;
+#[cfg(target_os = "linux")]
 mod wayland_registry;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
@@ -307,17 +309,23 @@ impl AppHost {
                 .next_step(&self.window_table, !self.moves.pending_moves.is_empty());
             match step {
                 Some(QuitStep::Review(address)) => {
-                    self.focus_window_for_quit(address);
-                    if let Some(host) = self.window_table.get_mut(address) {
+                    let needs_focus = self.window_table.get_mut(address).is_some_and(|host| {
                         host.review_quit_window();
+                        host.quit_review_needs_focus()
+                    });
+                    if needs_focus {
+                        self.focus_window_for_quit(address);
                     }
                     return;
                 }
                 Some(QuitStep::BeginClosing) => self.cancel_pending_windows_for_quit(),
                 Some(QuitStep::Commit(address)) => {
-                    self.focus_window_for_quit(address);
-                    if let Some(host) = self.window_table.get_mut(address) {
+                    let needs_focus = self.window_table.get_mut(address).is_some_and(|host| {
                         host.commit_quit_window();
+                        !host.session.should_exit
+                    });
+                    if needs_focus {
+                        self.focus_window_for_quit(address);
                     }
                     return;
                 }
@@ -330,6 +338,13 @@ impl AppHost {
         &mut self,
         address: WindowAddress,
     ) {
+        #[cfg(target_os = "linux")]
+        if self
+            .wayland
+            .activate_window(address, &self.window_table, Instant::now())
+        {
+            return;
+        }
         if let Some(host) = self.window_table.get_mut(address)
             && let Some(window) = &host.window
         {
@@ -347,6 +362,8 @@ impl AppHost {
         let Some(canceled) = self.quit.cancel(address) else {
             return false;
         };
+        #[cfg(target_os = "linux")]
+        self.wayland.cancel_activation();
         for address in canceled {
             if let Some(host) = self.window_table.get_mut(address) {
                 crate::window_host::reset_quit_recording_review(host);
@@ -420,6 +437,8 @@ impl AppHost {
             if let Some(dnd) = &mut self.wayland.tab_drag {
                 dnd.cancel_from(address);
             }
+            #[cfg(target_os = "linux")]
+            self.wayland.cancel_activation_for(address);
             self.drag.clear_desktop_tab_drag(&self.window_table, id);
             if self.drag.drop_slot_window == Some(address) {
                 self.drag.drop_slot_window = None;
@@ -1361,6 +1380,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
             keyboard.finish_batch();
         }
         #[cfg(target_os = "linux")]
+        self.wayland
+            .dispatch_activation(&self.window_table, Instant::now());
+        #[cfg(target_os = "linux")]
         if self.wayland.dispatch_wayland_registry() {
             self.drag.clear_tab_drop_slot(&self.window_table);
         }
@@ -1474,6 +1496,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let deadline = deadline
             .into_iter()
             .chain(self.drag.x11_tab_motion_deadline())
+            .chain(self.wayland.activation_dispatch_deadline(now))
             .chain(
                 self.wayland
                     .tab_drag

@@ -40,7 +40,7 @@ mod terminal_state;
 mod window_picker;
 
 #[cfg(target_os = "linux")]
-const DESKTOP_APP_ID: &str = "com.jesterhearts.term41";
+pub(crate) const DESKTOP_APP_ID: &str = "com.jesterhearts.term41";
 
 #[cfg(test)]
 pub(crate) use actions::run_local_action;

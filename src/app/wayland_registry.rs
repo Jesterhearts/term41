@@ -12,13 +12,15 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::HasDisplayHandle;
 
 use super::lock_keys::WaylandLockKeys;
+use super::wayland_activation::WaylandActivation;
 use super::wayland_tab_drag::WaylandTabDrag;
 
 #[derive(Default)]
 pub(super) struct WaylandState {
     pub(super) tab_drag: Option<WaylandTabDrag>,
     pub(super) lock_keys: Option<WaylandLockKeys>,
-    // The registry owns the display handle, so it must drop after both queues.
+    pub(super) activation: Option<WaylandActivation>,
+    // The registry owns the display handle, so it must drop after all queues.
     registry: Option<WaylandRegistry>,
 }
 
@@ -74,6 +76,7 @@ impl WaylandState {
         };
         self.tab_drag = WaylandTabDrag::new(&registry.connection, &registry.globals);
         self.lock_keys = Some(WaylandLockKeys::new(&registry.connection));
+        self.activation = WaylandActivation::new(&registry.connection, &registry.globals);
         self.registry = Some(registry);
         self.dispatch_wayland_registry();
     }
@@ -113,6 +116,9 @@ impl WaylandState {
                         if let Some(keyboard) = &mut self.lock_keys {
                             keyboard.add_seat(globals.registry(), name, version);
                         }
+                        if let Some(activation) = &mut self.activation {
+                            activation.add_seat(globals.registry(), name, version);
+                        }
                     }
                 }
                 SeatChange::Removed { name } => {
@@ -132,6 +138,20 @@ impl WaylandState {
                     }
                     if let Some(keyboard) = &mut self.lock_keys {
                         keyboard.remove_seat(name);
+                    }
+                    if let Some(activation) = &mut self.activation {
+                        activation.remove_seat(name);
+                        if !activation.has_seat()
+                            && let Some((next_name, next_version)) =
+                                globals.contents().with_list(|list| {
+                                    list.iter().find_map(|global| {
+                                        (global.interface == "wl_seat")
+                                            .then_some((global.name, global.version))
+                                    })
+                                })
+                        {
+                            activation.add_seat(globals.registry(), next_name, next_version);
+                        }
                     }
                 }
             }

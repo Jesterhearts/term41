@@ -258,6 +258,10 @@ Native input/IME event -> UI thread
    queue with reserved interrupt headroom so `Ctrl+C` still gets through during large pastes or
    reply bursts. Reply channels do not keep PTY input open once the user input handle drops, and
    guarded replies re-verify the foreground process group before each OS write.
+1. **Single-seat desktop input:** The desktop frontend targets single-user, single-seat sessions and
+   intentionally does not support multi-seat workflows. Platform integrations that bind Wayland
+   seats (such as drag-and-drop and window activation) track one active seat at a time and rebind
+   only if that seat is removed.
 
 ### 5. Windows, Tabs, Split Panes, and View Separation
 

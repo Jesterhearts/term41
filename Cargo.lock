@@ -5048,6 +5048,7 @@ dependencies = [
  "view41",
  "vtepp",
  "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.101.0",
  "winit",
  "x11rb 0.14.0",

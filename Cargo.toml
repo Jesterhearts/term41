@@ -196,13 +196,14 @@ ico            = "0.6.0"
 rfd = "0.18.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd            = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
-linux-handles41  = { workspace = true, features = ["wayland"] }
-percent-encoding = "2.3.2"
-tokio            = { workspace = true, features = ["process"] }
-wayland-client   = { workspace = true, features = ["system"] }
-x11rb            = { workspace = true, features = ["xkb"] }
-xkbcommon-dl     = "0.4.2"
+ashpd             = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "raw_handle", "wayland"] }
+linux-handles41   = { workspace = true, features = ["wayland"] }
+percent-encoding  = "2.3.2"
+tokio             = { workspace = true, features = ["process"] }
+wayland-client    = { workspace = true, features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+x11rb             = { workspace = true, features = ["xkb"] }
+xkbcommon-dl      = "0.4.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2            = { version = "0.6.5", default-features = false, features = ["std"] }

@@ -45,6 +45,13 @@ impl WindowClose {
         self.quit.is_some()
     }
 
+    pub(crate) fn quit_needs_focus(&self) -> bool {
+        matches!(
+            self.quit,
+            Some(QuitReview::Waiting | QuitReview::Sessions | QuitReview::Recordings)
+        )
+    }
+
     pub(crate) fn blocks_child_exit(&self) -> bool {
         self.recordings_pending() || self.waiting_for_confirmation || self.quit_pending()
     }
@@ -361,6 +368,10 @@ impl WindowHost {
     pub(crate) fn review_quit_window(&mut self) {
         self.session.close.quit = Some(QuitReview::Waiting);
         self.continue_quit_window();
+    }
+
+    pub(crate) fn quit_review_needs_focus(&self) -> bool {
+        !self.session.should_exit && self.session.close.quit_needs_focus()
     }
 
     fn continue_quit_window(&mut self) {
@@ -706,5 +717,20 @@ mod tests {
         window.request_close_window_sync(None);
         window.confirm_window_close(&[pane_a, pane_b]);
         assert!(window.session.should_exit);
+    }
+
+    #[test]
+    fn quit_review_needs_focus_only_when_window_prompts() {
+        let (mut single, messages) = window_with_tabs(&[ViewId(1)]);
+        single.review_quit_window();
+        assert!(!single.quit_review_needs_focus());
+        assert!(messages.try_iter().any(|event| matches!(
+            event,
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowApproved)
+        )));
+
+        let (mut multi, _messages) = window_with_tabs(&[ViewId(1), ViewId(2)]);
+        multi.review_quit_window();
+        assert!(multi.quit_review_needs_focus());
     }
 }
