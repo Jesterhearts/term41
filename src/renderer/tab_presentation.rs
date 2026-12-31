@@ -68,7 +68,7 @@ impl FramePresentationState {
             drop_slot: state.tab_drop_slot,
             hovered_button: state.tab_bar_hover(),
             tab_context_menu: state.tab_context_menu.clone(),
-            gutter_popup: state.gutter_popup.clone(),
+            gutter_popup: state.gutter_popup.as_ref().map(|popup| popup.view.clone()),
             command_editor: editing_tab
                 .and_then(|id| command_editor_view_for_input_tab(state, id))
                 .cloned(),

@@ -473,6 +473,108 @@ impl PaneSession {
         rx.recv().ok()
     }
 
+    pub(crate) fn clear_selection(&self) {
+        if self.input_mirror().has_selection_anchor {
+            self.run_host_command(terminal41::HostCommand::Selection(Box::new(
+                terminal41::SelectionCommand::Clear,
+            )));
+        }
+    }
+
+    pub(crate) fn clear_selection_if_revision(
+        &self,
+        revision: u64,
+    ) {
+        self.run_host_command(terminal41::HostCommand::Selection(Box::new(
+            terminal41::SelectionCommand::ClearIfRevision(revision),
+        )));
+    }
+
+    pub(crate) fn clear_selection_if_matches(
+        &self,
+        selection: terminal41::selection::Selection,
+        revision: u64,
+        expected_text: String,
+    ) -> bool {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::Selection(Box::new(
+            terminal41::SelectionCommand::ClearIfMatches {
+                selection,
+                revision,
+                expected_text,
+                reply,
+            },
+        )));
+        rx.recv().unwrap_or(false)
+    }
+
+    pub(crate) fn read_selection_copy(
+        &self,
+        presented: Option<Arc<terminal41::TermSnapshot>>,
+        output_synchronized_hint: bool,
+        clear_if_empty: bool,
+    ) -> terminal41::LiveSelectionRead {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::Selection(Box::new(
+            terminal41::SelectionCommand::ReadCopy {
+                presented,
+                output_synchronized_hint,
+                clear_if_empty,
+                reply,
+            },
+        )));
+        rx.recv().unwrap_or(terminal41::LiveSelectionRead {
+            has_selection: false,
+            copy: None,
+        })
+    }
+
+    pub(crate) fn snapshot_for_link_check(
+        &self,
+        output_synchronized_hint: bool,
+    ) -> Option<terminal41::TermSnapshot> {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::Selection(Box::new(
+            terminal41::SelectionCommand::SnapshotForLinkCheck {
+                output_synchronized_hint,
+                reply,
+            },
+        )));
+        rx.recv().ok().flatten()
+    }
+
+    pub(crate) fn run_selection_command<T>(
+        &self,
+        build: impl FnOnce(terminal41::HostReply<T>) -> terminal41::SelectionCommand,
+    ) -> Option<T> {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::Selection(Box::new(build(reply))));
+        rx.recv().ok()
+    }
+
+    pub(crate) fn open_gutter_popup(
+        &self,
+        presented: Option<Arc<terminal41::TermSnapshot>>,
+        output_synchronized_hint: bool,
+        screen_row: u32,
+        expected_geometry_generation: Option<u64>,
+        clear_previous_selection: bool,
+    ) -> terminal41::OpenGutterPopupOutcome {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::OpenGutterPopup(Box::new(
+            terminal41::OpenGutterPopupRequest {
+                presented,
+                output_synchronized_hint,
+                screen_row,
+                expected_geometry_generation,
+                clear_previous_selection,
+                reply,
+            },
+        )));
+        rx.recv()
+            .unwrap_or(terminal41::OpenGutterPopupOutcome::NoBlock)
+    }
+
     pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
         let owner = crate::session::PresenterId::next();
         self.presentation_owner = owner;
@@ -511,6 +613,7 @@ impl PaneSession {
             && self.paste_target_from_mirror(mirror) == target
     }
 
+    #[cfg(test)]
     pub(super) fn paste_target(
         &self,
         terminal: &Terminal,
@@ -780,6 +883,37 @@ pub(crate) struct UrlHoverModifiers {
     pub(crate) shift: bool,
 }
 
+/// Open gutter popup view paired with the live selection token installed when
+/// the popup opened, so dismissing the popup on any path automatically drops
+/// the retained selection text.
+pub(crate) struct GutterPopupState {
+    pub(crate) view: renderer41::GutterPopup,
+    pub(crate) selection_clear: Option<terminal41::LiveSelectionCopy>,
+}
+
+impl From<renderer41::GutterPopup> for GutterPopupState {
+    fn from(view: renderer41::GutterPopup) -> Self {
+        Self {
+            view,
+            selection_clear: None,
+        }
+    }
+}
+
+impl std::ops::Deref for GutterPopupState {
+    type Target = renderer41::GutterPopup;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+impl std::ops::DerefMut for GutterPopupState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.view
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SharedPresentation {
     pub(crate) command_editor_config: Arc<CommandEditorConfig>,
@@ -799,7 +933,7 @@ pub(crate) struct SharedPresentation {
     pub(crate) pointer_in_resize_border: bool,
     pub(crate) url_hover_modifiers: UrlHoverModifiers,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
-    pub(crate) gutter_popup: Option<renderer41::GutterPopup>,
+    pub(crate) gutter_popup: Option<GutterPopupState>,
     pub(crate) modals: ModalViews,
     pub(crate) toast: Option<ToastView>,
     pub(crate) preedit: Option<PreeditState>,
@@ -1288,7 +1422,8 @@ pub(crate) struct MouseRuntime {
     pub(in crate::window_host) last_titlebar_click: Option<(Instant, (f64, f64))>,
     pub(in crate::window_host) last_click_cell: Option<(u32, u32)>,
     pub(crate) overlay_mouse_press: Option<OverlayMousePress>,
-    pub(in crate::window_host) live_drag_anchor: Option<terminal41::selection::CapturedSelection>,
+    pub(in crate::window_host) live_drag_anchor:
+        Option<Arc<terminal41::selection::CapturedSelection>>,
     pub(in crate::window_host) click_count: u32,
     pub(in crate::window_host) left_drag_active: bool,
     pub(in crate::window_host) selection_drag_moved: bool,
@@ -1969,5 +2104,148 @@ mod tests {
         let mirror = pane.input_mirror();
         assert_eq!(mirror.mouse_tracking, terminal41::MouseTracking::Off);
         assert_eq!(mirror.pointer, default_pointer);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selection_commands_run_and_publish_input_mirror_on_running_worker() {
+        let mut term = terminal41::test_support::TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b[?1049hhello world\r\nsecond line");
+        let pane = super::super::test_support::test_running_pty(ViewId(1), term.inner, "exec cat");
+        assert!(!pane.input_mirror().has_selection);
+
+        let started = pane
+            .run_selection_command(|reply| {
+                terminal41::SelectionCommand::Start(terminal41::StartSelectionRequest {
+                    presented: None,
+                    output_synchronized_hint: false,
+                    col: 0,
+                    viewport_row: 0,
+                    expected_geometry_generation: Some(pane.input_mirror().geometry_generation),
+                    shift: false,
+                    alt: false,
+                    mode: terminal41::selection::SelectionMode::Char,
+                    reply,
+                })
+            })
+            .expect("start reply");
+        assert!(matches!(
+            started,
+            terminal41::StartSelectionOutcome::Live {
+                extended: false,
+                selection_started: true,
+                ..
+            }
+        ));
+        assert!(pane.input_mirror().has_selection_anchor);
+        assert!(!pane.input_mirror().has_selection);
+
+        let extended = pane
+            .run_selection_command(|reply| {
+                terminal41::SelectionCommand::ExtendDrag(terminal41::ExtendDragRequest {
+                    presented: None,
+                    output_synchronized_hint: false,
+                    col: 4,
+                    viewport_row: 0,
+                    expected_geometry_generation: Some(pane.input_mirror().geometry_generation),
+                    captured_cell: None,
+                    live_drag_anchor: None,
+                    reply,
+                })
+            })
+            .expect("extend reply");
+        assert!(matches!(extended, terminal41::ExtendDragOutcome::Live));
+        assert!(pane.input_mirror().has_selection);
+
+        let read = pane.read_selection_copy(None, false, false);
+        assert!(read.has_selection);
+        let copy = read.copy.expect("selection copy");
+        assert_eq!(copy.text, "hello");
+
+        assert!(!pane.clear_selection_if_matches(
+            copy.selection.clone(),
+            copy.revision,
+            "wrong".into()
+        ));
+        assert!(pane.input_mirror().has_selection);
+        assert!(pane.clear_selection_if_matches(copy.selection, copy.revision, copy.text));
+        assert!(!pane.input_mirror().has_selection);
+        assert!(!pane.input_mirror().has_selection_anchor);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_gutter_popup_selects_command_and_returns_block_on_running_worker() {
+        let mut term = terminal41::test_support::TestTerm::new(20, 4, 100, 16, 8);
+        term.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07",
+        );
+        let pane = super::super::test_support::test_running_pty(ViewId(1), term.inner, "exec cat");
+        assert!(!pane.input_mirror().has_selection);
+
+        // On a 4-row primary screen with 3 lines (prompt, output, blank cursor
+        // line), bottom alignment places the prompt at display row 1.
+        let outcome = pane.open_gutter_popup(
+            None,
+            false,
+            1,
+            Some(pane.input_mirror().geometry_generation),
+            false,
+        );
+        let terminal41::OpenGutterPopupOutcome::Opened(block) = outcome else {
+            panic!("expected gutter command block to open");
+        };
+        assert_eq!(block.output.as_deref(), Some("hi"));
+        assert!(block.selection_clear.is_some());
+        assert!(pane.input_mirror().has_selection);
+
+        // Even if synchronized output begins before the user clicks Copy in
+        // the gutter popup, the cleanup token returned when the popup opened
+        // still clears the highlighted command selection without a second read
+        // RPC.
+        let mut sync_term = terminal41::test_support::TestTerm::new(20, 4, 100, 16, 8);
+        sync_term.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;0\x07",
+        );
+        let mut sync_pane = super::super::test_support::test_running_pty(
+            ViewId(2),
+            sync_term.inner,
+            "stty raw -echo && printf '\\033[?2004h' && exec cat",
+        );
+        // Wait until the child switches the PTY to raw mode before writing
+        // raw escape sequences.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !sync_pane.input_mirror().bracketed_paste {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "raw PTY child did not become ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let terminal41::OpenGutterPopupOutcome::Opened(sync_block) = sync_pane.open_gutter_popup(
+            None,
+            false,
+            1,
+            Some(sync_pane.input_mirror().geometry_generation),
+            false,
+        ) else {
+            panic!("expected gutter command block to open");
+        };
+        let copy = sync_block
+            .selection_clear
+            .expect("popup open should capture cleanup token");
+        // Send DECSET 2026 through cat so synchronized update starts on the
+        // running worker, then wait for the mirror to reflect it.
+        sync_pane.writer.write(b"\x1b[?2026h").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while sync_pane.input_mirror().synchronized_update_since.is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "synchronized update did not publish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(sync_pane.clear_selection_if_matches(copy.selection, copy.revision, copy.text));
+        assert!(!sync_pane.input_mirror().has_selection);
     }
 }

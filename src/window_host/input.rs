@@ -4251,14 +4251,17 @@ mod tests {
         type_text(&mut fx);
         assert_eq!(fx.editor_text(), expected);
 
-        fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-            view_id: fx.tab,
-            text: Default::default(),
-            anchor_x: 0.0,
-            anchor_y: 0.0,
-            duration_text: None,
-            hovered_item: None,
-        });
+        fx.host.render.input_state.lock().gutter_popup = Some(
+            renderer41::GutterPopup {
+                view_id: fx.tab,
+                text: Default::default(),
+                anchor_x: 0.0,
+                anchor_y: 0.0,
+                duration_text: None,
+                hovered_item: None,
+            }
+            .into(),
+        );
         for (key, code) in [
             (NamedKey::Escape, KeyCode::Escape),
             (NamedKey::ArrowLeft, KeyCode::ArrowLeft),

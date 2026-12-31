@@ -123,7 +123,7 @@ impl crate::Terminal {
     pub fn select_command_for_prompt(
         &mut self,
         prompt: prompt::PromptRef,
-    ) {
+    ) -> bool {
         let mut selection = None;
         prompt::select_command_for_prompt(
             &mut selection,
@@ -133,6 +133,9 @@ impl crate::Terminal {
         );
         if selection.is_some() {
             self.set_selection(selection);
+            true
+        } else {
+            false
         }
     }
 }

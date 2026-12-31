@@ -905,7 +905,7 @@ fn commit_shell_edit(
             ));
         }
         if paste {
-            target.terminal.lock().clear_selection();
+            target.clear_selection();
             target.route.take_captured_selection();
         }
         if reset_viewport {

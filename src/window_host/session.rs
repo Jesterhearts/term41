@@ -1722,8 +1722,7 @@ impl WindowHost {
             if let Some(popup) = popup
                 && let Some(pane) = self.input.endpoints.get(&popup.view_id)
             {
-                pane.terminal.lock().clear_selection();
-                pane.wake_terminal();
+                pane.clear_selection();
             }
         }
 

@@ -1,5 +1,4 @@
 use terminal41::TermSnapshot;
-use terminal41::Terminal;
 use view41::ViewMetrics;
 use view41::ViewRect;
 use view41::ViewViewport;
@@ -109,18 +108,6 @@ pub(super) struct TerminalViewportGeometry {
 }
 
 impl TerminalViewportGeometry {
-    pub(super) fn live_in_rect(
-        layout: LayoutMetrics,
-        rect: ViewRect,
-        terminal: &Terminal,
-    ) -> Self {
-        let viewport = ViewViewport::live(layout.view_metrics(), rect, terminal);
-        Self {
-            viewport,
-            pitch_y: viewport.pitch_y(),
-        }
-    }
-
     pub(super) fn presented_in_rect(
         layout: LayoutMetrics,
         rect: ViewRect,

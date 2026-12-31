@@ -1404,14 +1404,17 @@ mod tests {
                     hovered_item: None,
                 });
             } else {
-                state.gutter_popup = Some(renderer41::GutterPopup {
-                    view_id: fx.tab,
-                    text: Default::default(),
-                    anchor_x: 0.0,
-                    anchor_y: 0.0,
-                    duration_text: None,
-                    hovered_item: None,
-                });
+                state.gutter_popup = Some(
+                    renderer41::GutterPopup {
+                        view_id: fx.tab,
+                        text: Default::default(),
+                        anchor_x: 0.0,
+                        anchor_y: 0.0,
+                        duration_text: None,
+                        hovered_item: None,
+                    }
+                    .into(),
+                );
             }
         }
         fx.tap_key(Key::Named(NamedKey::Enter), KeyCode::Enter);

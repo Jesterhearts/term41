@@ -798,14 +798,17 @@ fn outside_middle_press_dismisses_menus_without_pasting_primary_selection() {
     assert!(fx.host.render.input_state.lock().tab_context_menu.is_none());
     assert!(fx.endpoint().pending_local_paste.is_none());
 
-    fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-        view_id: fx.tab,
-        text: Default::default(),
-        anchor_x: 32.0,
-        anchor_y: 48.0,
-        duration_text: None,
-        hovered_item: None,
-    });
+    fx.host.render.input_state.lock().gutter_popup = Some(
+        renderer41::GutterPopup {
+            view_id: fx.tab,
+            text: Default::default(),
+            anchor_x: 32.0,
+            anchor_y: 48.0,
+            duration_text: None,
+            hovered_item: None,
+        }
+        .into(),
+    );
 
     fx.click(MouseButton::Middle);
     assert!(fx.host.render.input_state.lock().gutter_popup.is_none());

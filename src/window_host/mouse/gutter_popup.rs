@@ -11,8 +11,6 @@ use renderer41::TabMenuLayout;
 use terminal41::PasteMode;
 use terminal41::prompt::CommandBlockCommand;
 use terminal41::prompt::CommandTextSource;
-use terminal41::prompt::command_block_view_for_screen_row;
-use terminal41::prompt::rerun_text_for_prompt;
 
 use super::chrome::PointerChromeSnapshot;
 use crate::window_host::InputRuntime;
@@ -24,14 +22,14 @@ use crate::window_host::ViewId;
 use crate::window_host::WindowHost;
 use crate::window_host::command_runtime::command_editor_config;
 use crate::window_host::geometry::LayoutMetrics;
+use crate::window_host::geometry::TerminalViewportGeometry;
 use crate::window_host::input::emit_popup_rerun_paste;
 use crate::window_host::interaction::show_toast;
 use crate::window_host::interaction::update_gutter_popup;
 use crate::window_host::paste::EditorPasteOutcome;
 use crate::window_host::paste::insert_command_editor_paste;
 use crate::window_host::selection::clear_command_editor_selection_for_tab;
-use crate::window_host::selection::terminal_mouse_position;
-use crate::window_host::selection::terminal_scene_is_frozen;
+use crate::window_host::selection::terminal_scene_is_frozen_for_mirror;
 use crate::window_host::shell_editing::command_editor_ready;
 use crate::window_host::terminal_state::PasteTerminalState;
 
@@ -75,9 +73,8 @@ pub(super) fn open_gutter_popup(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return false;
     };
-    let mut guard = target.terminal.lock();
-    let terminal = &mut *guard;
-    if terminal_scene_is_frozen(target, terminal) {
+    let mirror = target.input_mirror();
+    if terminal_scene_is_frozen_for_mirror(target, &mirror) {
         return false;
     }
     // Command text is read from the live terminal, so only use a row that
@@ -85,63 +82,71 @@ pub(super) fn open_gutter_popup(
     let presented = target.route.presented_scene();
     let frame_missing =
         host.window.is_some() && (!chrome.active_pane_presented || presented.is_none());
-    let previous_popup_tab = chrome.gutter_popup_tab;
-    let frame_stale = presented
-        .as_ref()
-        .is_some_and(|scene| !terminal.matches_render_snapshot(&scene.snapshot));
-    if frame_missing || frame_stale {
+    if frame_missing {
         if let Some(window) = &host.window {
             window.request_redraw();
         }
         return false;
     }
-    let screen_row = terminal_mouse_position(
-        terminal,
-        chrome.layout,
-        chrome.active_pane_rect,
-        host.mouse.pos,
-    )
-    .row;
-    let Some(block) = command_block_view_for_screen_row(
-        terminal.active(),
-        terminal.viewport(),
-        terminal.viewport_offset(),
-        screen_row,
-        &terminal.pane().metadata.command_metas,
-    ) else {
-        return false;
+    let previous_popup_tab = chrome.gutter_popup_tab;
+    let geometry = match &presented {
+        Some(scene) => TerminalViewportGeometry::presented_in_rect(
+            chrome.layout,
+            chrome.active_pane_rect,
+            &scene.snapshot,
+        ),
+        None => TerminalViewportGeometry::from_mirror_in_rect(
+            chrome.layout,
+            chrome.active_pane_rect,
+            &mirror,
+        ),
     };
-    drop(presented);
+    let screen_row = geometry.mouse_position(host.mouse.pos).row;
+    let output_synchronized_hint = target
+        .snapshot_output
+        .lock()
+        .output_buffer()
+        .synchronized_update_active;
+    let expected_geometry_generation = presented.is_none().then_some(mirror.geometry_generation);
+    let block = match target.open_gutter_popup(
+        presented.map(|scene| scene.snapshot),
+        output_synchronized_hint,
+        screen_row,
+        expected_geometry_generation,
+        previous_popup_tab == Some(tab_id),
+    ) {
+        terminal41::OpenGutterPopupOutcome::FrameStale => {
+            if let Some(window) = &host.window {
+                window.request_redraw();
+            }
+            return false;
+        }
+        terminal41::OpenGutterPopupOutcome::NoBlock => return false,
+        terminal41::OpenGutterPopupOutcome::Opened(block) => *block,
+    };
     target.route.take_captured_selection();
-    if previous_popup_tab == Some(tab_id) {
-        terminal.clear_selection();
-    }
-    terminal.select_command_for_prompt(block.prompt);
     let duration_text = block.duration.map(format_duration);
-    let rerun = rerun_text_for_prompt(
-        block.prompt,
-        &terminal.pane().metadata.command_metas,
-        terminal.active(),
-    );
-    drop(guard);
     if previous_popup_tab.is_some_and(|previous| previous != tab_id) {
         close_gutter_popup(&host.render, &host.input);
     }
     clear_command_editor_selection_for_tab(host, tab_id);
     update_gutter_popup(
         &host.render,
-        Some(renderer41::GutterPopup {
-            view_id: tab_id,
-            text: Arc::new(GutterPopupText {
-                rerun,
-                command: block.command,
-                command_and_output: block.command_and_output,
-                output: block.output,
-            }),
-            anchor_x: host.mouse.pos.0.max(0.0) as f32,
-            anchor_y: host.mouse.pos.1.max(0.0) as f32,
-            duration_text,
-            hovered_item: None,
+        Some(crate::window_host::state::GutterPopupState {
+            view: renderer41::GutterPopup {
+                view_id: tab_id,
+                text: Arc::new(GutterPopupText {
+                    rerun: block.rerun,
+                    command: block.command,
+                    command_and_output: block.command_and_output,
+                    output: block.output,
+                }),
+                anchor_x: host.mouse.pos.0.max(0.0) as f32,
+                anchor_y: host.mouse.pos.1.max(0.0) as f32,
+                duration_text,
+                hovered_item: None,
+            },
+            selection_clear: block.selection_clear,
         }),
     );
     true
@@ -152,9 +157,9 @@ fn prepare_popup_rerun(
     tab_id: ViewId,
 ) -> Option<PasteTerminalState> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
-    let mut terminal = target.terminal.lock();
-    let state = target.paste_target(&terminal);
-    terminal.clear_selection();
+    let mirror = target.input_mirror();
+    let state = target.paste_target_from_mirror(&mirror);
+    target.clear_selection();
     target.route.take_captured_selection();
     Some(state)
 }
@@ -194,11 +199,12 @@ pub(super) fn execute_popup_action(
     let Some(popup) = popup else {
         return;
     };
-    let tab_id = popup.view_id;
+    let selection_clear = popup.selection_clear;
+    let tab_id = popup.view.view_id;
     if host.input.active_tab != Some(tab_id) {
         return;
     }
-    let text = &popup.text;
+    let text = &popup.view.text;
     match action {
         GutterMenuAction::Rerun => {
             let Some(expected) = prepare_popup_rerun(host, tab_id) else {
@@ -255,27 +261,21 @@ pub(super) fn execute_popup_action(
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
             };
-            let text_and_clear = {
-                let terminal = target.terminal.lock();
-                let screen = terminal.active();
-                let copy_text = match copy {
-                    GutterCopyAction::Command => text.command.clone().map(popup_copy_command_text),
-                    GutterCopyAction::CommandAndOutput => text.command_and_output.clone(),
-                    GutterCopyAction::Output => text.output.clone(),
-                };
-                let clear = terminal.selection().cloned().and_then(|selection| {
-                    let text = terminal41::selection::selection_text(Some(&selection), screen)?;
-                    Some((
-                        crate::window_host::selection::CopySelection::Terminal {
-                            selection,
-                            revision: terminal.selection_revision(),
-                        },
-                        text,
-                    ))
-                });
-                copy_text.map(|text| (text, clear))
+            let copy_text = match copy {
+                GutterCopyAction::Command => text.command.clone().map(popup_copy_command_text),
+                GutterCopyAction::CommandAndOutput => text.command_and_output.clone(),
+                GutterCopyAction::Output => text.output.clone(),
             };
-            let accepted = text_and_clear.is_some_and(|(text, clear)| {
+            let clear = selection_clear.map(|live| {
+                (
+                    crate::window_host::selection::CopySelection::Terminal {
+                        selection: live.selection,
+                        revision: live.revision,
+                    },
+                    live.text,
+                )
+            });
+            let accepted = copy_text.is_some_and(|text| {
                 crate::window_host::selection::start_clipboard_copy(
                     &target.clipboard,
                     &host.render.event_proxy,

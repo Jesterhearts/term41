@@ -33,14 +33,17 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
         tab,
         "recording".into(),
     );
-    fx.host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
-        view_id: tab,
-        text: Default::default(),
-        anchor_x: 0.0,
-        anchor_y: 50.0,
-        duration_text: None,
-        hovered_item: None,
-    });
+    fx.host.render.input_state.lock().gutter_popup = Some(
+        renderer41::GutterPopup {
+            view_id: tab,
+            text: Default::default(),
+            anchor_x: 0.0,
+            anchor_y: 50.0,
+            duration_text: None,
+            hovered_item: None,
+        }
+        .into(),
+    );
     let [terminal, editor, find, shortcut, other_key, window_key] = [
         KeyCode::KeyA,
         KeyCode::KeyB,
@@ -124,14 +127,17 @@ fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
             x: 0.0,
             hovered_item: Some(0),
         });
-        state.gutter_popup = Some(GutterPopup {
-            view_id,
-            text: Default::default(),
-            anchor_x: 0.0,
-            anchor_y: 50.0,
-            duration_text: None,
-            hovered_item: Some(0),
-        });
+        state.gutter_popup = Some(
+            GutterPopup {
+                view_id,
+                text: Default::default(),
+                anchor_x: 0.0,
+                anchor_y: 50.0,
+                duration_text: None,
+                hovered_item: Some(0),
+            }
+            .into(),
+        );
     }
 
     host.handle_window_event(

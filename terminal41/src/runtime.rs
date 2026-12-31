@@ -3900,4 +3900,158 @@ mod tests {
         assert!(stale_release.applied);
         assert_eq!(stale_release.host_bytes, b"\x1b[0&w");
     }
+
+    #[test]
+    fn selection_autoscroll_defers_when_geometry_generation_changes() {
+        let mut term = TestTerm::new(20, 4, 50, 16, 8);
+        for idx in 0..10 {
+            term.process(format!("line {idx}\r\n").as_bytes());
+        }
+        assert_eq!(term.scroll_viewport_up(3), 3);
+        let initial_offset = term.inner.viewport_offset();
+        let stale_gen = term.inner.input_mirror().geometry_generation;
+
+        // Start a live selection on the visible viewport.
+        let (start_tx, start_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::Selection(Box::new(crate::SelectionCommand::Start(
+                crate::StartSelectionRequest {
+                    presented: None,
+                    output_synchronized_hint: false,
+                    col: 0,
+                    viewport_row: 0,
+                    expected_geometry_generation: Some(stale_gen),
+                    shift: false,
+                    alt: false,
+                    mode: crate::selection::SelectionMode::Word,
+                    reply: start_tx,
+                },
+            ))),
+        );
+        assert!(matches!(
+            start_rx.recv().unwrap(),
+            crate::StartSelectionOutcome::Live {
+                selection_started: true,
+                ..
+            }
+        ));
+
+        // Height-only resize preserves the live selection while advancing
+        // geometry_generation.
+        term.inner.resize(20, 6);
+        assert!(term.inner.has_selection());
+        assert_ne!(term.inner.input_mirror().geometry_generation, stale_gen);
+        let offset_after_resize = term.inner.viewport_offset();
+
+        // A stale headless Start request rejects without replacing selection.
+        let (stale_start_tx, stale_start_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::Selection(Box::new(crate::SelectionCommand::Start(
+                crate::StartSelectionRequest {
+                    presented: None,
+                    output_synchronized_hint: false,
+                    col: 0,
+                    viewport_row: 3,
+                    expected_geometry_generation: Some(stale_gen),
+                    shift: false,
+                    alt: false,
+                    mode: crate::selection::SelectionMode::Char,
+                    reply: stale_start_tx,
+                },
+            ))),
+        );
+        assert!(matches!(
+            stale_start_rx.recv().unwrap(),
+            crate::StartSelectionOutcome::Stale
+        ));
+        assert!(term.inner.has_selection());
+
+        // An autoscroll request computed from the pre-resize mirror must defer
+        // without scrolling or extending to stale pre-resize coordinates.
+        let (scroll_tx, scroll_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::Selection(Box::new(crate::SelectionCommand::Autoscroll(
+                crate::SelectionAutoscrollRequest {
+                    direction_up: false,
+                    presented: None,
+                    captured: None,
+                    output_synchronized_hint: false,
+                    col: 0,
+                    viewport_row: 3,
+                    expected_geometry_generation: stale_gen,
+                    reply: scroll_tx,
+                },
+            ))),
+        );
+        assert!(matches!(
+            scroll_rx.recv().unwrap(),
+            crate::SelectionAutoscrollOutcome::WaitingForPresentation
+        ));
+        assert_eq!(term.inner.viewport_offset(), offset_after_resize);
+        assert!(initial_offset > 0);
+    }
+
+    #[test]
+    fn open_gutter_popup_omits_cleanup_token_when_prompt_has_no_selectable_command() {
+        let mut term = TestTerm::new(20, 4, 50, 16, 8);
+        // Prompt with no OSC 133;B command-start marker, plus an unrelated
+        // existing selection on the output line.
+        term.process(
+            b"\x1b]133;A\x07$ prompt\r\n\x1b]133;C\x07unrelated output\r\n\x1b]133;D;0\x07",
+        );
+        let (start_tx, start_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::Selection(Box::new(crate::SelectionCommand::Start(
+                crate::StartSelectionRequest {
+                    presented: None,
+                    output_synchronized_hint: false,
+                    col: 0,
+                    viewport_row: 2,
+                    expected_geometry_generation: None,
+                    shift: false,
+                    alt: false,
+                    mode: crate::selection::SelectionMode::Word,
+                    reply: start_tx,
+                },
+            ))),
+        );
+        assert!(matches!(
+            start_rx.recv().unwrap(),
+            crate::StartSelectionOutcome::Live {
+                selection_started: true,
+                ..
+            }
+        ));
+        let existing_revision = term.inner.selection_revision();
+
+        let (popup_tx, popup_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::OpenGutterPopup(Box::new(crate::OpenGutterPopupRequest {
+                presented: None,
+                output_synchronized_hint: false,
+                screen_row: 1,
+                expected_geometry_generation: None,
+                clear_previous_selection: false,
+                reply: popup_tx,
+            })),
+        );
+        let crate::OpenGutterPopupOutcome::Opened(block) = popup_rx.recv().unwrap() else {
+            panic!("expected gutter popup block to open");
+        };
+        assert_eq!(term.inner.selection_revision(), existing_revision);
+        assert!(
+            block.selection_clear.is_none(),
+            "must not capture unrelated selection as gutter cleanup token"
+        );
+    }
 }

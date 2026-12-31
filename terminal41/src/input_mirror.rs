@@ -459,6 +459,9 @@ pub struct InputMirror {
     pub notifications_enabled: bool,
     pub search_active: bool,
     pub has_selection: bool,
+    /// Whether any live selection exists (including an empty single-cell drag
+    /// anchor before pointer motion expands it).
+    pub has_selection_anchor: bool,
     pub viewport_offset: u32,
     pub host_resize_epoch: u64,
     /// Monotonic counter incremented on every host- or protocol-driven
@@ -507,6 +510,7 @@ impl InputMirror {
             notifications_enabled: pane.protocol.feature_permissions.notifications,
             search_active: false,
             has_selection: false,
+            has_selection_anchor: false,
             viewport_offset: 0,
             host_resize_epoch: 0,
             geometry_generation: pane.geometry_generation,
@@ -527,6 +531,7 @@ impl InputMirror {
         Self {
             search_active: view.search().is_active(),
             has_selection: view.has_selection(),
+            has_selection_anchor: view.selection().is_some(),
             viewport_offset: view.viewport_offset(pane),
             host_resize_epoch: view.host_resize_epoch,
             ..Self::capture_pane(pane)

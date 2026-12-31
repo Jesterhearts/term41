@@ -123,7 +123,7 @@ use super::selection::start_terminal_selection;
 #[cfg(test)]
 use super::selection::status_line_at_pointer;
 #[cfg(test)]
-use super::selection::terminal_scene_is_frozen;
+use super::selection::terminal_scene_is_frozen_for_mirror;
 use crate::app_events::WindowLifecycleEvent;
 use crate::session::PresentedTerminalScene;
 use crate::window_host::geometry::LayoutMetrics;
@@ -267,23 +267,24 @@ fn move_terminal_pointer(
     let modifiers = reporting::mouse_modifiers(&host.keyboard);
     let mirror = target.input_mirror();
     let dragging_selection = pointer.mouse.left_drag_active && host.input.active_tab == Some(tab);
-    let (selection, report, autoscroll) = target.route.with_presentation(|scene, captured| {
-        let snapshot = PointerTerminalSnapshot::capture(target, &mirror, scene, pointer);
-        motion.hit =
-            terminal_pointer_hit(tab, chrome.layout, pane_rect, pointer.mouse.pos, snapshot);
-        if !ready {
-            return (SelectionExtension::Unchanged, None, None);
-        }
-        if matches!(motion.hit, PointerHit::Status) {
-            return (SelectionExtension::Unchanged, None, None);
-        }
+    let scene = target.route.presented_scene();
+    let snapshot = PointerTerminalSnapshot::capture(target, &mirror, scene.as_ref(), pointer);
+    motion.hit = terminal_pointer_hit(tab, chrome.layout, pane_rect, pointer.mouse.pos, snapshot);
+    let (selection, report, autoscroll) = if !ready || matches!(motion.hit, PointerHit::Status) {
+        (SelectionExtension::Unchanged, None, None)
+    } else {
         let (selection, autoscroll) = if dragging_selection {
-            let shared_terminal = target.terminal.clone();
-            let mut terminal = shared_terminal.lock();
-            let selection =
-                extend_pointer_selection(pointer, target, &mut terminal, scene, captured);
+            let selection = extend_pointer_selection(pointer, target, &mirror);
             let autoscroll = if selection != SelectionExtension::Unchanged {
-                pointer_autoscroll_direction(pointer, target, &terminal, scene, captured.is_some())
+                let updated_mirror = target.input_mirror();
+                let (scene_after, captured_after) = target.route.presentation_snapshot();
+                pointer_autoscroll_direction(
+                    pointer,
+                    target,
+                    &updated_mirror,
+                    scene_after.as_ref(),
+                    captured_after.is_some(),
+                )
             } else {
                 None
             };
@@ -294,12 +295,12 @@ fn move_terminal_pointer(
         let report = if selection == SelectionExtension::Unchanged
             && !matches!(motion.hit, PointerHit::Find(_))
         {
-            app_mouse_motion_at(target, &mirror, scene, pointer, modifiers.shift)
+            app_mouse_motion_at(target, &mirror, scene.as_ref(), pointer, modifiers.shift)
         } else {
             None
         };
         (selection, report, autoscroll)
-    });
+    };
     if matches!(motion.hit, PointerHit::Status) {
         set_selection_autoscroll_direction(&mut host.mouse, None);
     }
@@ -2380,7 +2381,7 @@ mod displayed_selection_tests {
             fx.process_terminal_bytes(b"\x1b[?1049l\x1b]133;A\x07$ \x1b]133;B;term41=test\x07");
         }
         assert_eq!(
-            terminal_scene_is_frozen(fx.endpoint(), &fx.terminal().lock()),
+            terminal_scene_is_frozen_for_mirror(fx.endpoint(), &fx.endpoint().input_mirror()),
             synchronized
         );
         if resumes_editor {
@@ -2604,7 +2605,10 @@ mod displayed_selection_tests {
                 let terminal = fx.terminal();
                 let mut terminal = terminal.lock();
                 terminal41::TerminalProcessor::new().process_bytes(&mut terminal, update);
-                assert!(!terminal_scene_is_frozen(fx.endpoint(), &terminal));
+                assert!(!terminal_scene_is_frozen_for_mirror(
+                    fx.endpoint(),
+                    &terminal.input_mirror(),
+                ));
                 assert!(!terminal.matches_render_snapshot(&snapshot));
                 let (_, next) = terminal41::terminal_snapshot_buffer(&mut terminal);
                 crate::session::PresentedTerminalScene {

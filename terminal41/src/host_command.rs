@@ -1,5 +1,8 @@
 //! Typed host-originated commands executed on the terminal worker task.
 
+mod gutter;
+mod selection;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::io;
@@ -13,6 +16,10 @@ use clip41::ClipboardKind;
 use clip41::mime::PasteFormats;
 use config41::Config;
 use config41::FeaturePermissions;
+pub use gutter::GutterCommandBlock;
+pub use gutter::OpenGutterPopupOutcome;
+pub use gutter::OpenGutterPopupRequest;
+use gutter::execute_open_gutter_popup;
 use pty_pipe41::EditKeyRun;
 use pty_pipe41::InputDelivery;
 use pty_pipe41::PtyForeground;
@@ -20,6 +27,17 @@ use pty_pipe41::PtyGeometry;
 use pty_pipe41::PtyInputHandle;
 use pty_pipe41::PtyResize;
 use pty_pipe41::WriteReservation;
+pub use selection::ExtendDragOutcome;
+pub use selection::ExtendDragRequest;
+pub use selection::LiveSelectionCopy;
+pub use selection::LiveSelectionRead;
+pub use selection::SelectionAutoscrollOutcome;
+pub use selection::SelectionAutoscrollRequest;
+pub use selection::SelectionCommand;
+use selection::SelectionReply;
+pub use selection::StartSelectionOutcome;
+pub use selection::StartSelectionRequest;
+use selection::execute_selection_command;
 
 use crate::C1Mode;
 use crate::GlyphCoverage;
@@ -383,6 +401,11 @@ pub enum HostCommand {
         input: LocatorInput,
         reply: HostReply<LocatorInputResult>,
     },
+    /// Run a typed selection query or mutation on the terminal worker task.
+    Selection(Box<SelectionCommand>),
+    /// Validate the clicked frame, select the clicked command block, and
+    /// extract its gutter popup text on the terminal worker task.
+    OpenGutterPopup(Box<OpenGutterPopupRequest>),
     /// Deliver queued Kitty graphics file denial replies in order.
     KittyFileDenials {
         replies: Vec<Vec<u8>>,
@@ -445,6 +468,8 @@ impl HostCommand {
             | Self::EchoKeyboardInput(_)
             | Self::CommitPaste(_)
             | Self::LocatorInput { .. }
+            | Self::Selection(_)
+            | Self::OpenGutterPopup(_)
             | Self::KittyFileDenials { .. }
             | Self::ApplyKittyFile { .. } => None,
         }
@@ -513,6 +538,8 @@ pub(crate) enum PostPublishReply {
         Result<CommitPasteResult, CommitPasteError>,
     ),
     LocatorInput(HostReply<LocatorInputResult>, LocatorInputResult),
+    Selection(SelectionReply),
+    OpenGutterPopup(HostReply<OpenGutterPopupOutcome>, OpenGutterPopupOutcome),
 }
 
 impl PostPublishReply {
@@ -523,6 +550,8 @@ impl PostPublishReply {
             Self::LocalEcho(tx, result) => tx.send(result),
             Self::CommitPaste(tx, result) => tx.send(result),
             Self::LocatorInput(tx, result) => tx.send(result),
+            Self::Selection(reply) => reply.deliver(),
+            Self::OpenGutterPopup(tx, outcome) => tx.send(outcome),
         }
     }
 }
@@ -896,7 +925,9 @@ pub(crate) fn execute_host_command(
         | HostCommand::ApplySettings { .. }
         | HostCommand::SetFeaturePermissions(_)
         | HostCommand::SetHostResizePermission(_)
-        | HostCommand::LocatorInput { .. } => {
+        | HostCommand::LocatorInput { .. }
+        | HostCommand::Selection(_)
+        | HostCommand::OpenGutterPopup(_) => {
             check_mirror = true;
             (
                 Some(crate::InputMirror::capture_pane(&terminal.pane)),
@@ -1075,6 +1106,13 @@ pub(crate) fn execute_host_command(
         HostCommand::LocatorInput { input, reply: tx } => {
             let result = execute_locator_input(terminal, input);
             reply = Some(PostPublishReply::LocatorInput(tx, result));
+        }
+        HostCommand::Selection(command) => {
+            reply = execute_selection_command(terminal, *command).map(PostPublishReply::Selection);
+        }
+        HostCommand::OpenGutterPopup(request) => {
+            let (tx, outcome) = execute_open_gutter_popup(terminal, *request);
+            reply = Some(PostPublishReply::OpenGutterPopup(tx, outcome));
         }
         HostCommand::KittyFileDenials { replies, slot } => {
             for reply_bytes in replies {

@@ -40,7 +40,7 @@ pub(crate) fn update_tab_context_menu(
 
 pub(crate) fn update_gutter_popup(
     render: &RenderRuntime,
-    popup: Option<renderer41::GutterPopup>,
+    popup: Option<super::state::GutterPopupState>,
 ) {
     render.input_state.lock().gutter_popup = popup;
 }

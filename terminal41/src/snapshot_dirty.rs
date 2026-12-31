@@ -274,6 +274,7 @@ pub(crate) struct InputContextState {
 struct ViewInputContext {
     search_active: bool,
     has_selection: bool,
+    has_selection_anchor: bool,
     viewport_offset: u32,
 }
 
@@ -285,6 +286,7 @@ impl ViewInputContext {
         Self {
             search_active: view.search().is_active(),
             has_selection: view.has_selection(),
+            has_selection_anchor: view.selection().is_some(),
             viewport_offset: view.viewport_offset(pane),
         }
     }
