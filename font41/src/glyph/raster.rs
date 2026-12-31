@@ -9,6 +9,8 @@ use resvg::tiny_skia::Transform;
 use super::Glyph;
 use super::Size;
 use crate::RasterizedGlyph;
+use crate::outline::OutlinePoint;
+use crate::outline::PointKind;
 use crate::outline::append_contour;
 use crate::outline::map_point;
 
@@ -202,10 +204,14 @@ pub(super) fn outline_path(
         budget.edge(previous, start)?;
         append_contour(
             &mut path,
-            points
-                .into_iter()
-                .map(|(pos, on_curve)| (pos.x, pos.y, on_curve)),
-            0.,
+            points.into_iter().map(|(pos, on_curve)| OutlinePoint {
+                position: pos,
+                kind: if on_curve {
+                    PointKind::OnCurve
+                } else {
+                    PointKind::QuadControl
+                },
+            }),
         );
     }
     if !budget.within_row_limit() {

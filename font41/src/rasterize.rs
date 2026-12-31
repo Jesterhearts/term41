@@ -5,7 +5,6 @@ use read_fonts::TableProvider;
 use read_fonts::types::GlyphId;
 use resvg::tiny_skia::FillRule;
 use resvg::tiny_skia::Paint;
-use resvg::tiny_skia::PathBuilder;
 use resvg::tiny_skia::Pixmap;
 use resvg::tiny_skia::Transform;
 
@@ -21,8 +20,8 @@ use crate::legacy;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
 use crate::outline::Outline;
-use crate::outline::append_contour;
 use crate::outline::collect_outline;
+use crate::outline::outline_raster_path;
 use crate::svg;
 
 pub(crate) const MAX_GLYPH_PIXELS: u32 = 4 * 1024 * 1024;
@@ -387,16 +386,13 @@ pub(crate) fn outline_raster_x_bounds(
     glyph_id: u16,
     scale: f32,
     x_scale: f32,
-    supersample: u32,
 ) -> Option<(f32, f32)> {
     let [left, _, right, _] = outline_glyph_bounds(font, glyph_id, scale)?;
-    // The path starts inside the bitmap padding, and stem darkening can
-    // extend it further at sharp corners.
-    let inset = OUTLINE_INSET_SS_PX / supersample as f32;
-    let darkening = 2.0 * STEM_DARKEN_SS_PX / supersample as f32;
+    // Stem darkening can extend sharp corners by up to twice the normal offset.
+    let darkening = 2.0 * STEM_DARKEN_PX;
     Some((
-        ((left + inset - darkening) * x_scale).floor(),
-        ((right + inset + darkening) * x_scale).ceil(),
+        ((left - darkening) * x_scale).floor(),
+        ((right + darkening) * x_scale).ceil(),
     ))
 }
 
@@ -413,17 +409,25 @@ fn rasterize_outline(
     let Some([left, bottom, right, top]) = outline.bounds(1.0) else {
         return RasterizedGlyph::empty();
     };
-    // Extra padding keeps expanded contours away from the bitmap edges.
-    // Shift the bearings with the padding so the glyph stays on its baseline.
-    let (padding, extra_darkening) = if synthetic_bold {
-        (1.0, SYNTHETIC_BOLD_PX)
-    } else {
-        (0.0, 0.0)
-    };
-    let x_min = (left * scale_x * x_scale).floor() - padding;
-    let y_max = (top * scale_y).ceil() + padding;
-    let width = (((right * scale_x * x_scale).ceil() + padding - x_min) as i32).saturating_add(2);
-    let height = ((y_max - (bottom * scale_y).floor() + padding) as i32).saturating_add(2);
+    let darkening_px = STEM_DARKEN_PX
+        + if synthetic_bold {
+            SYNTHETIC_BOLD_PX
+        } else {
+            0.0
+        };
+    // Mitered corners can extend up to twice the normal offset. Pad every side
+    // in display pixels and shift bearings to keep the glyph aligned.
+    let padding_y = (2.0 * darkening_px).ceil();
+    let padding_x = (2.0 * darkening_px * x_scale.max(1.0)).ceil();
+    let x_min = (left * scale_x * x_scale).floor() - padding_x;
+    let x_max = (right * scale_x * x_scale).ceil() + padding_x;
+    let y_min = (bottom * scale_y).floor() - padding_y;
+    let y_max = (top * scale_y).ceil() + padding_y;
+    if ![x_min, x_max, y_min, y_max].into_iter().all(f32::is_finite) {
+        return RasterizedGlyph::empty();
+    }
+    let width = (x_max - x_min) as i32;
+    let height = (y_max - y_min) as i32;
 
     let Some((ss_w, ss_h, ss)) =
         supersampled_dimensions(width, height, supersample, MAX_GLYPH_PIXELS)
@@ -434,23 +438,16 @@ fn rasterize_outline(
     // Rasterize at supersampled resolution then downsample.
     let ss_scale_x = scale_x * ss as f32;
     let ss_scale_y = scale_y * ss as f32;
-    let darkening = STEM_DARKEN_SS_PX + extra_darkening * ss as f32;
+    let darkening = darkening_px * ss as f32;
     let x_origin = if x_scale == 1.0 {
         x_min * ss as f32
     } else {
         0.0
     };
     let y_origin = y_max * ss as f32;
-    let mut builder = PathBuilder::new();
-    for contour in outline.contours() {
-        let points = contour.iter().map(|point| {
-            let x = point.position.x * ss_scale_x - x_origin + OUTLINE_INSET_SS_PX;
-            let y = y_origin - point.position.y * ss_scale_y + OUTLINE_INSET_SS_PX;
-            (x, y, point.on_curve)
-        });
-        append_contour(&mut builder, points, darkening);
-    }
-    let Some(path) = builder.finish() else {
+    let Some(path) = outline_raster_path(
+        outline, ss_scale_x, ss_scale_y, x_origin, y_origin, darkening,
+    ) else {
         return RasterizedGlyph::empty();
     };
     let transform = if x_scale == 1.0 {
@@ -522,11 +519,10 @@ pub(crate) fn downsample_alpha_to_rgba(
     bitmap
 }
 
-/// Stem darkening amount in supersample pixels. Each contour point is moved
+/// Stem darkening amount in display pixels. Each contour point is moved
 /// outward along its vertex normal by this amount, uniformly thickening
-/// stems. 0.4 supersample px = 0.2 display pixels at SUPERSAMPLE=2.
-const STEM_DARKEN_SS_PX: f32 = 0.4;
-const OUTLINE_INSET_SS_PX: f32 = 1.0;
+/// stems regardless of supersampling level.
+const STEM_DARKEN_PX: f32 = 0.2;
 const SYNTHETIC_BOLD_PX: f32 = 0.45;
 
 /// Keep the existing one-pixel horizontal dilation for color glyphs.
@@ -619,4 +615,83 @@ fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
             .sum::<u64>()
     };
     assert!(ink(true) > ink(false));
+}
+
+#[cfg(test)]
+#[test]
+fn stem_darkening_and_bounds_stay_consistent_across_supersampling() {
+    let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
+    let loca = font.loca(None).unwrap();
+    let glyf = font.glyf().unwrap();
+    let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'H'));
+    let outline =
+        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let scale = 18.0 / f32::from(font.head().unwrap().units_per_em());
+
+    // Exact path geometry in display pixels must be invariant across all
+    // supersampling factors.
+    let base_path = outline_raster_path(&outline, scale, scale, 0.0, 0.0, STEM_DARKEN_PX).unwrap();
+    let base_bounds = base_path.bounds();
+    for ss in [2, 4, 8] {
+        let factor = ss as f32;
+        let ss_path = outline_raster_path(
+            &outline,
+            scale * factor,
+            scale * factor,
+            0.0,
+            0.0,
+            STEM_DARKEN_PX * factor,
+        )
+        .unwrap();
+        let bounds = ss_path.bounds();
+        assert!((bounds.left() / factor - base_bounds.left()).abs() < 1e-4);
+        assert!((bounds.top() / factor - base_bounds.top()).abs() < 1e-4);
+        assert!((bounds.right() / factor - base_bounds.right()).abs() < 1e-4);
+        assert!((bounds.bottom() / factor - base_bounds.bottom()).abs() < 1e-4);
+    }
+
+    let scale_large = 36.0 / f32::from(font.head().unwrap().units_per_em());
+    let rasters: Vec<_> = [1, 2, 4, 8]
+        .map(|ss| rasterize_outline(&outline, scale_large, ss, false, 1.0, [1.0; 2]))
+        .into_iter()
+        .collect();
+    for raster in &rasters[1..] {
+        assert_eq!(
+            (raster.width, raster.height),
+            (rasters[0].width, rasters[0].height)
+        );
+        assert_eq!(
+            (raster.bearing_x, raster.bearing_y),
+            (rasters[0].bearing_x, rasters[0].bearing_y)
+        );
+    }
+    let ink = |raster: &RasterizedGlyph| -> f64 {
+        raster
+            .bitmap
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .map(|&a| f64::from(a))
+            .sum()
+    };
+    let ink_2 = ink(&rasters[1]);
+    let ink_4 = ink(&rasters[2]);
+    let ink_8 = ink(&rasters[3]);
+    assert!(
+        (ink_2 - ink_8).abs() / ink_8 < 0.04,
+        "ss=2 ink {ink_2} vs ss=8 ink {ink_8}"
+    );
+    assert!(
+        (ink_4 - ink_8).abs() / ink_8 < 0.04,
+        "ss=4 ink {ink_4} vs ss=8 ink {ink_8}"
+    );
+
+    let bounds = outline_raster_x_bounds(&font, id.to_u32() as u16, scale, 1.0).unwrap();
+    let one = crate::FontSystem::embedded(18.0, 1);
+    let mut eight = crate::FontSystem::embedded(18.0, 8);
+    let glyph = eight
+        .shape_row(&[smol_str::SmolStr::new("H")], &[crate::CellAttrs::empty()])
+        .remove(0);
+    assert_eq!(one.outline_x_bounds(&glyph), eight.outline_x_bounds(&glyph));
+    assert_eq!(one.outline_x_bounds(&glyph), Some(bounds));
 }

@@ -8,10 +8,18 @@ use resvg::tiny_skia::PathBuilder;
 use resvg::tiny_skia::Point;
 use resvg::tiny_skia::Transform;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointKind {
+    OnCurve,
+    QuadControl,
+    #[cfg_attr(not(test), expect(dead_code))]
+    CubicControl,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OutlinePoint {
     pub(crate) position: Point,
-    pub(crate) on_curve: bool,
+    pub(crate) kind: PointKind,
 }
 
 #[derive(Default)]
@@ -89,7 +97,11 @@ impl Outline {
                             .take(previous - base)
                             .map(|point| OutlinePoint {
                                 position: Point::from_xy(point.x as f32, point.y as f32),
-                                on_curve: point.on_curve,
+                                kind: if point.on_curve {
+                                    PointKind::OnCurve
+                                } else {
+                                    PointKind::QuadControl
+                                },
                             }),
                     );
                 (self.points.len() == previous).then_some(())
@@ -159,134 +171,510 @@ pub(crate) fn outline_path(
     for contour in outline.contours() {
         append_contour(
             &mut path,
-            contour.iter().map(|point| {
-                let Point { x, y } = map_point(transform, point.position);
-                (x, y, point.on_curve)
+            contour.iter().map(|point| OutlinePoint {
+                position: map_point(transform, point.position),
+                kind: point.kind,
             }),
-            0.,
         );
+    }
+    path.finish()
+}
+
+/// Build a supersampled raster path from an outline, flipping Y into screen
+/// space and expanding contours outward by `embolden` supersampled pixels.
+pub(crate) fn outline_raster_path(
+    outline: &Outline,
+    scale_x: f32,
+    scale_y: f32,
+    x_origin: f32,
+    y_origin: f32,
+    embolden: f32,
+) -> Option<Path> {
+    let mut contours: Vec<Vec<OutlinePoint>> = outline
+        .contours()
+        .map(|contour| {
+            expand_contour(contour.iter().map(|point| OutlinePoint {
+                position: Point::from_xy(
+                    point.position.x * scale_x - x_origin,
+                    y_origin - point.position.y * scale_y,
+                ),
+                kind: point.kind,
+            }))
+        })
+        .filter(|contour| !contour.is_empty())
+        .collect();
+
+    if embolden > 0.0 {
+        embolden_contours(&mut contours, embolden);
+    }
+
+    let mut path = PathBuilder::new();
+    for contour in &contours {
+        emit_contour(&mut path, contour);
     }
     path.finish()
 }
 
 pub(crate) fn append_contour(
     pb: &mut PathBuilder,
-    points: impl IntoIterator<Item = (f32, f32, bool)>,
-    embolden: f32,
+    points: impl IntoIterator<Item = OutlinePoint>,
 ) {
-    let mut expanded: Vec<(f32, f32, bool)> = Vec::new();
-    for (px, py, on_curve) in points {
-        if !on_curve && let Some(&(lx, ly, false)) = expanded.last() {
-            expanded.push(((lx + px) / 2.0, (ly + py) / 2.0, true));
+    let expanded = expand_contour(points);
+    emit_contour(pb, &expanded);
+}
+
+fn expand_contour(points: impl IntoIterator<Item = OutlinePoint>) -> Vec<OutlinePoint> {
+    let mut expanded: Vec<OutlinePoint> = Vec::new();
+    for point in points {
+        if point.kind == PointKind::QuadControl
+            && let Some(&last) = expanded.last()
+            && last.kind == PointKind::QuadControl
+        {
+            expanded.push(OutlinePoint {
+                position: Point::from_xy(
+                    (last.position.x + point.position.x) * 0.5,
+                    (last.position.y + point.position.y) * 0.5,
+                ),
+                kind: PointKind::OnCurve,
+            });
         }
-        expanded.push((px, py, on_curve));
+        expanded.push(point);
     }
 
-    if expanded.is_empty() {
-        return;
+    if expanded.len() >= 2 {
+        let first = expanded[0];
+        let last = *expanded.last().unwrap();
+        if last.kind == PointKind::QuadControl && first.kind == PointKind::QuadControl {
+            expanded.push(OutlinePoint {
+                position: Point::from_xy(
+                    (last.position.x + first.position.x) * 0.5,
+                    (last.position.y + first.position.y) * 0.5,
+                ),
+                kind: PointKind::OnCurve,
+            });
+        } else if last.kind == PointKind::OnCurve
+            && first.kind == PointKind::OnCurve
+            && last.position == first.position
+        {
+            // Omit a closing point that repeats the contour start so the ring
+            // has no zero-length wrap-around edge.
+            expanded.pop();
+        }
     }
 
-    let (fx, fy, first_on) = expanded[0];
-    let (lx, ly, last_on) = *expanded.last().unwrap();
-    if !last_on && !first_on {
-        expanded.push(((lx + fx) / 2.0, (ly + fy) / 2.0, true));
-    }
+    expanded
+}
 
-    embolden_contour(&mut expanded, embolden);
+#[derive(Clone, Copy)]
+enum ContourSegment {
+    Line(Point, Point),
+    Quad(Point, Point, Point),
+    Cubic(Point, Point, Point, Point),
+}
 
-    let start_idx = expanded.iter().position(|p| p.2).unwrap_or(0);
-    let n = expanded.len();
-    let (sx, sy, _) = expanded[start_idx];
-    pb.move_to(sx, sy);
-
+fn visit_contour_segments(
+    contour: &[OutlinePoint],
+    mut visit: impl FnMut(ContourSegment),
+) -> Option<Point> {
+    let start_idx = contour
+        .iter()
+        .position(|point| point.kind == PointKind::OnCurve)?;
+    let n = contour.len();
+    let start = contour[start_idx].position;
+    let mut prev = start;
     let mut i = 1;
     while i < n {
-        let idx = (start_idx + i) % n;
-        let (px, py, on_curve) = expanded[idx];
-        if on_curve {
-            pb.line_to(px, py);
-            i += 1;
-        } else {
-            let next_idx = (start_idx + i + 1) % n;
-            let (nx, ny, _) = expanded[next_idx];
-            pb.quad_to(px, py, nx, ny);
-            i += 2;
+        let current = contour[(start_idx + i) % n];
+        match current.kind {
+            PointKind::OnCurve => {
+                visit(ContourSegment::Line(prev, current.position));
+                prev = current.position;
+                i += 1;
+            }
+            PointKind::QuadControl => {
+                let end = contour[(start_idx + i + 1) % n].position;
+                visit(ContourSegment::Quad(prev, current.position, end));
+                prev = end;
+                i += 2;
+            }
+            PointKind::CubicControl => {
+                let second = contour[(start_idx + i + 1) % n];
+                if i + 1 < n && second.kind == PointKind::CubicControl {
+                    let end = contour[(start_idx + i + 2) % n].position;
+                    visit(ContourSegment::Cubic(
+                        prev,
+                        current.position,
+                        second.position,
+                        end,
+                    ));
+                    prev = end;
+                    i += 3;
+                } else {
+                    visit(ContourSegment::Quad(
+                        prev,
+                        current.position,
+                        second.position,
+                    ));
+                    prev = second.position;
+                    i += 2;
+                }
+            }
         }
     }
+    if prev != start {
+        visit(ContourSegment::Line(prev, start));
+    }
+    Some(start)
+}
+
+fn emit_contour(
+    pb: &mut PathBuilder,
+    contour: &[OutlinePoint],
+) {
+    let Some(start_idx) = contour
+        .iter()
+        .position(|point| point.kind == PointKind::OnCurve)
+    else {
+        return;
+    };
+    let start = contour[start_idx].position;
+    pb.move_to(start.x, start.y);
+    visit_contour_segments(contour, |segment| match segment {
+        ContourSegment::Line(_, end) => pb.line_to(end.x, end.y),
+        ContourSegment::Quad(_, ctrl, end) => pb.quad_to(ctrl.x, ctrl.y, end.x, end.y),
+        ContourSegment::Cubic(_, c1, c2, end) => pb.cubic_to(c1.x, c1.y, c2.x, c2.y, end.x, end.y),
+    });
     pb.close();
 }
 
-/// Move each point in a closed contour outward along its vertex normal by
-/// `amount` pixels. Outer contours expand; inner contours (holes) shrink --
-/// both actions increase the filled area, thickening stems uniformly.
+/// Move each point in a glyph's closed contours outward along its vertex
+/// normal by `amount` pixels. Outer contours expand; inner contours (holes)
+/// shrink -- both actions increase the filled area, thickening stems
+/// uniformly.
 ///
-/// The vertex normal at each point is the average of the two adjacent edge
-/// normals, normalised. At sharp corners (where the averaged normal is very
-/// short), the offset is capped at `2 * amount` to prevent miter spikes.
-fn embolden_contour(
-    points: &mut [(f32, f32, bool)],
+/// Glyph orientation is inferred from the exact signed area summed across all
+/// contours, so both TrueType (clockwise outer in Y-up) and PostScript
+/// (counter-clockwise outer in Y-up) glyphs expand outward.
+fn embolden_contours(
+    contours: &mut [Vec<OutlinePoint>],
     amount: f32,
+) {
+    if amount <= 0.0 {
+        return;
+    }
+    // In screen space (Y-down), TrueType outer contours have positive signed
+    // area and PostScript outer contours have negative signed area.
+    let total_area2: f64 = contours
+        .iter()
+        .map(|contour| contour_signed_area_twice(contour))
+        .sum();
+    let orientation = if total_area2 < 0.0 { -1.0 } else { 1.0 };
+
+    for contour in contours {
+        embolden_contour(contour, amount, orientation);
+    }
+}
+
+fn det_relative(
+    origin: Point,
+    a: Point,
+    b: Point,
+) -> f64 {
+    let ax = f64::from(a.x) - f64::from(origin.x);
+    let ay = f64::from(a.y) - f64::from(origin.y);
+    let bx = f64::from(b.x) - f64::from(origin.x);
+    let by = f64::from(b.y) - f64::from(origin.y);
+    ax * by - bx * ay
+}
+
+/// Exact twice-signed area of a closed contour using Green's theorem on its
+/// line, quadratic Bezier, and cubic Bezier segments.
+fn contour_signed_area_twice(points: &[OutlinePoint]) -> f64 {
+    let Some(origin) = points
+        .iter()
+        .find(|point| point.kind == PointKind::OnCurve)
+        .map(|point| point.position)
+    else {
+        return 0.0;
+    };
+    let mut area2 = 0.0_f64;
+    visit_contour_segments(points, |segment| {
+        area2 += match segment {
+            ContourSegment::Line(p0, p1) => det_relative(origin, p0, p1),
+            ContourSegment::Quad(p0, p1, p2) => {
+                (2.0 * det_relative(origin, p0, p1)
+                    + 2.0 * det_relative(origin, p1, p2)
+                    + det_relative(origin, p0, p2))
+                    / 3.0
+            }
+            ContourSegment::Cubic(p0, p1, p2, p3) => {
+                (6.0 * det_relative(origin, p0, p1)
+                    + 3.0 * det_relative(origin, p0, p2)
+                    + det_relative(origin, p0, p3)
+                    + 3.0 * det_relative(origin, p1, p2)
+                    + 3.0 * det_relative(origin, p1, p3)
+                    + 6.0 * det_relative(origin, p2, p3))
+                    / 10.0
+            }
+        };
+    });
+    area2
+}
+
+const MIN_EDGE_LEN_SQ: f32 = 1e-12;
+
+fn distinct_edge(
+    a: Point,
+    b: Point,
+) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    dx * dx + dy * dy > MIN_EDGE_LEN_SQ
+}
+
+/// Find the nearest distinct predecessor and successor for every point in a
+/// closed contour in linear time so zero-length handles (such as a cubic
+/// control point placed on an endpoint) inherit the real tangent direction.
+fn distinct_neighbors(points: &[OutlinePoint]) -> Option<(Vec<Point>, Vec<Point>)> {
+    let n = points.len();
+    let start = (0..n).find(|&i| {
+        let prev = if i == 0 { n - 1 } else { i - 1 };
+        distinct_edge(points[prev].position, points[i].position)
+    })?;
+
+    let mut prev_positions = vec![Point::zero(); n];
+    let mut last = points[(start + n - 1) % n].position;
+    for step in 0..n {
+        let i = (start + step) % n;
+        let prev = if i == 0 { n - 1 } else { i - 1 };
+        if distinct_edge(points[prev].position, points[i].position) {
+            last = points[prev].position;
+        }
+        prev_positions[i] = last;
+    }
+
+    let mut next_positions = vec![Point::zero(); n];
+    let end = (start + n - 1) % n;
+    let mut next_distinct = points[start].position;
+    for step in 0..n {
+        let i = (end + n - step) % n;
+        let next = (i + 1) % n;
+        if distinct_edge(points[i].position, points[next].position) {
+            next_distinct = points[next].position;
+        }
+        next_positions[i] = next_distinct;
+    }
+
+    Some((prev_positions, next_positions))
+}
+
+fn edge_normal(
+    from: Point,
+    to: Point,
+    orientation: f32,
+) -> Option<(f32, f32)> {
+    let ex = to.x - from.x;
+    let ey = to.y - from.y;
+    let len_sq = ex * ex + ey * ey;
+    if len_sq <= MIN_EDGE_LEN_SQ {
+        return None;
+    }
+    let inv_len = orientation / len_sq.sqrt();
+    // In screen space (Y-down), `(ey, -ex)` points outward for TrueType
+    // contours (`orientation = 1.0`) and `(-ey, ex)` for PostScript contours
+    // (`orientation = -1.0`).
+    Some((ey * inv_len, -ex * inv_len))
+}
+
+/// Move each point in a closed contour outward along its mitered vertex normal
+/// by `amount` pixels. At sharp corners, the displacement magnitude is capped
+/// at `2 * amount` to prevent miter spikes.
+fn embolden_contour(
+    points: &mut [OutlinePoint],
+    amount: f32,
+    orientation: f32,
 ) {
     let n = points.len();
     if n < 3 || amount <= 0.0 {
         return;
     }
+    let Some((prev_positions, next_positions)) = distinct_neighbors(points) else {
+        return;
+    };
 
     let max_offset = 2.0 * amount;
-
     let offsets: Vec<(f32, f32)> = (0..n)
         .map(|i| {
-            let prev = if i == 0 { n - 1 } else { i - 1 };
-            let next = (i + 1) % n;
-
-            let (px, py, _) = points[prev];
-            let (cx, cy, _) = points[i];
-            let (nx, ny, _) = points[next];
-
-            let (e1x, e1y) = (cx - px, cy - py);
-            let (e2x, e2y) = (nx - cx, ny - cy);
-
-            let len1 = (e1x * e1x + e1y * e1y).sqrt().max(1e-6);
-            let len2 = (e2x * e2x + e2y * e2y).sqrt().max(1e-6);
-            // The rasterizer flips the Y axis before constructing the path.
-            // This puts the unfilled side on the right of each outline edge.
-            let (n1x, n1y) = (e1y / len1, -e1x / len1);
-            let (n2x, n2y) = (e2y / len2, -e2x / len2);
-
-            let (ax, ay) = (n1x + n2x, n1y + n2y);
-            let alen = (ax * ax + ay * ay).sqrt().max(1e-6);
-            // TrueType outer and inner contours wind in opposite directions.
-            // The same directed normal expands the fill on both boundaries.
-            let offset = (amount / alen).min(max_offset);
-            (ax * offset, ay * offset)
+            let cur = points[i].position;
+            let n1 = edge_normal(prev_positions[i], cur, orientation);
+            let n2 = edge_normal(cur, next_positions[i], orientation);
+            let (ax, ay) = match (n1, n2) {
+                (Some((x1, y1)), Some((x2, y2))) => (x1 + x2, y1 + y2),
+                (Some(normal), None) | (None, Some(normal)) => (normal.0 * 2.0, normal.1 * 2.0),
+                (None, None) => return (0.0, 0.0),
+            };
+            let alen = (ax * ax + ay * ay).sqrt();
+            if alen <= 1e-6 {
+                return (0.0, 0.0);
+            }
+            // Projecting `v` onto both unit normals equals `amount` when
+            // `|v| = 2 * amount / |n1 + n2|`.
+            let dist = (2.0 * amount / alen).min(max_offset);
+            let scale = dist / alen;
+            (ax * scale, ay * scale)
         })
         .collect();
 
-    for (i, &(dx, dy)) in offsets.iter().enumerate() {
-        points[i].0 += dx;
-        points[i].1 += dy;
+    for (point, (dx, dy)) in points.iter_mut().zip(offsets) {
+        point.position.x += dx;
+        point.position.y += dy;
     }
 }
 
 #[cfg(test)]
-#[test]
-fn emboldening_grows_outer_outline_and_shrinks_hole() {
-    let mut outer = [
-        (0., 0., true),
-        (10., 0., true),
-        (10., 10., true),
-        (0., 10., true),
-    ];
-    let mut hole = [
-        (3., 3., true),
-        (3., 7., true),
-        (7., 7., true),
-        (7., 3., true),
-    ];
-    embolden_contour(&mut outer, 0.4);
-    embolden_contour(&mut hole, 0.4);
-    assert!(outer[0].0 < 0. && outer[0].1 < 0.);
-    assert!(outer[2].0 > 10. && outer[2].1 > 10.);
-    assert!(hole[0].0 > 3. && hole[0].1 > 3.);
-    assert!(hole[2].0 < 7. && hole[2].1 < 7.);
+mod tests {
+    use super::*;
+
+    fn on(
+        x: f32,
+        y: f32,
+    ) -> OutlinePoint {
+        OutlinePoint {
+            position: Point::from_xy(x, y),
+            kind: PointKind::OnCurve,
+        }
+    }
+
+    fn quad(
+        x: f32,
+        y: f32,
+    ) -> OutlinePoint {
+        OutlinePoint {
+            position: Point::from_xy(x, y),
+            kind: PointKind::QuadControl,
+        }
+    }
+
+    fn cubic(
+        x: f32,
+        y: f32,
+    ) -> OutlinePoint {
+        OutlinePoint {
+            position: Point::from_xy(x, y),
+            kind: PointKind::CubicControl,
+        }
+    }
+
+    #[test]
+    fn emboldening_grows_outer_outline_and_shrinks_hole_for_both_windings() {
+        let truetype = vec![
+            vec![on(0., 0.), on(10., 0.), on(10., 10.), on(0., 10.)],
+            vec![on(3., 3.), on(3., 7.), on(7., 7.), on(7., 3.)],
+        ];
+        let postscript = vec![
+            vec![on(0., 0.), on(0., 10.), on(10., 10.), on(10., 0.)],
+            vec![on(3., 3.), on(7., 3.), on(7., 7.), on(3., 7.)],
+        ];
+
+        for mut glyph in [truetype, postscript] {
+            embolden_contours(&mut glyph, 0.4);
+            let outer = &glyph[0];
+            let hole = &glyph[1];
+            // Every perpendicular edge shifts by the full 0.4 px amount.
+            assert!((outer[0].position.x - (-0.4)).abs() < 1e-5);
+            assert!((outer[0].position.y - (-0.4)).abs() < 1e-5);
+            assert!((outer[2].position.x - 10.4).abs() < 1e-5);
+            assert!((outer[2].position.y - 10.4).abs() < 1e-5);
+            assert!((hole[0].position.x - 3.4).abs() < 1e-5);
+            assert!((hole[0].position.y - 3.4).abs() < 1e-5);
+            assert!((hole[2].position.x - 6.6).abs() < 1e-5);
+            assert!((hole[2].position.y - 6.6).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn cubic_contour_with_degenerate_handles_emboldens_outward_and_emits_cubics() {
+        // PostScript winding (CCW in Y-down): outer rounded shape where the
+        // first cubic handle coincides with its start point.
+        let mut glyph = vec![vec![
+            on(0., 0.),
+            cubic(0., 0.),
+            cubic(0., 6.),
+            on(0., 10.),
+            on(10., 10.),
+            on(10., 0.),
+        ]];
+        embolden_contours(&mut glyph, 0.5);
+        // Coincident start point and handle move together outward.
+        assert_eq!(glyph[0][0].position, glyph[0][1].position);
+        assert!(glyph[0][0].position.x < 0.0 && glyph[0][0].position.y < 0.0);
+        // Vertical cubic handle shifts left (outward) by the full 0.5 px.
+        assert!((glyph[0][2].position.x - (-0.5)).abs() < 1e-5);
+
+        let mut pb = PathBuilder::new();
+        emit_contour(&mut pb, &glyph[0]);
+        let path = pb.finish().unwrap();
+        assert!(
+            path.segments()
+                .any(|segment| matches!(segment, resvg::tiny_skia::PathSegment::CubicTo(..)))
+        );
+    }
+
+    #[test]
+    fn sharp_corner_offset_is_capped_at_twice_amount() {
+        let mut spike = vec![vec![on(0., 0.), on(100., 1.), on(0., 2.)]];
+        let amount = 0.5;
+        embolden_contours(&mut spike, amount);
+        let dx = spike[0][1].position.x - 100.0;
+        let dy = spike[0][1].position.y - 1.0;
+        let len = (dx * dx + dy * dy).sqrt();
+        assert!((len - 2.0 * amount).abs() < 1e-5);
+        assert!(dx > 0.0);
+    }
+
+    #[test]
+    fn curved_hole_with_larger_control_polygon_preserves_outer_winding() {
+        // Chamfered 100x100 square (area = 9550) in TrueType Y-down winding.
+        let outer = vec![
+            on(15., 0.),
+            on(85., 0.),
+            on(100., 15.),
+            on(100., 85.),
+            on(85., 100.),
+            on(15., 100.),
+            on(0., 85.),
+            on(0., 15.),
+        ];
+        // Quadratic hole whose 98x98 control polygon (area = 9604) exceeds the
+        // chamfered outer square, while its actual curve area (~8003) is
+        // smaller.
+        let quad_hole = vec![
+            on(50., 1.),
+            quad(1., 1.),
+            on(1., 50.),
+            quad(1., 99.),
+            on(50., 99.),
+            quad(99., 99.),
+            on(99., 50.),
+            quad(99., 1.),
+        ];
+        let mut glyph = vec![outer, quad_hole];
+        embolden_contours(&mut glyph, 0.5);
+        // Outer top edge moves up (y < 0); hole top moves down (y > 1).
+        assert!(glyph[0][0].position.y < 0.0);
+        assert!(glyph[1][0].position.y > 1.0);
+    }
+
+    #[test]
+    fn cubic_signed_area_matches_analytic_parabola() {
+        // Degree-elevated parabola y = 2t(1-t), x = 2t has exact area 2/3.
+        let contour = vec![
+            on(0., 0.),
+            cubic(2. / 3., 2. / 3.),
+            cubic(4. / 3., 2. / 3.),
+            on(2., 0.),
+        ];
+        let twice_area = contour_signed_area_twice(&contour);
+        assert!((twice_area - (-4.0 / 3.0)).abs() < 1e-5);
+    }
 }
