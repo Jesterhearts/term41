@@ -51,7 +51,7 @@ pub(super) fn apply_shaped_output(
     let scale = inputs.metrics.font_size / inputs.loaded.units_per_em;
 
     let is_preferred = inputs.mode == ApplyMode::Preferred;
-    let space_glyph_id = if inputs.loaded.has_truetype_outlines {
+    let space_glyph_id = if inputs.loaded.has_outlines {
         0
     } else {
         crate::charmap::charmap_lookup(inputs.font_ref, ' ')
@@ -99,10 +99,10 @@ pub(super) fn apply_shaped_output(
                 continue;
             }
             let color_glyph = inputs.loaded.is_color
-                && (needs_color || !inputs.loaded.has_truetype_outlines)
+                && (needs_color || !inputs.loaded.has_outlines)
                 && crate::rasterize::has_standalone_color_glyph(inputs.font_ref, glyph_id);
             has_color_glyph |= color_glyph;
-            if !inputs.loaded.has_truetype_outlines
+            if !inputs.loaded.has_outlines
                 && inputs.cells[col as usize].as_str() != " "
                 && !color_glyph
                 && u32::from(glyph_id) != space_glyph_id
@@ -117,6 +117,7 @@ pub(super) fn apply_shaped_output(
                     .map_or(0.0, |(cell_height, ascent)| {
                         symbol_cell_y_offset(
                             inputs.private_use[col as usize],
+                            &inputs.loaded.shaping_font,
                             inputs.font_ref,
                             glyph_id,
                             scale,
@@ -160,6 +161,7 @@ pub(super) fn apply_shaped_output(
 
 fn symbol_cell_y_offset(
     private_use: bool,
+    model: &harfrust::Font,
     font: &read_fonts::FontRef<'_>,
     glyph_id: u16,
     scale: f32,
@@ -170,7 +172,8 @@ fn symbol_cell_y_offset(
         return 0.0;
     }
 
-    let Some([_, y_min, _, y_max]) = outline_glyph_bounds(font, glyph_id, scale) else {
+    let Some([_, y_min, _, y_max]) = outline_glyph_bounds(Some(model), font, glyph_id, scale)
+    else {
         return 0.0;
     };
 

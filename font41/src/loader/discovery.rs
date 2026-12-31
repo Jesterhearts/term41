@@ -1412,6 +1412,21 @@ mod tests {
         face
     }
 
+    fn without_outlines_or_color(name: &str) -> fontdb::FaceInfo {
+        let mut data = include_bytes!("../../resources/fonts/mixed-cff-svg-test.otf").to_vec();
+        let table_count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        for entry in data[12..12 + 16 * table_count].as_chunks_mut::<16>().0 {
+            if &entry[..4] == b"SVG " {
+                entry[..4].copy_from_slice(b"SVG!");
+            } else if &entry[..4] == b"CFF " {
+                entry[..4].copy_from_slice(b"CFF!");
+            }
+        }
+        let mut face = fixture_face(name, u16::from(b'A'), false);
+        face.source = fontdb::Source::Binary(Arc::new(data));
+        face
+    }
+
     #[test]
     fn named_face_prefers_color_and_keeps_the_last_equal_score() {
         let mut db = fontdb::Database::new();
@@ -1470,11 +1485,30 @@ mod tests {
     }
 
     #[test]
-    fn named_family_uses_truetype_next_to_unsupported_cff_in_either_order() {
+    fn named_family_loads_monochrome_cff_face() {
+        let mut db = fontdb::Database::new();
+        db.push_face_info(cff_without_color("Mono CFF"));
+
+        let fonts = load_fonts_from_database(&db, Some("Mono CFF"));
+        assert_eq!(fonts.families.len(), 1);
+        let loaded = fonts
+            .face(fonts.families[0].regular)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(loaded.has_outlines);
+        assert!(!loaded.is_color);
+    }
+
+    #[test]
+    fn named_family_uses_outline_face_next_to_unsupported_duplicate_in_either_order() {
         let name = "Duplicate Font";
         let truetype = fixture_face(name, u16::from(b'A'), false);
-        let cff = cff_without_color(name);
-        for faces in [[truetype.clone(), cff.clone()], [cff, truetype]] {
+        let unsupported = without_outlines_or_color(name);
+        for faces in [
+            [truetype.clone(), unsupported.clone()],
+            [unsupported, truetype],
+        ] {
             let mut db = fontdb::Database::new();
             for face in faces {
                 db.push_face_info(face);
@@ -1482,15 +1516,15 @@ mod tests {
 
             let fonts = load_fonts_from_database(&db, Some(name));
             let regular = fonts.face(fonts.families[0].regular).unwrap();
-            assert!(regular.load().unwrap().has_truetype_outlines);
+            assert!(regular.load().unwrap().has_outlines);
         }
     }
 
     #[test]
     fn named_family_can_fall_back_when_all_duplicates_are_unsupported() {
         let mut db = fontdb::Database::new();
-        db.push_face_info(cff_without_color("Duplicate Font"));
-        db.push_face_info(cff_without_color("Duplicate Font"));
+        db.push_face_info(without_outlines_or_color("Duplicate Font"));
+        db.push_face_info(without_outlines_or_color("Duplicate Font"));
         db.push_face_info(fixture_face("Fallback", u16::from(b'B'), false));
 
         let fonts = load_fonts_from_database(&db, Some("Duplicate Font, Fallback"));

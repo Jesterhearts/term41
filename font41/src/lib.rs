@@ -569,8 +569,13 @@ impl FontSystem {
         }
         let font = loader::loaded_font_ref(loaded).ok()?;
         let scale = self.display.font_size / loaded.units_per_em;
-        let (left, right) =
-            rasterize::outline_raster_x_bounds(&font, glyph.glyph_id, scale, glyph.x_scale)?;
+        let (left, right) = rasterize::outline_raster_x_bounds(
+            Some(&loaded.shaping_font),
+            &font,
+            glyph.glyph_id,
+            scale,
+            glyph.x_scale,
+        )?;
         Some((left + glyph.x_offset, right + glyph.x_offset))
     }
 

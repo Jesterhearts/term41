@@ -20,7 +20,7 @@ use crate::legacy;
 use crate::loader::load_font_candidate;
 use crate::loader::loaded_font_ref;
 use crate::outline::Outline;
-use crate::outline::collect_outline;
+use crate::outline::OutlineSource;
 use crate::outline::outline_raster_path;
 use crate::svg;
 
@@ -121,8 +121,9 @@ fn rasterize_glyph_bitmap(
     // more than one cell.
     let target_w = display.cell_width.saturating_mul(cells_wide.max(1));
 
-    if let Some(glyph) = colr::rasterize_colr(
+    if let Some(glyph) = colr::rasterize_colr_with_model(
         &font,
+        Some(&loaded.shaping_font),
         glyph_index,
         target_w,
         display.cell_height,
@@ -171,21 +172,8 @@ fn rasterize_glyph_bitmap(
         return glyph;
     }
 
-    let loca = match font.loca(None) {
-        Ok(l) => l,
-        Err(_) => return RasterizedGlyph::empty(),
-    };
-    let glyf = match font.glyf() {
-        Ok(g) => g,
-        Err(_) => return RasterizedGlyph::empty(),
-    };
-
-    let gid = GlyphId::new(glyph_index as u32);
-    let Some(outline) = loca
-        .get_glyf(gid, &glyf)
-        .ok()
-        .flatten()
-        .and_then(|glyph| collect_outline(glyph, &loca, &glyf))
+    let Some(outline) = OutlineSource::from_loaded(&loaded.shaping_font, &font)
+        .and_then(|outlines| outlines.collect_outline(glyph_index))
     else {
         return RasterizedGlyph::empty();
     };
@@ -370,24 +358,26 @@ impl ColorRasterSize {
 }
 
 pub(crate) fn outline_glyph_bounds(
+    model: Option<&harfrust::Font>,
     font: &read_fonts::FontRef<'_>,
     glyph_id: u16,
     scale: f32,
 ) -> Option<[f32; 4]> {
-    let loca = font.loca(None).ok()?;
-    let glyf = font.glyf().ok()?;
-    let glyph = loca.get_glyf(GlyphId::new(glyph_id as u32), &glyf).ok()??;
-
-    collect_outline(glyph, &loca, &glyf)?.bounds(scale)
+    let outlines = match model {
+        Some(model) => OutlineSource::from_loaded(model, font)?,
+        None => OutlineSource::from_font_ref(font)?,
+    };
+    outlines.collect_outline(glyph_id)?.bounds(scale)
 }
 
 pub(crate) fn outline_raster_x_bounds(
+    model: Option<&harfrust::Font>,
     font: &read_fonts::FontRef<'_>,
     glyph_id: u16,
     scale: f32,
     x_scale: f32,
 ) -> Option<(f32, f32)> {
-    let [left, _, right, _] = outline_glyph_bounds(font, glyph_id, scale)?;
+    let [left, _, right, _] = outline_glyph_bounds(model, font, glyph_id, scale)?;
     // Stem darkening can extend sharp corners by up to twice the normal offset.
     let darkening = 2.0 * STEM_DARKEN_PX;
     Some((
@@ -581,11 +571,11 @@ fn zero_supersampling_matches_one_for_fractional_text() {
 #[test]
 fn scaled_outline_matches_rasterizing_at_the_target_font_size() {
     let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
-    let loca = font.loca(None).unwrap();
-    let glyf = font.glyf().unwrap();
     let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'O'));
-    let outline =
-        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let outline = OutlineSource::from_font_ref(&font)
+        .unwrap()
+        .collect_outline(id.to_u32() as u16)
+        .unwrap();
     let scale = 16.0 / f32::from(font.head().unwrap().units_per_em());
     for (samples, bold, fit) in [(1, false, 1.0), (4, true, 0.75)] {
         let scaled = rasterize_outline(&outline, scale, samples, bold, fit, [4.0; 2]);
@@ -601,11 +591,11 @@ fn scaled_outline_matches_rasterizing_at_the_target_font_size() {
 #[test]
 fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
     let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
-    let loca = font.loca(None).unwrap();
-    let glyf = font.glyf().unwrap();
     let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'O'));
-    let outline =
-        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let outline = OutlineSource::from_font_ref(&font)
+        .unwrap()
+        .collect_outline(id.to_u32() as u16)
+        .unwrap();
     let scale = 19.0 / f32::from(font.head().unwrap().units_per_em());
     let ink = |bold| {
         rasterize_outline(&outline, scale, 4, bold, 1.0, [1.0, 1.0])
@@ -621,11 +611,11 @@ fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
 #[test]
 fn stem_darkening_and_bounds_stay_consistent_across_supersampling() {
     let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
-    let loca = font.loca(None).unwrap();
-    let glyf = font.glyf().unwrap();
     let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'H'));
-    let outline =
-        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let outline = OutlineSource::from_font_ref(&font)
+        .unwrap()
+        .collect_outline(id.to_u32() as u16)
+        .unwrap();
     let scale = 18.0 / f32::from(font.head().unwrap().units_per_em());
 
     // Exact path geometry in display pixels must be invariant across all
@@ -686,7 +676,7 @@ fn stem_darkening_and_bounds_stay_consistent_across_supersampling() {
         "ss=4 ink {ink_4} vs ss=8 ink {ink_8}"
     );
 
-    let bounds = outline_raster_x_bounds(&font, id.to_u32() as u16, scale, 1.0).unwrap();
+    let bounds = outline_raster_x_bounds(None, &font, id.to_u32() as u16, scale, 1.0).unwrap();
     let one = crate::FontSystem::embedded(18.0, 1);
     let mut eight = crate::FontSystem::embedded(18.0, 8);
     let glyph = eight
@@ -694,4 +684,86 @@ fn stem_darkening_and_bounds_stay_consistent_across_supersampling() {
         .remove(0);
     assert_eq!(one.outline_x_bounds(&glyph), eight.outline_x_bounds(&glyph));
     assert_eq!(one.outline_x_bounds(&glyph), Some(bounds));
+}
+
+#[cfg(test)]
+#[test]
+fn cff_and_cff2_outlines_rasterize_bound_and_embolden_with_holes() {
+    use std::sync::Arc;
+
+    use crate::FontSystem;
+    use crate::attrs::CellAttrs;
+    use crate::families::FamilyVariants;
+    use crate::loader::FontSet;
+    use crate::loader::LazyFontFace;
+    use crate::outline::tests::build_cff1_table;
+    use crate::outline::tests::build_cff2_table;
+    use crate::outline::tests::cff_square_with_hole_charstring;
+    use crate::outline::tests::cff2_cubic_blend_charstring;
+    use crate::outline::tests::sfnt_from_mixed_with_outline;
+
+    let cff1_sfnt = sfnt_from_mixed_with_outline(
+        *b"CFF ",
+        build_cff1_table(&[
+            vec![14],
+            cff_square_with_hole_charstring(false),
+            vec![14],
+            vec![14],
+        ]),
+    );
+    let cff2_sfnt = sfnt_from_mixed_with_outline(
+        *b"CFF2",
+        build_cff2_table(&[
+            Vec::new(),
+            cff2_cubic_blend_charstring(),
+            Vec::new(),
+            Vec::new(),
+        ]),
+    );
+
+    for sfnt in [cff1_sfnt, cff2_sfnt] {
+        let mut fonts = FontSystem::embedded(20.0, 4);
+        fonts.discovery.pending_fonts = None;
+        fonts.snapshot.fonts = Arc::new(FontSet {
+            faces: vec![Arc::new(LazyFontFace::new(
+                fontdb::Source::Binary(Arc::new(sfnt)),
+                0,
+                false,
+                false,
+                false,
+            ))],
+            families: vec![FamilyVariants {
+                regular: FontId::Face(0),
+                bold: None,
+                italic: None,
+                bold_italic: None,
+            }],
+            ..Default::default()
+        });
+        let glyphs = fonts.shape_row(&[smol_str::SmolStr::new("A")], &[CellAttrs::empty()]);
+        assert_eq!(glyphs.len(), 1);
+        let glyph = &glyphs[0];
+        assert_eq!(glyph.font_id, FontId::Face(0));
+
+        let (left, right) = fonts.outline_x_bounds(glyph).unwrap();
+        assert!(left < right);
+
+        let regular = GlyphRasterRequest::unscaled(glyph, [0; 3]).rasterize(&fonts);
+        let bold = GlyphRasterRequest {
+            synthetic_bold: true,
+            ..GlyphRasterRequest::unscaled(glyph, [0; 3])
+        }
+        .rasterize(&fonts);
+        assert!(!regular.is_color);
+        assert!(regular.ink_rows().is_some());
+        let ink = |g: &RasterizedGlyph| -> u64 {
+            g.bitmap
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .map(|&a| u64::from(a))
+                .sum()
+        };
+        assert!(ink(&bold) > ink(&regular));
+    }
 }

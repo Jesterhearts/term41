@@ -39,7 +39,7 @@ pub(crate) type SharedFontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 /// A loaded font with its shaping data and raw bytes.
 pub(crate) struct LoadedFont {
-    pub(crate) has_truetype_outlines: bool,
+    pub(crate) has_outlines: bool,
     pub(crate) data: SharedFontData,
     pub(crate) face_index: u32,
     pub(crate) shaping_font: Font,
@@ -182,7 +182,7 @@ impl FontSet {
         ch: char,
     ) -> Option<bool> {
         let covers = |face: &LoadedFont, require_color: bool| {
-            let needs_color = require_color || (!face.has_truetype_outlines && ch != ' ');
+            let needs_color = require_color || (!face.has_outlines && ch != ' ');
             loaded_font_ref(face).is_ok_and(|font| {
                 let gid = crate::charmap::charmap_lookup(&font, ch);
                 gid != 0
@@ -353,7 +353,7 @@ pub(crate) fn load_font_candidate<'a>(
 struct EligibleFontTables<'a> {
     head: Head<'a>,
     color: ColorTables,
-    has_truetype_outlines: bool,
+    has_outlines: bool,
 }
 
 fn eligible_font_tables<'a>(font: &FontRef<'a>) -> Option<EligibleFontTables<'a>> {
@@ -362,11 +362,11 @@ fn eligible_font_tables<'a>(font: &FontRef<'a>) -> Option<EligibleFontTables<'a>
         return None;
     }
     let color = color_tables(font);
-    let has_truetype_outlines = font.glyf().is_ok() && font.loca(None).is_ok();
-    (color.any() || has_truetype_outlines).then_some(EligibleFontTables {
+    let has_outlines = crate::outline::has_outlines(font);
+    (color.any() || has_outlines).then_some(EligibleFontTables {
         head,
         color,
-        has_truetype_outlines,
+        has_outlines,
     })
 }
 
@@ -390,15 +390,15 @@ pub(crate) fn load_font(
     let EligibleFontTables {
         head,
         color,
-        has_truetype_outlines,
+        has_outlines,
     } = eligible_font_tables(&rf)?;
     let shaping_font = Font::new(data.clone(), face_index)?;
     let units_per_em = head.units_per_em() as f32;
     let metrics = font_em_metrics(&rf, head);
-    let foreground_color = rf.svg().is_ok() || (rf.colr().is_ok() && has_truetype_outlines);
+    let foreground_color = rf.svg().is_ok() || (rf.colr().is_ok() && has_outlines);
 
     Some(LoadedFont {
-        has_truetype_outlines,
+        has_outlines,
         data,
         face_index,
         shaping_font,

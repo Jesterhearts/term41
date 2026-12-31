@@ -212,15 +212,24 @@ fn orphaned_emoji_component_requires_component_and_modifier_category() {
 }
 
 #[test]
-fn mixed_color_font_falls_back_for_unsupported_cff_outlines() {
-    // This face has a CFF outline for A, an SVG record for S, and a blank
-    // space.
-    let mixed = include_bytes!("../../resources/fonts/mixed-cff-svg-test.otf");
+fn mixed_color_font_falls_back_when_outlines_are_missing() {
+    // Strip the CFF table from `mixed-cff-svg-test.otf` so only the SVG glyph
+    // for S and blank space remain renderable.
+    let mut svg_only = include_bytes!("../../resources/fonts/mixed-cff-svg-test.otf").to_vec();
+    let table_count = usize::from(u16::from_be_bytes([svg_only[4], svg_only[5]]));
+    let cff_entry = svg_only[12..12 + 16 * table_count]
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .find(|entry| &entry[..4] == b"CFF ")
+        .unwrap();
+    cff_entry[..4].copy_from_slice(b"CFF!");
+
     let mut fonts = FontSystem::embedded(18.0, 1);
     fonts.discovery.pending_fonts = None;
     fonts.snapshot.fonts = Arc::new(crate::loader::FontSet {
         faces: vec![Arc::new(LazyFontFace::new(
-            fontdb::Source::Binary(Arc::new(mixed)),
+            fontdb::Source::Binary(Arc::new(svg_only)),
             0,
             false,
             false,
@@ -246,6 +255,51 @@ fn mixed_color_font_falls_back_for_unsupported_cff_outlines() {
             .width
             > 0
     );
+    assert!(
+        crate::GlyphRasterRequest::unscaled(color, [0; 3])
+            .rasterize(&fonts)
+            .is_color
+    );
+    assert!(glyphs.iter().filter(|glyph| glyph.col == 1).all(|glyph| {
+        crate::GlyphRasterRequest::unscaled(glyph, [0; 3])
+            .rasterize(&fonts)
+            .width
+            == 0
+    }));
+}
+
+#[test]
+fn mixed_cff_svg_font_renders_both_cff_outlines_and_svg_glyphs() {
+    // This face has a CFF outline for A, an SVG record for S, and a blank
+    // space.
+    let mixed = include_bytes!("../../resources/fonts/mixed-cff-svg-test.otf");
+    let mut fonts = FontSystem::embedded(18.0, 1);
+    fonts.discovery.pending_fonts = None;
+    fonts.snapshot.fonts = Arc::new(crate::loader::FontSet {
+        faces: vec![Arc::new(LazyFontFace::new(
+            fontdb::Source::Binary(Arc::new(mixed)),
+            0,
+            false,
+            false,
+            false,
+        ))],
+        families: vec![FamilyVariants {
+            regular: FontId::Face(0),
+            bold: None,
+            italic: None,
+            bold_italic: None,
+        }],
+        ..Default::default()
+    });
+    let cells = ["A", " ", "S"].map(SmolStr::new);
+    let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 3]);
+    let letter = glyphs.iter().find(|glyph| glyph.col == 0).unwrap();
+    let color = glyphs.iter().find(|glyph| glyph.col == 2).unwrap();
+    assert_eq!(letter.font_id, FontId::Face(0));
+    assert_eq!(color.font_id, FontId::Face(0));
+    let letter_raster = crate::GlyphRasterRequest::unscaled(letter, [0; 3]).rasterize(&fonts);
+    assert!(!letter_raster.is_color);
+    assert!(letter_raster.ink_rows().is_some());
     assert!(
         crate::GlyphRasterRequest::unscaled(color, [0; 3])
             .rasterize(&fonts)

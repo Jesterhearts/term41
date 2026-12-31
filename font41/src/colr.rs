@@ -17,7 +17,6 @@ use read_fonts::tables::colr::CompositeMode;
 use read_fonts::tables::colr::Extend;
 use read_fonts::tables::colr::Paint;
 use read_fonts::tables::cpal::ColorRecord;
-use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 use resvg::tiny_skia::BlendMode;
 use resvg::tiny_skia::FillRule;
@@ -45,7 +44,8 @@ use crate::colr_walk::DEFAULT_MAX_DEPTH;
 use crate::colr_walk::DEFAULT_MAX_PAINTS;
 use crate::colr_walk::WalkLimits;
 use crate::colr_walk::walk_colr_v1_base;
-use crate::outline::collect_outline;
+use crate::outline::OutlineSource;
+use crate::outline::has_outlines;
 use crate::outline::map_point;
 use crate::outline::outline_path;
 use crate::rasterize::ColorRasterSize;
@@ -67,8 +67,7 @@ pub(crate) fn has_color_glyph(
 ) -> bool {
     font.colr().is_ok_and(|colr| {
         (colr.v1_base_glyph(glyph).is_some() || colr.v0_base_glyph(glyph).is_some())
-            && font.loca(None).is_ok()
-            && font.glyf().is_ok()
+            && has_outlines(font)
             && font
                 .cpal()
                 .ok()
@@ -83,8 +82,33 @@ pub(crate) fn has_color_glyph(
 ///
 /// Scaling and baseline use the color font's own metrics so glyphs fit
 /// the cell and align with surrounding text regardless of the primary font.
+#[cfg_attr(not(test), expect(dead_code))]
 pub fn rasterize_colr(
     font: &FontRef<'_>,
+    glyph_id: u16,
+    cell_width: u32,
+    cell_height: u32,
+    supersample: u32,
+    foreground: [u8; 3],
+    layout_scale: [f32; 2],
+    ascent: f32,
+) -> Option<RasterizedGlyph> {
+    rasterize_colr_with_model(
+        font,
+        None,
+        glyph_id,
+        cell_width,
+        cell_height,
+        supersample,
+        foreground,
+        layout_scale,
+        ascent,
+    )
+}
+
+pub(crate) fn rasterize_colr_with_model(
+    font: &FontRef<'_>,
+    model: Option<&harfrust::Font>,
     glyph_id: u16,
     cell_width: u32,
     cell_height: u32,
@@ -101,8 +125,10 @@ pub fn rasterize_colr(
     } else {
         None
     };
-    let loca = font.loca(None).ok()?;
-    let glyf = font.glyf().ok()?;
+    let outlines = match model {
+        Some(model) => OutlineSource::from_loaded(model, font)?,
+        None => OutlineSource::from_font_ref(font)?,
+    };
     let [red, green, blue] = foreground;
     let palette = ColrPalette {
         entries: palette_records(&font.cpal().ok()?)?,
@@ -118,8 +144,7 @@ pub fn rasterize_colr(
     )?;
     let mut painter = Painter {
         palette,
-        loca,
-        glyf,
+        outlines,
         pixmap: Pixmap::new(
             layout.size.sample_width as u32,
             layout.size.sample_height as u32,
@@ -208,8 +233,7 @@ fn clip_box_path(
 
 struct Painter<'a> {
     palette: ColrPalette<'a>,
-    loca: Loca<'a>,
-    glyf: read_fonts::tables::glyf::Glyf<'a>,
+    outlines: OutlineSource<'a>,
     pixmap: Pixmap,
     transform: Transform,
     layout_scale: [f32; 2],
@@ -498,11 +522,7 @@ impl Painter<'_> {
         &self,
         glyph_id: u16,
     ) -> Option<Path> {
-        let glyph = self
-            .loca
-            .get_glyf(GlyphId::new(glyph_id.into()), &self.glyf)
-            .ok()??;
-        let outline = collect_outline(glyph, &self.loca, &self.glyf)?;
+        let outline = self.outlines.collect_outline(glyph_id)?;
         outline_path(&outline, self.transform)
     }
 }
@@ -631,8 +651,7 @@ mod tests {
                 entries: &[[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]].map(color_record),
                 foreground: [0; 4],
             },
-            loca: font.loca(None).unwrap(),
-            glyf: font.glyf().unwrap(),
+            outlines: OutlineSource::from_font_ref(&font).unwrap(),
             pixmap: Pixmap::new(64, 32).unwrap(),
             transform: Transform::from_scale(0.04, 0.04),
             layout_scale: [1.0; 2],
@@ -733,8 +752,7 @@ mod tests {
                         entries: &[],
                         foreground: [0; 4],
                     },
-                    loca: font.loca(None).unwrap(),
-                    glyf: font.glyf().unwrap(),
+                    outlines: OutlineSource::from_font_ref(&font).unwrap(),
                     pixmap: Pixmap::new(2, 2).unwrap(),
                     transform: Transform::identity(),
                     layout_scale: [1.0; 2],
@@ -795,8 +813,7 @@ mod tests {
                     entries: &[],
                     foreground: [0; 4],
                 },
-                loca: font.loca(None).unwrap(),
-                glyf: font.glyf().unwrap(),
+                outlines: OutlineSource::from_font_ref(&font).unwrap(),
                 pixmap: Pixmap::new(width as u32, height as u32).unwrap(),
                 transform: Transform::from_scale(sx, sy),
                 layout_scale,
@@ -852,5 +869,102 @@ mod tests {
         let pixels = clipped.bitmap.as_chunks::<4>().0;
         assert_eq!(pixels[0], [0; 4]);
         assert_eq!(pixels[18 * 26 + 13], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn colr_v1_renders_with_cff_and_cff2_outlines() {
+        use std::sync::Arc;
+
+        use crate::color_tables::color_tables;
+        use crate::loader::load_font;
+        use crate::outline::tests::build_cff1_table;
+        use crate::outline::tests::build_cff2_table;
+        use crate::outline::tests::build_sfnt;
+        use crate::outline::tests::encode_cff_int;
+
+        let ttf_bytes = include_bytes!("../resources/fonts/colr-clip-test.ttf");
+        let ttf = FontRef::new(ttf_bytes).unwrap();
+        let expected = rasterize_colr(&ttf, 2, 16, 16, 2, [0; 3], [1.0; 2], 0.0).unwrap();
+        let [x0, y0, x1, y1] = OutlineSource::from_font_ref(&ttf)
+            .unwrap()
+            .collect_outline(3)
+            .unwrap()
+            .bounds(1.0)
+            .unwrap()
+            .map(|v| v as i32);
+
+        let rect_charstring = |cff2: bool| {
+            let mut cs = Vec::new();
+            encode_cff_int(&mut cs, x0);
+            encode_cff_int(&mut cs, y0);
+            cs.push(21); // rmoveto
+            encode_cff_int(&mut cs, x1 - x0);
+            cs.push(6); // hlineto
+            encode_cff_int(&mut cs, y1 - y0);
+            cs.push(7); // vlineto
+            encode_cff_int(&mut cs, -(x1 - x0));
+            cs.push(6); // hlineto
+            if !cff2 {
+                cs.push(14); // endchar
+            }
+            cs
+        };
+
+        let make_colr_otf = |outline_tag: [u8; 4], outline_table: Vec<u8>| {
+            let mut tables = Vec::new();
+            for record in ttf.table_directory.table_records() {
+                let tag = record.tag.get().to_be_bytes();
+                if &tag == b"glyf" || &tag == b"loca" {
+                    continue;
+                }
+                let mut bytes = ttf
+                    .table_data(record.tag.get())
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec();
+                if &tag == b"maxp" {
+                    // CFF/CFF2 fonts use maxp version 0.5 (6 bytes).
+                    bytes.truncate(6);
+                    bytes[..4].copy_from_slice(&0x0000_5000_u32.to_be_bytes());
+                }
+                tables.push((tag, bytes));
+            }
+            tables.push((outline_tag, outline_table));
+            build_sfnt(*b"OTTO", tables)
+        };
+
+        let cff1_font = make_colr_otf(
+            *b"CFF ",
+            build_cff1_table(&[vec![14], vec![14], vec![14], rect_charstring(false)]),
+        );
+        let cff2_font = make_colr_otf(
+            *b"CFF2",
+            build_cff2_table(&[Vec::new(), Vec::new(), Vec::new(), rect_charstring(true)]),
+        );
+
+        for bytes in [cff1_font, cff2_font] {
+            let font = FontRef::new(&bytes).unwrap();
+            assert!(color_tables(&font).any());
+            assert!(has_color_glyph(&font, GlyphId::new(2)));
+
+            let loaded = load_font(Arc::new(bytes.clone()), 0, false, false).unwrap();
+            assert!(loaded.has_outlines);
+            assert!(loaded.is_color);
+            assert!(loaded.foreground_color);
+
+            let rendered = rasterize_colr_with_model(
+                &font,
+                Some(&loaded.shaping_font),
+                2,
+                16,
+                16,
+                2,
+                [0; 3],
+                [1.0; 2],
+                0.0,
+            )
+            .unwrap();
+            assert_eq!(rendered.bitmap, expected.bitmap);
+        }
     }
 }
