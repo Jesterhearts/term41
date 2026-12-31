@@ -121,7 +121,7 @@ pub(super) fn handle_history_deletion_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if crate::window_host::history_actions::history_deletion_is_opening(host) {
+    if host.modals.history_deletion.is_opening() {
         if *key == Key::Named(NamedKey::Escape) {
             close_history_deletion(host);
         }
@@ -197,7 +197,7 @@ pub(crate) fn handle_command_palette_key(
             complete_host_command_palette_selection(host);
             None
         }
-        Key::Named(NamedKey::Enter) if visible_command_palette_selection(host) => {
+        Key::Named(NamedKey::Enter) if host.dialog_accept_ready(ModalInput::CommandPalette) => {
             accept_command_palette_selection(host)
         }
         _ => {
@@ -212,11 +212,4 @@ pub(crate) fn handle_command_palette_key(
         dispatch_action(host, invocation, tab_id);
     }
     true
-}
-
-fn visible_command_palette_selection(host: &WindowHost) -> bool {
-    super::super::command_palette::palette_can_accept(
-        host,
-        super::super::command_palette::PaletteOverlay::Command,
-    )
 }

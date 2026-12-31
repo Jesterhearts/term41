@@ -86,20 +86,6 @@ fn palette_view(
     Some((Arc::clone(view), geometry))
 }
 
-pub(super) fn palette_can_accept(
-    host: &WindowHost,
-    overlay: PaletteOverlay,
-) -> bool {
-    palette_view(host, overlay).is_some_and(|(view, geometry)| {
-        renderer41::overlay::command_palette_can_accept(
-            &view,
-            geometry.cell,
-            geometry.surface,
-            geometry.tab_bar_h,
-        )
-    })
-}
-
 pub(super) enum PaletteClick {
     OutsidePress,
     Row(usize),
@@ -359,15 +345,11 @@ pub(crate) fn command_palette_selected_invocation(
 
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
     host.modals.palette = Some(super::state::PaletteModal::Command(command_palette_view()));
-    publish_command_palette(host);
+    host.sync_palette_view();
 }
 
 pub(crate) fn close_command_palette(host: &mut WindowHost) {
     host.dismiss_palette();
-}
-
-pub(super) fn publish_command_palette(host: &mut WindowHost) {
-    host.sync_palette_view();
 }
 
 pub(crate) fn move_host_command_palette_selection(
@@ -380,7 +362,7 @@ pub(crate) fn move_host_command_palette_selection(
     let selected = palette.selected;
     move_command_palette_selection(palette, delta);
     if palette.selected != selected {
-        publish_command_palette(host);
+        host.sync_palette_view();
     }
 }
 
@@ -395,7 +377,7 @@ pub(crate) fn update_command_palette_query(
     update(&mut query);
     if query != palette.query {
         set_command_palette_query(palette, query);
-        publish_command_palette(host);
+        host.sync_palette_view();
     }
 }
 
@@ -407,7 +389,7 @@ pub(crate) fn complete_host_command_palette_selection(host: &mut WindowHost) {
     let selected = palette.selected;
     complete_command_palette_selection(palette);
     if !Arc::ptr_eq(&rows_version, &palette.rows_version) || selected != palette.selected {
-        publish_command_palette(host);
+        host.sync_palette_view();
     }
 }
 

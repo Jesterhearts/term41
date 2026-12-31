@@ -29,10 +29,6 @@ pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
     )
 }
 
-pub(super) fn history_deletion_is_opening(host: &WindowHost) -> bool {
-    host.modals.history_deletion.is_opening()
-}
-
 pub(super) fn publish_history_deletion(host: &mut WindowHost) {
     host.sync_history_deletion_view();
 }
@@ -248,7 +244,7 @@ fn queue_history_deletion_load(
 }
 
 pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
-    if history_deletion_is_opening(host) {
+    if host.modals.history_deletion.is_opening() {
         open_history_deletion(host);
         return;
     }
@@ -414,11 +410,7 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
         return;
     }
     let geometry = host.consent_geometry();
-    let presented = matches!(
-        &host.render.input_state.lock().modals.history_deletion,
-        Some(HistoryDeletionSlot::Open(view)) if view.was_presented_at(geometry)
-    );
-    if !presented {
+    if !host.dialog_accept_ready(super::ModalInput::HistoryDeletion) {
         let message = if renderer41::overlay::history_deletion_visible_rows(geometry) == 0 {
             "Resize the window to review matching history entries"
         } else {

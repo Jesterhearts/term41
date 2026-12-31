@@ -664,9 +664,7 @@ pub(super) fn handle_tab_bar_mouse_input(
             close_gutter_popup(&host.render, &host.input);
             update_tab_context_menu(&host.render, None);
             match hit {
-                Some(TabBarHit::NewTab) => {
-                    crate::window_host::actions::open_tab_in_current_directory(host)
-                }
+                Some(TabBarHit::NewTab) => crate::window_host::events::open_input_tab(host),
                 Some(TabBarHit::Tab { id, left }) => {
                     host.render.input_state.lock().tab_drag = Some(TabDrag {
                         tab_id: id,

@@ -413,41 +413,6 @@ impl ModalViews {
         };
         (active, dialog)
     }
-
-    pub(super) fn opens_slot(
-        &self,
-        update: &super::modals::ModalViewUpdate,
-    ) -> bool {
-        use super::modals::ModalViewUpdate;
-
-        match update {
-            ModalViewUpdate::Confirmation(view) => view.is_some() && self.confirmation.is_none(),
-            ModalViewUpdate::HistoryDeletion(view) => {
-                view.is_some() && self.history_deletion.is_none()
-            }
-            ModalViewUpdate::Permission(view) => view.is_some() && self.permission.is_none(),
-            ModalViewUpdate::Recording(view) => view.is_some() && self.recording.is_none(),
-            ModalViewUpdate::Palette(Some(slot)) => {
-                self.palette.as_ref().map(|current| current.overlay) != Some(slot.overlay)
-            }
-            ModalViewUpdate::Palette(None) => false,
-        }
-    }
-
-    pub(super) fn apply(
-        &mut self,
-        update: super::modals::ModalViewUpdate,
-    ) {
-        use super::modals::ModalViewUpdate;
-
-        match update {
-            ModalViewUpdate::Confirmation(view) => self.confirmation = view,
-            ModalViewUpdate::HistoryDeletion(view) => self.history_deletion = view,
-            ModalViewUpdate::Permission(view) => self.permission = view,
-            ModalViewUpdate::Recording(view) => self.recording = view,
-            ModalViewUpdate::Palette(view) => self.palette = view,
-        }
-    }
 }
 
 impl RecordingPopupSlot {

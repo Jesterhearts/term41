@@ -2,12 +2,12 @@ use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
 
+use super::ModalInput;
 use super::TabDestination;
 use super::TabId;
 use super::WindowHost;
 use super::command_palette::PaletteClick;
 use super::command_palette::PaletteOverlay;
-use super::command_palette::palette_can_accept;
 use super::command_palette::palette_click;
 use super::command_palette::wrap_index;
 use super::state::PaletteModal;
@@ -52,10 +52,6 @@ pub(crate) fn open_window_picker(
         windows,
         selected: 0,
     }));
-    publish_window_picker(host);
-}
-
-pub(super) fn publish_window_picker(host: &mut WindowHost) {
     host.sync_palette_view();
 }
 
@@ -70,7 +66,7 @@ pub(crate) fn handle_window_picker_key(
         Key::Named(NamedKey::Escape) => finish_window_picker(host, None),
         Key::Named(NamedKey::Enter) => {
             let selected = picker.selected;
-            if palette_can_accept(host, PaletteOverlay::WindowPicker) {
+            if host.dialog_accept_ready(ModalInput::WindowPicker) {
                 finish_window_picker(host, Some(selected));
             }
         }
@@ -84,7 +80,7 @@ pub(crate) fn handle_window_picker_key(
                 1
             };
             picker.selected = wrap_index(picker.selected, picker.windows.len(), delta);
-            publish_window_picker(host);
+            host.sync_palette_view();
         }
         _ => {}
     }

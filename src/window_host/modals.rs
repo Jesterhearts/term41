@@ -1,17 +1,18 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::HistoryConfirmationView;
+use super::ModalInput;
 use super::ViewId;
 use super::WindowHost;
-use super::history_actions::close_history_deletion;
 use super::history_actions::submit_history_mutation;
 use super::interaction::InteractionResetScope;
 use super::interaction::show_toast;
 use super::state::CloseConfirmationScope;
 use super::state::Confirmation;
 use super::state::HistoryDeletionSlot;
+use super::state::ModalViews;
 use super::state::PaletteModal;
-use super::state::PaletteViewSlot;
 use super::state::PendingCloseConfirmation;
 use super::state::RecordingPopupSlot;
 
@@ -119,16 +120,7 @@ pub(super) fn review_limits(host: &mut WindowHost) {
 }
 
 pub(crate) fn confirm_dialog(host: &mut WindowHost) {
-    let geometry = host.consent_geometry();
-    let visible = host
-        .render
-        .input_state
-        .lock()
-        .modals
-        .confirmation
-        .as_ref()
-        .is_some_and(|view| view.was_presented_at(geometry));
-    if !visible {
+    if !host.dialog_accept_ready(ModalInput::Confirmation) {
         return;
     }
     let Some(confirmation) = host.modals.confirmation.take() else {
@@ -146,7 +138,7 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
         Confirmation::CloseWindow(tabs) => host.confirm_window_close(&tabs),
         Confirmation::History(confirmation) => {
             if matches!(confirmation, super::HistoryConfirmation::DeleteEntries(_)) {
-                close_history_deletion(host);
+                host.dismiss_history_deletion();
             }
             submit_history_mutation(host, confirmation);
         }
@@ -167,35 +159,74 @@ pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
             super::HistoryConfirmation::DeleteEntries(_)
         ))
     ) {
-        close_history_deletion(host);
+        host.dismiss_history_deletion();
     }
     advance_pending_modals(host);
 }
 
-pub(super) enum ModalViewUpdate {
-    Confirmation(Option<HistoryConfirmationView>),
-    HistoryDeletion(Option<HistoryDeletionSlot>),
-    Permission(Option<renderer41::PermissionModal>),
-    Recording(Option<RecordingPopupSlot>),
-    Palette(Option<PaletteViewSlot>),
-}
-
 impl WindowHost {
-    fn sync_modal_views(
+    /// Return whether the given modal has been presented at the current window
+    /// geometry and is ready to accept confirmation input.
+    pub(crate) fn dialog_accept_ready(
+        &self,
+        modal: ModalInput,
+    ) -> bool {
+        let layout = self.layout_metrics();
+        let geometry = layout.consent_geometry(self.metrics.window_size);
+        let state = self.render.input_state.lock();
+        match modal {
+            ModalInput::Permission => state
+                .modals
+                .permission
+                .as_ref()
+                .is_some_and(|view| view.approval_ready(geometry, Instant::now())),
+            ModalInput::Confirmation => state
+                .modals
+                .confirmation
+                .as_ref()
+                .is_some_and(|view| view.was_presented_at(geometry)),
+            ModalInput::HistoryDeletion => matches!(
+                &state.modals.history_deletion,
+                Some(HistoryDeletionSlot::Open(view)) if view.was_presented_at(geometry)
+            ),
+            ModalInput::Recording => state.modals.recording.as_ref().is_some_and(|slot| {
+                slot.view()
+                    .was_presented_at(geometry, layout.gutter_width as f32)
+            }),
+            ModalInput::CommandPalette | ModalInput::WindowPicker => {
+                let overlay = if modal == ModalInput::CommandPalette {
+                    super::command_palette::PaletteOverlay::Command
+                } else {
+                    super::command_palette::PaletteOverlay::WindowPicker
+                };
+                state.modals.palette_view(overlay).is_some_and(|view| {
+                    renderer41::overlay::command_palette_can_accept(
+                        view,
+                        geometry.cell,
+                        geometry.surface,
+                        geometry.tab_bar_h,
+                    )
+                })
+            }
+        }
+    }
+
+    fn update_modal_views(
         &mut self,
-        update: ModalViewUpdate,
+        opens: impl FnOnce(&ModalViews) -> bool,
+        apply: impl FnOnce(&mut ModalViews),
     ) {
         {
             let input_state = Arc::clone(&self.render.input_state);
             let mut state = input_state.lock();
-            if state.modals.opens_slot(&update) {
+            if opens(&state.modals) {
                 drop(state);
                 prepare_modal_open(self);
                 state = input_state.lock();
             } else {
                 super::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             }
-            state.modals.apply(update);
+            apply(&mut state.modals);
         }
         self.notify_interaction_changed();
     }
@@ -204,19 +235,28 @@ impl WindowHost {
         &mut self,
         view: Option<HistoryConfirmationView>,
     ) {
-        self.sync_modal_views(ModalViewUpdate::Confirmation(view));
+        let opening = view.is_some();
+        self.update_modal_views(
+            |modals| opening && modals.confirmation.is_none(),
+            |modals| modals.confirmation = view,
+        );
     }
 
     pub(super) fn sync_history_deletion_view(&mut self) {
         let view = self.modals.history_deletion.render_slot();
-        self.sync_modal_views(ModalViewUpdate::HistoryDeletion(view));
+        let opening = view.is_some();
+        self.update_modal_views(
+            |modals| opening && modals.history_deletion.is_none(),
+            |modals| modals.history_deletion = view,
+        );
     }
 
     pub(super) fn begin_history_deletion_opening(&mut self) -> u64 {
         self.modals.history_deletion.close();
-        self.sync_modal_views(ModalViewUpdate::HistoryDeletion(Some(
-            HistoryDeletionSlot::Opening,
-        )));
+        self.update_modal_views(
+            |modals| modals.history_deletion.is_none(),
+            |modals| modals.history_deletion = Some(HistoryDeletionSlot::Opening),
+        );
         self.modals.history_deletion.begin_opening()
     }
 
@@ -231,11 +271,14 @@ impl WindowHost {
         &mut self,
         view: renderer41::PermissionModal,
     ) {
-        self.sync_modal_views(ModalViewUpdate::Permission(Some(view)));
+        self.update_modal_views(
+            |modals| modals.permission.is_none(),
+            |modals| modals.permission = Some(view),
+        );
     }
 
     pub(super) fn dismiss_permission_view(&mut self) {
-        self.sync_modal_views(ModalViewUpdate::Permission(None));
+        self.update_modal_views(|_| false, |modals| modals.permission = None);
         advance_pending_modals(self);
     }
 
@@ -243,16 +286,27 @@ impl WindowHost {
         &mut self,
         view: RecordingPopupSlot,
     ) {
-        self.sync_modal_views(ModalViewUpdate::Recording(Some(view)));
+        self.update_modal_views(
+            |modals| modals.recording.is_none(),
+            |modals| modals.recording = Some(view),
+        );
     }
 
     pub(super) fn dismiss_recording_view(&mut self) {
-        self.sync_modal_views(ModalViewUpdate::Recording(None));
+        self.update_modal_views(|_| false, |modals| modals.recording = None);
     }
 
     pub(super) fn sync_palette_view(&mut self) {
         let view = self.modals.palette.as_ref().map(PaletteModal::render_slot);
-        self.sync_modal_views(ModalViewUpdate::Palette(view));
+        let overlay = view.as_ref().map(|slot| slot.overlay);
+        self.update_modal_views(
+            |modals| {
+                overlay.is_some_and(|overlay| {
+                    modals.palette.as_ref().map(|current| current.overlay) != Some(overlay)
+                })
+            },
+            |modals| modals.palette = view,
+        );
     }
 
     pub(super) fn dismiss_palette(&mut self) {

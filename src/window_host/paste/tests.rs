@@ -1998,7 +1998,7 @@ fn find_paste_never_reaches_the_child() {
     let mut palette = crate::window_host::command_palette::command_palette_view();
     crate::window_host::command_palette::set_command_palette_query(&mut palette, "Paste".into());
     host.modals.palette = Some(crate::window_host::state::PaletteModal::Command(palette));
-    crate::window_host::command_palette::publish_command_palette(&mut host);
+    host.sync_palette_view();
     press_test_key(
         &mut host,
         Key::Named(NamedKey::Enter),

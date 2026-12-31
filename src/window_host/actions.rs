@@ -56,7 +56,7 @@ fn run_action(
         Action::CloseWindow => host.request_close_window_sync(None),
         Action::PasteAsBackground => host.handle_paste_as_background(),
         Action::ClearPastedBackground => host.clear_pasted_background(),
-        Action::NewTab => open_tab_in_current_directory(host),
+        Action::NewTab => super::events::open_input_tab(host),
         Action::SplitRight => {
             super::events::request_split_pane(host, tab_id, term41::split::SplitAxis::Horizontal)
         }
@@ -187,30 +187,40 @@ fn change_log_level(
     show_toast(host, message);
 }
 
+fn adjacent_item<T>(
+    items: &[T],
+    idx: usize,
+    forward: bool,
+    can_select: impl Fn(&T) -> bool,
+) -> Option<&T> {
+    let (before, from_current) = items.split_at(idx);
+    let after = &from_current[1..];
+    if forward {
+        after.iter().chain(before).find(|item| can_select(item))
+    } else {
+        before
+            .iter()
+            .rev()
+            .chain(after.iter().rev())
+            .find(|item| can_select(item))
+    }
+}
+
 fn select_adjacent_tab(
     host: &mut WindowHost,
     tab_id: ViewId,
     forward: bool,
 ) {
     let tabs = host.session.splits.tabs();
-    let current_tab = host.session.splits.tab_id_for_pane(tab_id);
-    let destination = current_tab
+    let destination = host
+        .session
+        .splits
+        .tab_id_for_pane(tab_id)
         .and_then(|current| tabs.iter().position(|tab| tab.tab_id == current))
         .and_then(|idx| {
-            let (before, from_current) = tabs.split_at(idx);
-            let after = &from_current[1..];
-            let can_select = |candidate: &&crate::split_state::SplitTab| {
+            adjacent_item(tabs, idx, forward, |candidate| {
                 host.input.can_select_tab(candidate.focused_pane())
-            };
-            if forward {
-                after.iter().chain(before).find(can_select)
-            } else {
-                before
-                    .iter()
-                    .rev()
-                    .chain(after.iter().rev())
-                    .find(can_select)
-            }
+            })
             .map(|tab| tab.tab_id)
         });
     if let Some(id) = destination {
@@ -259,29 +269,21 @@ fn focus_adjacent_pane(
     pane_id: ViewId,
     forward: bool,
 ) {
-    let destination = {
-        let panes = host
-            .session
-            .splits
-            .tab_for_pane(pane_id)
-            .map(crate::split_state::SplitTab::panes)
-            .unwrap_or_default();
-        panes.iter().position(|&id| id == pane_id).and_then(|idx| {
-            let (before, from_current) = panes.split_at(idx);
-            let after = &from_current[1..];
-            let can_select = |candidate: &ViewId| host.input.can_select_tab(*candidate);
-            if forward {
-                after.iter().chain(before).copied().find(can_select)
-            } else {
-                before
-                    .iter()
-                    .rev()
-                    .chain(after.iter().rev())
-                    .copied()
-                    .find(can_select)
-            }
+    let panes = host
+        .session
+        .splits
+        .tab_for_pane(pane_id)
+        .map(crate::split_state::SplitTab::panes)
+        .unwrap_or_default();
+    let destination = panes
+        .iter()
+        .position(|&id| id == pane_id)
+        .and_then(|idx| {
+            adjacent_item(&panes, idx, forward, |&candidate| {
+                host.input.can_select_tab(candidate)
+            })
         })
-    };
+        .copied();
     if let Some(target) = destination {
         super::events::select_input_pane(host, target);
     }
@@ -360,10 +362,6 @@ fn run_command_palette_invocation(
             );
         }
     }
-}
-
-pub(crate) fn open_tab_in_current_directory(host: &mut WindowHost) {
-    super::events::open_input_tab(host);
 }
 
 pub(crate) fn launch_from_endpoint(

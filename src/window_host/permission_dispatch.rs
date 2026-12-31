@@ -23,14 +23,7 @@ const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
 
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
-    let geometry = host.consent_geometry();
-    host.render
-        .input_state
-        .lock()
-        .modals
-        .permission
-        .as_ref()
-        .is_some_and(|modal| modal.approval_ready(geometry, Instant::now()))
+    host.dialog_accept_ready(super::ModalInput::Permission)
 }
 
 pub(super) fn permission_input_focused(host: &WindowHost) -> bool {

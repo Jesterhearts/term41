@@ -477,32 +477,28 @@ pub(crate) fn select_input_tab(
     let Some(target_pane) = host.session.splits.focused_pane_of_tab(tab_id) else {
         return;
     };
-    if !host.input.can_select_tab(target_pane) {
-        return;
-    }
-    let focus_request = host.begin_tab_focus();
-    let abandoned_input = host.input.new_tab_input.take();
-    if abandoned_input
-        .as_ref()
-        .is_some_and(crate::window_host::NewTabInput::has_queued_events)
-    {
-        show_toast(host, "Queued actions canceled when switching tabs");
-    }
-    if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-        host.keyboard.ime_owner = Some(ImeOwner::Canceled);
-    }
-    set_input_tab(host, Some(target_pane));
-    host.activate_pane_sync(target_pane);
-    let active = host.active_session_tab().map(|tab| tab.id);
-    host.finish_tab_focus(focus_request, active);
-    if let Some(id) = active {
-        request_window_size_for_tab(host, id);
-    }
+    select_input_pane_with_notice(
+        host,
+        target_pane,
+        "Queued actions canceled when switching tabs",
+    );
 }
 
 pub(crate) fn select_input_pane(
     host: &mut WindowHost,
     pane_id: ViewId,
+) {
+    select_input_pane_with_notice(
+        host,
+        pane_id,
+        "Queued actions canceled when switching panes",
+    );
+}
+
+fn select_input_pane_with_notice(
+    host: &mut WindowHost,
+    pane_id: ViewId,
+    canceled_notice: &str,
 ) {
     if !host.input.can_select_tab(pane_id) {
         return;
@@ -513,7 +509,7 @@ pub(crate) fn select_input_pane(
         .as_ref()
         .is_some_and(crate::window_host::NewTabInput::has_queued_events)
     {
-        show_toast(host, "Queued actions canceled when switching panes");
+        show_toast(host, canceled_notice);
     }
     if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);

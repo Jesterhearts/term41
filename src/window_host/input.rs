@@ -4676,7 +4676,7 @@ mod tests {
             super::super::set_history_deletion_query(&mut history, combined.into());
             host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
             host.modals.history_deletion.open(history);
-            crate::window_host::command_palette::publish_command_palette(&mut host);
+            host.sync_palette_view();
             crate::window_host::history_actions::publish_history_deletion(&mut host);
             handle_command_palette_key(&mut host, ViewId(1), &backspace, ModifiersState::CONTROL);
             handle_history_deletion_key(&mut host, &backspace, ModifiersState::CONTROL);
@@ -5194,7 +5194,7 @@ mod tests {
             "Toggle output recording".into(),
         );
         host.modals.palette = Some(super::super::state::PaletteModal::Command(palette));
-        crate::window_host::command_palette::publish_command_palette(&mut host);
+        host.sync_palette_view();
 
         let physical = PhysicalKey::Code(KeyCode::Enter);
         let press = |host: &mut WindowHost, repeat| {

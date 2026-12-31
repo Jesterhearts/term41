@@ -701,16 +701,10 @@ pub(crate) fn handle_recording_popup_key(
     ) {
         return false;
     }
-    if *key == Key::Named(NamedKey::Enter) {
-        let layout = host.layout_metrics();
-        let geometry = layout.consent_geometry(host.metrics.window_size);
-        let state = host.render.input_state.lock();
-        if !state.modals.recording.as_ref().is_some_and(|slot| {
-            slot.view()
-                .was_presented_at(geometry, layout.gutter_width as f32)
-        }) {
-            return true;
-        }
+    if *key == Key::Named(NamedKey::Enter)
+        && !host.dialog_accept_ready(super::ModalInput::Recording)
+    {
+        return true;
     }
     match (&host.modals.recording, key) {
         (PendingStart { tab_id, path }, Key::Named(NamedKey::Enter)) => {
