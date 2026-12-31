@@ -190,6 +190,10 @@ pub use crate::host_command::LocalEchoResult;
 #[cfg(feature = "native-session")]
 pub use crate::host_command::LocalEchoWrite;
 #[cfg(feature = "native-session")]
+pub use crate::host_command::LocatorInput;
+#[cfg(feature = "native-session")]
+pub use crate::host_command::LocatorInputResult;
+#[cfg(feature = "native-session")]
 pub use crate::host_command::OwnedSearchAction;
 #[cfg(feature = "native-session")]
 pub use crate::host_command::PasteCommitPayload;

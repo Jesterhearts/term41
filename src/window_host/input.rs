@@ -14,9 +14,7 @@ use config41::keybindings::Action;
 use config41::keybindings::Keybindings;
 use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
-use terminal41::HostInput;
 use terminal41::PasteMode;
-use terminal41::apply_host_input;
 use terminal41::view::SearchAction;
 use unicode_segmentation::UnicodeSegmentation;
 use winit::event::ElementState;
@@ -205,31 +203,30 @@ pub(super) fn report_terminal_focus(
     now: Instant,
 ) -> io::Result<()> {
     // Re-read the published modes on retry in case the application disabled
-    // focus reports. Only DEC locator leave mutates pane state on focus loss.
-    let mirror = target.input_mirror();
-    let host_bytes = if !focused
+    // focus reports. DEC locator leave runs on the worker serialized with
+    // locator mouse/pointer-leave events, while focus-in/focus-out reports
+    // stay on the ordered `write_focus_report` path with retry support.
+    let mut mirror = target.input_mirror();
+    let mut host_bytes = Vec::new();
+    if !focused
         && matches!(
             mirror.mouse_tracking,
             terminal41::MouseTracking::Locator { .. }
-        ) {
-        // Keep DEC locator leave synchronized with locator mouse reporting and
-        // on the ordered focus-report delivery path until locator input moves
-        // onto the worker queue together.
-        apply_host_input(
-            &mut target.terminal.lock(),
-            HostInput::FocusChanged { focused: false },
         )
-        .host_bytes
-    } else {
-        let mut bytes = Vec::new();
-        terminal41::host::report_focus_change(
-            &mut bytes,
-            mirror.keyboard_modes.c1,
-            mirror.focus_reporting,
-            focused,
-        );
-        bytes
-    };
+    {
+        if let Some(result) = target.send_locator_input(terminal41::LocatorInput::Leave) {
+            host_bytes.extend_from_slice(&result.host_bytes);
+        }
+        // Refresh the mirror published right before the worker replied so
+        // focus reporting and C1 mode match the post-leave state.
+        mirror = target.input_mirror();
+    }
+    terminal41::host::report_focus_change(
+        &mut host_bytes,
+        mirror.keyboard_modes.c1,
+        mirror.focus_reporting,
+        focused,
+    );
     target.pending_focus_report = None;
     match target.writer.write_focus_report(host_bytes) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {

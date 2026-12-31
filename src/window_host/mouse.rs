@@ -27,7 +27,6 @@ use terminal41::MouseButton as TermMouseButton;
 use terminal41::MouseEventKind;
 #[cfg(test)]
 use terminal41::PasteMode;
-use terminal41::Terminal;
 #[cfg(test)]
 use terminal41::prompt::CommandBlockCommand;
 #[cfg(test)]
@@ -36,6 +35,7 @@ use terminal41::prompt::CommandTextSource;
 use terminal41::selection::SelectionMode;
 #[cfg(test)]
 use terminal41::selection::start_document_selection;
+#[cfg(test)]
 use terminal41::view;
 pub(crate) use wheel::WheelScroll;
 pub(crate) use wheel::handle_mouse_wheel;
@@ -83,7 +83,7 @@ use self::reporting::app_mouse_motion_at;
 #[cfg(test)]
 use self::reporting::app_mouse_report_position_at;
 #[cfg(test)]
-use self::reporting::app_mouse_report_position_for_terminal;
+use self::reporting::app_mouse_report_position_for_snapshot;
 use self::reporting::app_mouse_report_position_in_rect;
 #[cfg(test)]
 use self::reporting::mouse_modifiers;
@@ -118,12 +118,10 @@ use super::selection::extend_pointer_selection;
 use super::selection::extend_selection_to_mouse;
 use super::selection::finish_mouse_selection;
 use super::selection::pointer_autoscroll_direction;
-use super::selection::pointer_over_status;
 use super::selection::set_selection_autoscroll_direction;
 use super::selection::start_terminal_selection;
 #[cfg(test)]
 use super::selection::status_line_at_pointer;
-use super::selection::terminal_output_is_synchronized;
 #[cfg(test)]
 use super::selection::terminal_scene_is_frozen;
 use crate::app_events::WindowLifecycleEvent;
@@ -267,10 +265,10 @@ fn move_terminal_pointer(
         rect: pane_rect,
     };
     let modifiers = reporting::mouse_modifiers(&host.keyboard);
-    let shared_terminal = target.terminal.clone();
-    let mut terminal = shared_terminal.lock();
+    let mirror = target.input_mirror();
+    let dragging_selection = pointer.mouse.left_drag_active && host.input.active_tab == Some(tab);
     let (selection, report, autoscroll) = target.route.with_presentation(|scene, captured| {
-        let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene, pointer);
+        let snapshot = PointerTerminalSnapshot::capture(target, &mirror, scene, pointer);
         motion.hit =
             terminal_pointer_hit(tab, chrome.layout, pane_rect, pointer.mouse.pos, snapshot);
         if !ready {
@@ -279,20 +277,24 @@ fn move_terminal_pointer(
         if matches!(motion.hit, PointerHit::Status) {
             return (SelectionExtension::Unchanged, None, None);
         }
-        let selection = if pointer.mouse.left_drag_active && host.input.active_tab == Some(tab) {
-            extend_pointer_selection(pointer, target, &mut terminal, scene, captured)
+        let (selection, autoscroll) = if dragging_selection {
+            let shared_terminal = target.terminal.clone();
+            let mut terminal = shared_terminal.lock();
+            let selection =
+                extend_pointer_selection(pointer, target, &mut terminal, scene, captured);
+            let autoscroll = if selection != SelectionExtension::Unchanged {
+                pointer_autoscroll_direction(pointer, target, &terminal, scene, captured.is_some())
+            } else {
+                None
+            };
+            (selection, autoscroll)
         } else {
-            SelectionExtension::Unchanged
+            (SelectionExtension::Unchanged, None)
         };
         let report = if selection == SelectionExtension::Unchanged
             && !matches!(motion.hit, PointerHit::Find(_))
         {
-            app_mouse_motion_at(target, &terminal, scene, pointer, modifiers.shift)
-        } else {
-            None
-        };
-        let autoscroll = if selection != SelectionExtension::Unchanged {
-            pointer_autoscroll_direction(pointer, target, &terminal, scene, captured.is_some())
+            app_mouse_motion_at(target, &mirror, scene, pointer, modifiers.shift)
         } else {
             None
         };
@@ -307,40 +309,54 @@ fn move_terminal_pointer(
         motion.changed = true;
     } else if let Some((position, motion_key)) = report {
         let motion_key = (tab, motion_key);
-        if host.mouse.last_motion_position != Some(motion_key) {
+        let expected_locator_epoch = matches!(
+            mirror.mouse_tracking,
+            terminal41::MouseTracking::Locator { .. }
+        )
+        .then_some((tab, mirror.locator.reset_epoch));
+        if host.mouse.last_locator_reset_epoch != expected_locator_epoch
+            || host.mouse.last_motion_position != Some(motion_key)
+        {
             let press = reported_motion_press(&host.mouse, tab);
             let button = press
                 .and_then(|(button, _)| terminal_mouse_button(button))
                 .unwrap_or(TermMouseButton::None);
             let report = send_reported_mouse_button(
                 target,
-                &mut terminal,
+                &mirror,
                 mouse_report(MouseEventKind::Motion, button, position, modifiers),
+                mirror.geometry_generation,
                 press.map(|(_, delivery)| delivery),
                 None,
             );
             motion.changed = report.wrote_bytes || report.pointer_changed;
             match report.delivery {
-                Ok(Some(_)) => {
+                Ok(_) if report.handled => {
                     if let Some((button, _)) = press
                         && let Some(original) = host.mouse.reported_presses.get_mut(&button)
                     {
                         original.last_position = position;
+                        original.last_position_geometry_generation = mirror.geometry_generation;
                     }
                     host.mouse.last_motion_position = Some(motion_key);
+                    host.mouse.last_locator_reset_epoch = expected_locator_epoch;
                 }
-                Ok(None) => host.mouse.last_motion_position = None,
+                Ok(_) => {
+                    host.mouse.last_motion_position = None;
+                    host.mouse.last_locator_reset_epoch = None;
+                }
                 Err(error) => {
                     host.mouse.last_motion_position = None;
+                    host.mouse.last_locator_reset_epoch = None;
                     motion.error = Some(error);
                 }
             }
         }
     } else {
         host.mouse.last_motion_position = None;
+        host.mouse.last_locator_reset_epoch = None;
     }
-    motion.icon = terminal.pane().modes.pointer;
-    drop(terminal);
+    motion.icon = target.input_mirror().pointer;
     if selection == SelectionExtension::Live {
         super::selection::clear_command_editor_selection_for_tab(host, tab);
     }
@@ -389,7 +405,7 @@ pub(crate) fn handle_mouse_input(
             return;
         }
         if let Some(press) = host.mouse.reported_presses.remove(&button) {
-            let position = if host.mouse.position_known
+            let (position, expected_geometry_generation) = if host.mouse.position_known
                 && host.input.active_tab == Some(press.tab)
                 && pane_is_presented(
                     host,
@@ -407,9 +423,9 @@ pub(crate) fn handle_mouse_input(
                     host.mouse.pos.0,
                     host.mouse.pos.1,
                 )
-                .unwrap_or(press.last_position)
+                .unwrap_or((press.last_position, press.last_position_geometry_generation))
             } else {
-                press.last_position
+                (press.last_position, press.last_position_geometry_generation)
             };
             if let Some(button) = terminal_mouse_button(button) {
                 release_reported_mouse_button(
@@ -417,6 +433,7 @@ pub(crate) fn handle_mouse_input(
                     press.tab,
                     button,
                     position,
+                    expected_geometry_generation,
                     &press.delivery,
                     press.release,
                 );
@@ -844,31 +861,28 @@ struct PointerTerminalSnapshot {
 impl PointerTerminalSnapshot {
     fn capture(
         target: &PaneSession,
-        terminal: &Terminal,
+        mirror: &terminal41::InputMirror,
         scene: Option<&PresentedTerminalScene>,
         pointer: SelectionPointer<'_>,
     ) -> Self {
         let displayed_search_rows = scene
             .filter(|scene| scene.snapshot.search_active)
             .map(|scene| scene.snapshot.total_rows);
-        let live_search_rows = (terminal.search().is_active()
+        let live_search_rows = (mirror.search_active
             && !scene.is_some_and(PresentedTerminalScene::is_synchronized)
-            && !terminal_output_is_synchronized(target, terminal))
-        .then(|| view::total_rows(terminal.active(), terminal.viewport()));
+            && !super::selection::terminal_output_is_synchronized_for_mirror(target, mirror))
+        .then_some(mirror.total_rows);
         Self {
             displayed_search_rows,
             live_search_rows,
-            over_status: pointer_over_status(
-                terminal,
+            over_status: super::selection::pointer_over_status_for_mirror(
+                mirror,
                 scene,
                 pointer.layout,
                 pointer.rect,
                 pointer.mouse.pos.1,
             ),
-            alt_screen: scene.map_or_else(
-                || terminal.on_alt_screen(),
-                |scene| scene.snapshot.on_alt_screen,
-            ),
+            alt_screen: scene.map_or(mirror.on_alt_screen, |scene| scene.snapshot.on_alt_screen),
         }
     }
 }
@@ -910,17 +924,17 @@ fn pointer_hit_for_pane(
     let Some(target) = host.input.endpoints.get(&tab) else {
         return (PointerHit::Other, Default::default());
     };
-    let terminal = target.terminal.lock();
+    let mirror = target.input_mirror();
     let scene = target.route.presented_scene();
     let pointer = SelectionPointer {
         mouse: &host.mouse,
         layout: chrome.layout,
         rect: pane_rect,
     };
-    let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene.as_ref(), pointer);
+    let snapshot = PointerTerminalSnapshot::capture(target, &mirror, scene.as_ref(), pointer);
     (
         terminal_pointer_hit(tab, chrome.layout, pane_rect, host.mouse.pos, snapshot),
-        terminal.pane().modes.pointer,
+        mirror.pointer,
     )
 }
 
@@ -1497,10 +1511,10 @@ mod tests {
         host.input.active_tab = Some(tab);
 
         let target = host.input.endpoints.get_mut(&tab).unwrap();
-        let terminal = target.terminal.clone();
+        let mirror = target.input_mirror();
         let report = send_reported_mouse_button(
             target,
-            &mut terminal.lock(),
+            &mirror,
             mouse_report(
                 MouseEventKind::Press,
                 TermMouseButton::Left,
@@ -1512,6 +1526,7 @@ mod tests {
                 },
                 mouse_modifiers(&host.keyboard),
             ),
+            mirror.geometry_generation,
             None,
             None,
         );
@@ -1531,9 +1546,11 @@ mod tests {
         term.process(b"\x1b]133;A\x07two");
         term.process(b"\x1b]133;A\x07three");
 
+        let (_, mut snapshot) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snapshot = snapshot.read();
         assert_eq!(
-            app_mouse_report_position_for_terminal(
-                &term.inner,
+            app_mouse_report_position_for_snapshot(
+                snapshot,
                 MouseReportPosition {
                     col: 3,
                     row: 4,
@@ -1550,8 +1567,8 @@ mod tests {
             })
         );
         assert_eq!(
-            app_mouse_report_position_for_terminal(
-                &term.inner,
+            app_mouse_report_position_for_snapshot(
+                snapshot,
                 MouseReportPosition {
                     col: 3,
                     row: 2,
@@ -2038,16 +2055,18 @@ mod tests {
     }
 
     fn report_position(
-        term: &TestTerm,
+        term: &mut TestTerm,
         row: u32,
     ) -> Option<(u32, u32)> {
+        let (_, mut snapshot) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snapshot = snapshot.read();
         let pos = MouseReportPosition {
             col: 3,
             row,
             pixel_x: 33,
             pixel_y: row * 20 + 7,
         };
-        app_mouse_report_position_for_terminal(term, pos, 20).map(|pos| (pos.row, pos.pixel_y))
+        app_mouse_report_position_for_snapshot(snapshot, pos, 20).map(|pos| (pos.row, pos.pixel_y))
     }
 
     #[test]
@@ -2055,11 +2074,11 @@ mod tests {
         let mut term = TestTerm::new(10, 3, 100, 20, 10);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
 
-        assert_eq!(report_position(&term, 0), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 0), Some((0, 7)));
         assert_eq!(term.scroll_viewport_up(1), 1);
-        assert_eq!(report_position(&term, 0), None);
-        assert_eq!(report_position(&term, 1), Some((0, 7)));
-        assert_eq!(report_position(&term, 2), Some((1, 27)));
+        assert_eq!(report_position(&mut term, 0), None);
+        assert_eq!(report_position(&mut term, 1), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 2), Some((1, 27)));
     }
 
     #[test]
@@ -2067,13 +2086,13 @@ mod tests {
         let mut term = TestTerm::new(10, 5, 100, 20, 10);
         term.process(b"old\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven");
 
-        assert_eq!(report_position(&term, 0), Some((0, 7)));
-        assert_eq!(report_position(&term, 4), Some((4, 87)));
+        assert_eq!(report_position(&mut term, 0), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 4), Some((4, 87)));
         assert_eq!(term.scroll_viewport_up(4), 4);
         for row in 0..4 {
-            assert_eq!(report_position(&term, row), None);
+            assert_eq!(report_position(&mut term, row), None);
         }
-        assert_eq!(report_position(&term, 4), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 4), Some((0, 7)));
     }
 
     #[test]
@@ -2081,9 +2100,9 @@ mod tests {
         let mut term = TestTerm::new(10, 5, 100, 20, 10);
         term.process(b"live");
 
-        assert_eq!(report_position(&term, 3), None);
-        assert_eq!(report_position(&term, 4), Some((0, 7)));
-        assert_eq!(report_position(&term, 5), None);
+        assert_eq!(report_position(&mut term, 3), None);
+        assert_eq!(report_position(&mut term, 4), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 5), None);
     }
 
     #[test]
@@ -2091,13 +2110,13 @@ mod tests {
         let mut term = TestTerm::new(10, 6, 100, 20, 10);
         term.process(b"\x1b[72tABCDE\r\nFGHIJ\x1b[6;1H\n");
         assert_eq!(term.row_text(0).trim_end(), "FGHIJ");
-        assert_eq!(report_position(&term, 0), Some((0, 7)));
-        assert_eq!(report_position(&term, 5), Some((5, 107)));
+        assert_eq!(report_position(&mut term, 0), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 5), Some((5, 107)));
 
         term.process(b"\x1b[2 P\x1b[Hsecond");
         assert_eq!(term.row_text(0).trim_end(), "second");
-        assert_eq!(report_position(&term, 0), Some((0, 7)));
-        assert_eq!(report_position(&term, 6), None);
+        assert_eq!(report_position(&mut term, 0), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 6), None);
     }
 
     #[test]
@@ -2107,9 +2126,9 @@ mod tests {
         term.resize(10, 5);
 
         assert!(term.on_alt_screen());
-        assert_eq!(report_position(&term, 0), Some((0, 7)));
-        assert_eq!(report_position(&term, 4), Some((4, 87)));
-        assert_eq!(report_position(&term, 5), None);
+        assert_eq!(report_position(&mut term, 0), Some((0, 7)));
+        assert_eq!(report_position(&mut term, 4), Some((4, 87)));
+        assert_eq!(report_position(&mut term, 5), None);
     }
 
     #[cfg(unix)]
@@ -3410,6 +3429,93 @@ mod displayed_selection_tests {
         assert_eq!(
             fx.clipboard(ClipboardKind::Primary).as_deref(),
             Some("bc\n23")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_locator_cell_motion_records_last_motion_position_for_deduplication() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        // Enable DEC Locator in cell mode (`CSI 1;2'z`) with no active filter,
+        // so motion updates locator position without emitting PTY bytes.
+        term.process(b"\x1b[?1049h\x1b[1;2'z");
+        let mut fx = HostFixture::cat(term.inner);
+        let tab_bar_h = fx.configure_grid(12, 4, 0, false);
+
+        fx.move_to(10.0, f64::from(tab_bar_h + 20));
+        assert_eq!(fx.host.mouse.last_motion_position, Some((fx.tab, (1, 1))));
+
+        // Resize clears canonical locator position and advances reset_epoch.
+        // Moving within the same cell `(1, 1)` afterward must re-populate the
+        // worker's locator position so DECRQLP does not report unavailable.
+        fx.terminal().lock().resize(14, 5);
+        let tab_bar_h = fx.configure_grid(14, 5, 0, false);
+        fx.move_to(11.0, f64::from(tab_bar_h + 21));
+        let effects = terminal41::TerminalProcessor::new()
+            .process_bytes(&mut fx.terminal().lock(), b"\x1b['|");
+        assert_eq!(effects.host_bytes, b"\x1b[1;0;2;2;1&w");
+
+        // Hard reset (`RIS`) replaces TerminalModes but preserves and advances
+        // reset_epoch, so re-enabling locator mode and moving within the same
+        // cell `(1, 1)` still restores locator position.
+        fx.process_terminal_bytes(b"\x1bc\x1b[?1049h\x1b[1;2'z");
+        fx.move_to(12.0, f64::from(tab_bar_h + 22));
+        let effects = terminal41::TerminalProcessor::new()
+            .process_bytes(&mut fx.terminal().lock(), b"\x1b['|");
+        assert_eq!(effects.host_bytes, b"\x1b[1;0;2;2;1&w");
+
+        // Switching from silent DEC locator tracking to xterm all-motion
+        // tracking must invalidate the cached silent motion so moving within
+        // the same cell `(1, 1)` reports under xterm.
+        let (writer, sink) = pty_pipe41::test_support::memory_pty_writer().unwrap();
+        fx.endpoint_mut().writer = writer;
+        fx.process_terminal_bytes(b"\x1b[0'z\x1b[?1003h\x1b[?1006h");
+        fx.move_to(13.0, f64::from(tab_bar_h + 23));
+        let expected = b"\x1b[<35;2;2M";
+        assert_eq!(
+            sink.wait_for_len(expected.len(), Duration::from_secs(2)),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_locator_release_after_resize_preserves_press_resize_epoch() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        // Enable DEC Locator press + release reporting.
+        term.process(b"\x1b[?1049h\x1b[1;2'z\x1b[1;3'{");
+        let mut fx = HostFixture::cat(term.inner);
+        let tab_bar_h = fx.configure_grid(12, 4, 0, false);
+        let (writer, sink) = pty_pipe41::test_support::memory_pty_writer().unwrap();
+        fx.endpoint_mut().writer = writer;
+
+        // Press at cell (10, 3) at resize epoch 0.
+        fx.move_to(10.0 * 8.0 + 4.0, f64::from(tab_bar_h + 3 * 16 + 8));
+        fx.press_mouse(MouseButton::Left);
+        let expected_press = b"\x1b[2;4;4;11;1&w";
+        assert_eq!(
+            sink.wait_for_len(expected_press.len(), Duration::from_secs(2)),
+            expected_press
+        );
+
+        // Shrink grid to 6x2 and advance host_resize_epoch to 1.
+        {
+            let shared = fx.terminal();
+            let mut terminal = shared.lock();
+            terminal.resize(6, 2);
+            terminal.mark_host_resize_epoch(1);
+        }
+        let tab_bar_h = fx.configure_grid(6, 2, 0, false);
+
+        // Release outside the shrunken pane so release falls back to cached
+        // `press.last_position`: must carry epoch 0 and report unavailable
+        // (`CSI 0&w`) rather than stale out-of-bounds (4, 11).
+        fx.move_to(10.0 * 8.0 + 4.0, f64::from(tab_bar_h + 3 * 16 + 8));
+        fx.release_mouse(MouseButton::Left);
+        let expected_after_release = b"\x1b[2;4;4;11;1&w\x1b[0&w";
+        assert_eq!(
+            sink.wait_for_len(expected_after_release.len(), Duration::from_secs(2)),
+            expected_after_release
         );
     }
 }

@@ -3412,4 +3412,492 @@ mod tests {
             b"CLIP-FIRST|KITTY-AFTER-CLIPREPORT-LAST"
         );
     }
+
+    #[test]
+    fn locator_input_commands_serialize_and_publish_mirror_before_reply() {
+        use std::future::Future;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        let mut term = TestTerm::new_80x24();
+        // Enable one-shot DEC Locator reporting on button press (CSI 2;2'z +
+        // CSI 1'{).
+        term.process(b"\x1b[2;2'z\x1b[1'{");
+        assert!(matches!(
+            term.inner.input_mirror().mouse_tracking,
+            crate::MouseTracking::Locator { .. }
+        ));
+
+        let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
+        let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        let (input_mirror_publisher, input_mirror) = crate::input_mirror_channel(&term.inner);
+        let io = super::TaskIo {
+            name: "test-locator",
+            terminal: Arc::new(Mutex::new(term.inner)),
+            pty_reader: reader,
+            pty_resize: None,
+            snapshot_publisher,
+            input_mirror_publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let output_prefix = Mutex::default();
+        let mut prefix = None;
+        let mut drained = None;
+        let host_commands_pending = AtomicBool::new(true);
+        let (reply, reply_rx) = crate::host_reply_channel();
+        let (leave_reply, leave_rx) = crate::host_reply_channel();
+        let mut queue = VecDeque::new();
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Mouse {
+                input: crate::HostMouse {
+                    kind: crate::MouseEventKind::Press,
+                    button: crate::MouseButton::Left,
+                    col: 3,
+                    row: 2,
+                    pixel_x: 24,
+                    pixel_y: 32,
+                    mods: crate::MouseModifiers::default(),
+                },
+                expected_geometry_generation: 0,
+            },
+            reply,
+        });
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Leave,
+            reply: leave_reply,
+        });
+        let host_commands = Mutex::new(queue);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut task = pin!(super::run_terminal_task(
+                io,
+                super::TaskControl {
+                    wake: &wake,
+                    stop: &stop,
+                    output_prefix: &output_prefix,
+                    prefix: &mut prefix,
+                    output_drained: &mut drained,
+                    host_commands_pending: &host_commands_pending,
+                    host_commands: &host_commands,
+                },
+            ));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut outcome = None;
+            let mut leave_result = None;
+            while outcome.is_none() || leave_result.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "locator replies did not arrive before deadline"
+                );
+                assert!(
+                    poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                if outcome.is_none() {
+                    outcome = reply_rx.try_recv().ok();
+                }
+                if leave_result.is_none() {
+                    leave_result = leave_rx.try_recv().ok();
+                }
+                if outcome.is_none() || leave_result.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            let outcome = outcome.unwrap();
+            assert!(outcome.applied);
+            assert_eq!(outcome.host_bytes, b"\x1b[2;4;3;4;1&w");
+            let leave = leave_result.unwrap();
+            assert!(leave.applied);
+            assert!(leave.host_bytes.is_empty());
+            // One-shot DEC Locator disarm must already be visible in
+            // InputMirror by the time the caller receives the reply.
+            assert_eq!(
+                input_mirror.load().mouse_tracking,
+                crate::MouseTracking::Off
+            );
+
+            stop.store(true, Ordering::Release);
+            wake.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
+        });
+    }
+
+    #[test]
+    fn locator_mouse_rejects_stale_resize_epoch_after_queued_resize() {
+        use std::future::Future;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        let mut term = TestTerm::new_80x24();
+        // Enable one-shot DEC Locator reporting on button press (CSI 2;2'z +
+        // CSI 1'{).
+        term.process(b"\x1b[2;2'z\x1b[1'{");
+        let stale_geometry_generation = term.inner.input_mirror().geometry_generation;
+
+        let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
+        let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        let (input_mirror_publisher, input_mirror) = crate::input_mirror_channel(&term.inner);
+        let io = super::TaskIo {
+            name: "test-locator-resize",
+            terminal: Arc::new(Mutex::new(term.inner)),
+            pty_reader: reader,
+            pty_resize: None,
+            snapshot_publisher,
+            input_mirror_publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let output_prefix = Mutex::default();
+        let mut prefix = None;
+        let mut drained = None;
+        let host_commands_pending = AtomicBool::new(true);
+        let (mouse_reply, mouse_rx) = crate::host_reply_channel();
+        let mut queue = VecDeque::new();
+        queue.push_back(crate::HostCommand::ResizeGrid {
+            cols: 40,
+            rows: 12,
+            cell_width: 8,
+            cell_height: 16,
+            coverage: Arc::new(DummyCoverage),
+            resize_epoch: Some(1),
+        });
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Mouse {
+                input: crate::HostMouse {
+                    kind: crate::MouseEventKind::Press,
+                    button: crate::MouseButton::Left,
+                    col: 79,
+                    row: 23,
+                    pixel_x: 632,
+                    pixel_y: 368,
+                    mods: crate::MouseModifiers::default(),
+                },
+                expected_geometry_generation: stale_geometry_generation,
+            },
+            reply: mouse_reply,
+        });
+        let host_commands = Mutex::new(queue);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut task = pin!(super::run_terminal_task(
+                io,
+                super::TaskControl {
+                    wake: &wake,
+                    stop: &stop,
+                    output_prefix: &output_prefix,
+                    prefix: &mut prefix,
+                    output_drained: &mut drained,
+                    host_commands_pending: &host_commands_pending,
+                    host_commands: &host_commands,
+                },
+            ));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut outcome = None;
+            while outcome.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "locator reply did not arrive before deadline"
+                );
+                assert!(
+                    poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                outcome = mouse_rx.try_recv().ok();
+                if outcome.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            let outcome = outcome.unwrap();
+            assert!(!outcome.applied);
+            assert!(outcome.host_bytes.is_empty());
+            // The stale pre-resize press must not disarm the one-shot locator.
+            assert!(matches!(
+                input_mirror.load().mouse_tracking,
+                crate::MouseTracking::Locator { one_shot: true, .. }
+            ));
+
+            stop.store(true, Ordering::Release);
+            wake.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
+        });
+    }
+
+    #[test]
+    fn locator_release_across_queued_resize_clears_button_without_stale_coords() {
+        use std::future::Future;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        let mut term = TestTerm::new_80x24();
+        // Continuous DEC Locator reporting on press + release (`CSI 1;2'z` +
+        // `CSI 1;3'{`).
+        term.process(b"\x1b[1;2'z\x1b[1;3'{");
+        let initial_geometry_generation = term.inner.input_mirror().geometry_generation;
+
+        let reader = reader_with_ended_output(b"", pty_pipe41::PtyOutputEnd::Eof);
+        let (snapshot_publisher, _output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        let (input_mirror_publisher, _input_mirror) = crate::input_mirror_channel(&term.inner);
+        let shared = Arc::new(Mutex::new(term.inner));
+        let io = super::TaskIo {
+            name: "test-locator-release-resize",
+            terminal: Arc::clone(&shared),
+            pty_reader: reader,
+            pty_resize: None,
+            snapshot_publisher,
+            input_mirror_publisher,
+            snapshot_ready: &|| {},
+            tee_read: Box::new(|_| {}),
+            deliver_effects: Box::new(|_| {}),
+        };
+
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let output_prefix = Mutex::default();
+        let mut prefix = None;
+        let mut drained = None;
+        let host_commands_pending = AtomicBool::new(true);
+        let (press_reply, press_rx) = crate::host_reply_channel();
+        let (release_reply, release_rx) = crate::host_reply_channel();
+        let (motion_reply, motion_rx) = crate::host_reply_channel();
+        let mut queue = VecDeque::new();
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Mouse {
+                input: crate::HostMouse {
+                    kind: crate::MouseEventKind::Press,
+                    button: crate::MouseButton::Left,
+                    col: 3,
+                    row: 2,
+                    pixel_x: 24,
+                    pixel_y: 32,
+                    mods: crate::MouseModifiers::default(),
+                },
+                expected_geometry_generation: initial_geometry_generation,
+            },
+            reply: press_reply,
+        });
+        queue.push_back(crate::HostCommand::ResizeGrid {
+            cols: 40,
+            rows: 12,
+            cell_width: 8,
+            cell_height: 16,
+            coverage: Arc::new(DummyCoverage),
+            resize_epoch: Some(1),
+        });
+        // Release arrives with the pre-resize generation and out-of-bounds
+        // coordinates: must clear the held button and report unavailable
+        // rather than installing stale coordinates or sticking the button.
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Mouse {
+                input: crate::HostMouse {
+                    kind: crate::MouseEventKind::Release,
+                    button: crate::MouseButton::Left,
+                    col: 79,
+                    row: 23,
+                    pixel_x: 632,
+                    pixel_y: 368,
+                    mods: crate::MouseModifiers::default(),
+                },
+                expected_geometry_generation: initial_geometry_generation,
+            },
+            reply: release_reply,
+        });
+        // A post-resize motion restores position; verify button mask is 0.
+        queue.push_back(crate::HostCommand::LocatorInput {
+            input: crate::LocatorInput::Mouse {
+                input: crate::HostMouse {
+                    kind: crate::MouseEventKind::Motion,
+                    button: crate::MouseButton::None,
+                    col: 1,
+                    row: 1,
+                    pixel_x: 8,
+                    pixel_y: 16,
+                    mods: crate::MouseModifiers::default(),
+                },
+                expected_geometry_generation: initial_geometry_generation + 1,
+            },
+            reply: motion_reply,
+        });
+        let host_commands = Mutex::new(queue);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut task = pin!(super::run_terminal_task(
+                io,
+                super::TaskControl {
+                    wake: &wake,
+                    stop: &stop,
+                    output_prefix: &output_prefix,
+                    prefix: &mut prefix,
+                    output_drained: &mut drained,
+                    host_commands_pending: &host_commands_pending,
+                    host_commands: &host_commands,
+                },
+            ));
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut press = None;
+            let mut release = None;
+            let mut motion = None;
+            while press.is_none() || release.is_none() || motion.is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "locator replies did not arrive before deadline"
+                );
+                assert!(
+                    poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                if press.is_none() {
+                    press = press_rx.try_recv().ok();
+                }
+                if release.is_none() {
+                    release = release_rx.try_recv().ok();
+                }
+                if motion.is_none() {
+                    motion = motion_rx.try_recv().ok();
+                }
+                if press.is_none() || release.is_none() || motion.is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            assert_eq!(press.unwrap().host_bytes, b"\x1b[2;4;3;4;1&w");
+            let release = release.unwrap();
+            assert!(release.applied);
+            assert_eq!(release.host_bytes, b"\x1b[0&w");
+            assert!(motion.unwrap().applied);
+
+            let effects = TerminalProcessor::new().process_bytes(&mut shared.lock(), b"\x1b['|");
+            // Button mask must be 0 (not stuck at 4) at post-resize cell (2,
+            // 2).
+            assert_eq!(effects.host_bytes, b"\x1b[1;0;2;2;1&w");
+
+            stop.store(true, Ordering::Release);
+            wake.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(2), task.as_mut()).await;
+        });
+    }
+
+    #[test]
+    fn locator_mouse_rejects_stale_coords_after_protocol_driven_resize() {
+        let mut term = TestTerm::new_80x24();
+        // Enable DECCOLM (CSI ? 40 h) and DEC Locator press + release.
+        term.process(b"\x1b[?40h\x1b[1;2'z\x1b[1;3'{");
+        let pre_resize_gen = term.inner.input_mirror().geometry_generation;
+
+        // Press at (3, 2) at the pre-resize generation.
+        let (press_tx, press_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::LocatorInput {
+                input: crate::LocatorInput::Mouse {
+                    input: crate::HostMouse {
+                        kind: crate::MouseEventKind::Press,
+                        button: crate::MouseButton::Left,
+                        col: 3,
+                        row: 2,
+                        pixel_x: 24,
+                        pixel_y: 32,
+                        mods: crate::MouseModifiers::default(),
+                    },
+                    expected_geometry_generation: pre_resize_gen,
+                },
+                reply: press_tx,
+            },
+        );
+        assert_eq!(press_rx.recv().unwrap().host_bytes, b"\x1b[2;4;3;4;1&w");
+
+        // Protocol-driven DECSSDT enables the host-writable status line,
+        // shrinking the viewport from 24 to 23 rows without touching
+        // host_resize_epoch.
+        term.process(b"\x1b[2$~");
+        assert_eq!(term.inner.input_mirror().viewport_rows, 23);
+        assert_eq!(term.inner.input_mirror().host_resize_epoch, 0);
+        assert_ne!(
+            term.inner.input_mirror().geometry_generation,
+            pre_resize_gen
+        );
+
+        // Stale pre-DECCOLM motion is rejected.
+        let (motion_tx, motion_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::LocatorInput {
+                input: crate::LocatorInput::Mouse {
+                    input: crate::HostMouse {
+                        kind: crate::MouseEventKind::Motion,
+                        button: crate::MouseButton::None,
+                        col: 79,
+                        row: 23,
+                        pixel_x: 632,
+                        pixel_y: 368,
+                        mods: crate::MouseModifiers::default(),
+                    },
+                    expected_geometry_generation: pre_resize_gen,
+                },
+                reply: motion_tx,
+            },
+        );
+        let stale_motion = motion_rx.recv().unwrap();
+        assert!(!stale_motion.applied);
+        assert!(stale_motion.host_bytes.is_empty());
+
+        // Stale pre-DECCOLM release still clears the button and emits
+        // unavailable (`CSI 0&w`) instead of installing stale coordinates.
+        let (release_tx, release_rx) = crate::host_reply_channel();
+        crate::apply_host_command_sync(
+            &mut term.inner,
+            None,
+            crate::HostCommand::LocatorInput {
+                input: crate::LocatorInput::Mouse {
+                    input: crate::HostMouse {
+                        kind: crate::MouseEventKind::Release,
+                        button: crate::MouseButton::Left,
+                        col: 79,
+                        row: 23,
+                        pixel_x: 632,
+                        pixel_y: 368,
+                        mods: crate::MouseModifiers::default(),
+                    },
+                    expected_geometry_generation: pre_resize_gen,
+                },
+                reply: release_tx,
+            },
+        );
+        let stale_release = release_rx.recv().unwrap();
+        assert!(stale_release.applied);
+        assert_eq!(stale_release.host_bytes, b"\x1b[0&w");
+    }
 }

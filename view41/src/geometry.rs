@@ -169,6 +169,20 @@ impl ViewViewport {
         )
     }
 
+    pub fn from_mirror(
+        metrics: ViewMetrics,
+        rect: ViewRect,
+        mirror: &terminal41::InputMirror,
+    ) -> Self {
+        Self::new(
+            metrics,
+            rect,
+            (mirror.viewport_cols, mirror.viewport_rows),
+            mirror.on_alt_screen,
+            metrics.row_pitch(rect.height, mirror.total_rows, mirror.search_active),
+        )
+    }
+
     pub fn new(
         metrics: ViewMetrics,
         rect: ViewRect,

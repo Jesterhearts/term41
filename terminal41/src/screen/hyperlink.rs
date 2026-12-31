@@ -79,6 +79,16 @@ impl HyperlinkRegistry {
         let idx = self.entries.len().checked_sub(1 + from_end)?;
         self.entries.get(idx).map(|entry| entry.uri.as_ref())
     }
+
+    /// Resolve a hyperlink id to a shared `Arc<str>` URI without copying.
+    pub fn get_arc(
+        &self,
+        id: HyperlinkId,
+    ) -> Option<Arc<str>> {
+        let from_end = self.last_id.checked_sub(id.0.get())? as usize;
+        let idx = self.entries.len().checked_sub(1 + from_end)?;
+        self.entries.get(idx).map(|entry| Arc::clone(&entry.uri))
+    }
 }
 
 #[cfg(test)]

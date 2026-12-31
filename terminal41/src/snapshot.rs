@@ -51,6 +51,9 @@ pub struct RowSnapshot {
     pub bg_source: Vec<crate::ColorSource>,
     pub underline_color: Vec<Option<Srgb<u8>>>,
     pub has_link: Vec<bool>,
+    /// Coalesced display-column ranges mapped to their resolved OSC 8 URI.
+    /// Empty for rows with no visible OSC 8 hyperlinks.
+    pub link_urls: Vec<(std::ops::Range<u32>, Arc<str>)>,
     pub line_attr: LineAttr,
     /// Sized text drawn in this row, in column order, including lower slices.
     pub sized_text: Vec<crate::TextSlice>,
@@ -90,6 +93,7 @@ impl RowSnapshot {
             bg_source: vec![color_source; cols],
             underline_color: vec![None; cols],
             has_link: vec![false; cols],
+            link_urls: Vec::new(),
             line_attr: LineAttr::Normal,
             sized_text: Vec::new(),
             selected: Vec::new(),
@@ -128,6 +132,17 @@ impl RowSnapshot {
         col: usize,
     ) -> Option<&crate::TextSlice> {
         crate::TextSlice::at(&self.sized_text, col)
+    }
+
+    /// Resolve the OSC 8 hyperlink URI at display column `col`, if any.
+    pub fn hyperlink_url(
+        &self,
+        col: u32,
+    ) -> Option<&str> {
+        self.link_urls
+            .iter()
+            .find(|(cols, _)| cols.contains(&col))
+            .map(|(_, url)| url.as_ref())
     }
 }
 
@@ -262,6 +277,24 @@ impl TermSnapshot {
         viewport_row: u32,
     ) -> Option<u32> {
         self.host_mouse_rows.host_row(viewport_row)
+    }
+
+    /// Resolve the OSC 8 hyperlink URI at `(screen_row, col)`, matching
+    /// [`RowSnapshot::screen_row`] (and any pinned sticky prompt applied to row
+    /// `0`). Callers converting pointer coordinates must map bottom-aligned
+    /// display rows to `screen_row` first.
+    pub fn hyperlink_url(
+        &self,
+        screen_row: u32,
+        col: u32,
+    ) -> Option<&str> {
+        if screen_row >= self.viewport_rows || col >= self.viewport_cols {
+            return None;
+        }
+        self.rows
+            .iter()
+            .find(|row| row.screen_row == screen_row)?
+            .hyperlink_url(col)
     }
 }
 
@@ -997,6 +1030,7 @@ fn snapshot_grid_row(
             .iter()
             .map(|cell| cell.link.is_some())
             .collect(),
+        link_urls: snapshot_row_link_urls(pane, grid_row, document_row),
         line_attr: grid_row.line_attr,
         sized_text: grid_row.sized_text.clone(),
         selected,
@@ -1018,6 +1052,47 @@ fn snapshot_grid_row(
     );
     normalize_snapshot_row(&mut snapshot, pane.viewport.cols, &pane.colors.palette);
     snapshot
+}
+
+fn snapshot_row_link_urls(
+    pane: &PaneCore,
+    grid_row: &crate::Row,
+    document_row: Option<u64>,
+) -> Vec<(std::ops::Range<u32>, Arc<str>)> {
+    if grid_row.sized_text.is_empty() && grid_row.meta.iter().all(|cell| cell.link.is_none()) {
+        return Vec::new();
+    }
+    let cols = pane.viewport.cols;
+    let mut spans: Vec<(std::ops::Range<u32>, Arc<str>)> = Vec::new();
+    let mut active: Option<(u32, crate::screen::hyperlink::HyperlinkId, Arc<str>)> = None;
+    for col in 0..cols {
+        let link_id = match document_row.and_then(|doc_row| {
+            crate::selection::rendered_selection_point(&pane.active, doc_row, col)
+        }) {
+            Some((point, resolved)) => resolved.meta.get(point.col as usize).and_then(|c| c.link),
+            None => {
+                let (_, logical_col) = grid_row.text_hit(col);
+                grid_row.meta.get(logical_col as usize).and_then(|c| c.link)
+            }
+        };
+        match (active.as_mut(), link_id) {
+            (Some((_, cur_id, _)), Some(id)) if *cur_id == id => {}
+            _ => {
+                if let Some((start, _, uri)) = active.take() {
+                    spans.push((start..col, uri));
+                }
+                if let Some(id) = link_id
+                    && let Some(uri) = pane.hyperlinks.get_arc(id)
+                {
+                    active = Some((col, id, uri));
+                }
+            }
+        }
+    }
+    if let Some((start, _, uri)) = active {
+        spans.push((start..cols, uri));
+    }
+    spans
 }
 
 fn snapshot_highlights(
@@ -3105,5 +3180,76 @@ mod tests {
 
         assert!(snap.visuals.images.is_empty());
         assert_eq!(snap.visuals.sample_images(|| 3.0, now).len(), 1);
+    }
+
+    #[test]
+    fn snapshot_hyperlink_url_resolves_ordinary_double_width_sized_and_sticky_links() {
+        let mut term = crate::test_support::TestTerm::new(20, 4, 50, 16, 8);
+        // Row 0: prompt with OSC 8 link (becomes sticky while viewing command
+        // output).
+        term.process(
+            b"\x1b]133;A\x07\x1b]8;;https://prompt.example\x07hi\x1b]8;;\x07\x1b]133;B\x07\x1b]133;C\x07\r\n",
+        );
+        // Row 1: double-width row with OSC 8 link on logical cells 1..3
+        // (display cols 2..6).
+        term.process(b"\x1b#6a\x1b]8;;https://dw.example\x07bc\x1b]8;;\x07d\r\n");
+        // Rows 2..3: 2x2 OSC 66 sized text inside an OSC 8 link.
+        term.process(b"\x1b]8;;https://big.example\x07\x1b]66;s=2;X\x07\x1b]8;;\x07");
+        term.process(b"\r\n\r\nplain\r\nmore\r\nstill\r\nbottom");
+
+        let live = snapshot_terminal(&mut term.inner);
+        assert_eq!(live.hyperlink_url(0, 0), None);
+        assert_eq!(live.hyperlink_url(99, 0), None);
+
+        // Scroll up to view the double-width and 2x2 sized rows while the
+        // prompt is captured as the sticky prompt.
+        assert_eq!(term.scroll_viewport_up(3), 3);
+        let scrolled = snapshot_terminal(&mut term.inner);
+        let sticky = scrolled
+            .visuals
+            .sticky_prompt
+            .as_ref()
+            .expect("prompt should be pinned");
+        assert_eq!(sticky.hyperlink_url(0), Some("https://prompt.example"));
+        assert_eq!(sticky.hyperlink_url(1), Some("https://prompt.example"));
+        assert_eq!(sticky.hyperlink_url(2), None);
+
+        let dw_row = scrolled
+            .rows
+            .iter()
+            .find(|row| row.line_attr == crate::LineAttr::DoubleWidth)
+            .expect("double-width row should be visible");
+        assert_eq!(dw_row.hyperlink_url(1), None);
+        assert_eq!(dw_row.hyperlink_url(2), Some("https://dw.example"));
+        assert_eq!(dw_row.hyperlink_url(5), Some("https://dw.example"));
+        assert_eq!(dw_row.hyperlink_url(6), None);
+        assert_eq!(
+            scrolled.hyperlink_url(dw_row.screen_row, 2),
+            Some("https://dw.example")
+        );
+
+        let sized_rows: Vec<&Arc<RowSnapshot>> = scrolled
+            .rows
+            .iter()
+            .filter(|row| row.hyperlink_url(0) == Some("https://big.example"))
+            .collect();
+        assert_eq!(
+            sized_rows.len(),
+            2,
+            "both top and continuation rows of 2x2 OSC 66 text should resolve the link"
+        );
+        assert_eq!(sized_rows[0].hyperlink_url(1), Some("https://big.example"));
+        assert_eq!(sized_rows[1].hyperlink_url(1), Some("https://big.example"));
+        assert_eq!(sized_rows[1].hyperlink_url(2), None);
+
+        // Sparse snapshots (such as initial synchronized frames carrying only
+        // a status row) must match by `screen_row`, not vector index.
+        let mut sparse = scrolled.clone();
+        let mut status_row = (**dw_row).clone();
+        status_row.screen_row = sparse.viewport_rows;
+        sparse.status_line_row = Some(sparse.viewport_rows);
+        sparse.rows = vec![Arc::new(status_row)];
+        assert_eq!(sparse.hyperlink_url(0, 2), None);
+        assert_eq!(sparse.hyperlink_url(sparse.viewport_rows, 2), None);
     }
 }

@@ -443,7 +443,13 @@ fn current_selection_autoscroll_direction(
     let target = host.input.active_endpoint()?;
     let terminal = target.terminal.lock();
     let (scene, captured) = target.route.presentation_snapshot();
-    if pointer_over_status(&terminal, scene.as_ref(), layout, rect, mouse_y) {
+    if pointer_over_status_for_mirror(
+        &target.input_mirror(),
+        scene.as_ref(),
+        layout,
+        rect,
+        mouse_y,
+    ) {
         return None;
     }
     pointer_autoscroll_direction(
@@ -798,12 +804,10 @@ impl UrlClickContext<'_> {
         captured: Option<&terminal41::selection::CapturedSelection>,
         presented_popup: Option<(f32, f32, f32, f32)>,
     ) -> Option<String> {
-        if !self.detect_urls
-            || self.overlay_blocks(&scene.snapshot, &scene.images, captured, presented_popup)
-        {
+        if self.overlay_blocks(&scene.snapshot, &scene.images, captured, presented_popup) {
             return None;
         }
-        captured_plain_text_url(self.pointer, &scene.snapshot)
+        resolve_snapshot_click_link(&scene.snapshot, self.pointer, self.detect_urls)
     }
 
     fn resolve_live(
@@ -815,8 +819,6 @@ impl UrlClickContext<'_> {
             Option<(f32, f32, f32, f32)>,
         )>,
         captured: Option<&terminal41::selection::CapturedSelection>,
-        col: u32,
-        viewport_row: u32,
     ) -> Option<String> {
         if !TerminalViewportGeometry::live_in_rect(self.pointer.layout, self.pointer.rect, terminal)
             .contains(self.pointer.mouse.pos)
@@ -836,14 +838,7 @@ impl UrlClickContext<'_> {
         if self.overlay_blocks(click_snapshot, images, captured, popup) {
             return None;
         }
-        resolve_live_click_link(
-            terminal,
-            click_snapshot,
-            self.pointer,
-            self.detect_urls,
-            col,
-            viewport_row,
-        )
+        resolve_snapshot_click_link(click_snapshot, self.pointer, self.detect_urls)
     }
 }
 
@@ -937,8 +932,6 @@ pub(super) fn start_terminal_selection(
                                 )
                             }),
                             captured.as_deref(),
-                            col,
-                            viewport_row,
                         )
                     })
                     .filter(|url| terminal41::is_openable_url(url))
@@ -1002,8 +995,6 @@ pub(super) fn start_terminal_selection(
                 .as_ref()
                 .map(|(snap, images, popup)| (snap.as_ref(), images.as_ref(), *popup)),
             None,
-            col,
-            viewport_row,
         )
     }) {
         return Some((tab_id, url));
@@ -1104,6 +1095,18 @@ pub(super) fn terminal_output_is_synchronized(
             .synchronized_update_active
 }
 
+pub(super) fn terminal_output_is_synchronized_for_mirror(
+    target: &PaneSession,
+    mirror: &terminal41::InputMirror,
+) -> bool {
+    terminal41::host::synchronized_update_active(mirror.synchronized_update_since)
+        || target
+            .snapshot_output
+            .lock()
+            .output_buffer()
+            .synchronized_update_active
+}
+
 fn capture_mouse_press(
     host: &WindowHost,
     layout: LayoutMetrics,
@@ -1184,52 +1187,10 @@ fn snapshot_with_sticky_prompt(terminal: &mut terminal41::Terminal) -> terminal4
     snap
 }
 
-fn resolve_live_click_link(
-    terminal: &terminal41::Terminal,
+fn resolve_snapshot_click_link(
     snapshot: &terminal41::TermSnapshot,
     pointer: SelectionPointer<'_>,
     detect_urls: bool,
-    col: u32,
-    viewport_row: u32,
-) -> Option<String> {
-    let osc8 = if renderer41::frame_state::sticky_prompt_covers_row(snapshot, viewport_row) {
-        view::sticky_prompt_above_view(
-            terminal.active(),
-            terminal.viewport(),
-            terminal.viewport_offset(),
-            snapshot.viewport_rows,
-        )
-        .and_then(|prompt| {
-            view::sticky_prompt_hyperlink_at(
-                terminal.active(),
-                terminal.viewport(),
-                &prompt,
-                &terminal.pane().hyperlinks,
-                col,
-            )
-        })
-    } else {
-        view::rendered_hyperlink_at(
-            terminal.active(),
-            terminal.viewport(),
-            terminal.viewport_offset(),
-            &terminal.pane().hyperlinks,
-            viewport_row,
-            col,
-        )
-    };
-    if let Some(url) = osc8 {
-        return Some(url.to_owned());
-    }
-    if !detect_urls {
-        return None;
-    }
-    captured_plain_text_url(pointer, snapshot)
-}
-
-fn captured_plain_text_url(
-    pointer: SelectionPointer<'_>,
-    snapshot: &terminal41::TermSnapshot,
 ) -> Option<String> {
     let geometry =
         TerminalViewportGeometry::presented_in_rect(pointer.layout, pointer.rect, snapshot);
@@ -1237,6 +1198,12 @@ fn captured_plain_text_url(
         return None;
     }
     let (col, _, row) = captured_cell(pointer, snapshot)?;
+    if let Some(url) = snapshot.hyperlink_url(row, col) {
+        return Some(url.to_owned());
+    }
+    if !detect_urls {
+        return None;
+    }
     terminal41::url::plain_text_url_at_snapshot(snapshot, row, col).map(|hovered| hovered.url)
 }
 
@@ -1354,13 +1321,13 @@ pub(super) fn status_line_at_pointer(
         let state = host.render.input_state.lock();
         super::mouse::active_pane_rect(host, &state, host.input.active_tab, layout)
     };
-    let terminal = endpoint.terminal.lock();
+    let mirror = endpoint.input_mirror();
     let scene = endpoint.route.presented_scene();
-    pointer_over_status(&terminal, scene.as_ref(), layout, rect, y)
+    pointer_over_status_for_mirror(&mirror, scene.as_ref(), layout, rect, y)
 }
 
-pub(super) fn pointer_over_status(
-    terminal: &terminal41::Terminal,
+pub(super) fn pointer_over_status_for_mirror(
+    mirror: &terminal41::InputMirror,
     scene: Option<&PresentedTerminalScene>,
     layout: LayoutMetrics,
     rect: view41::ViewRect,
@@ -1370,8 +1337,8 @@ pub(super) fn pointer_over_status(
         return TerminalViewportGeometry::presented_in_rect(layout, rect, &scene.snapshot)
             .status_contains(scene.snapshot.status_line_row, y);
     }
-    let row = view::status_line_visible(terminal.active()).then_some(terminal.viewport().rows);
-    TerminalViewportGeometry::live_in_rect(layout, rect, terminal).status_contains(row, y)
+    TerminalViewportGeometry::from_mirror_in_rect(layout, rect, mirror)
+        .status_contains(mirror.status_line_row, y)
 }
 
 #[cfg(test)]

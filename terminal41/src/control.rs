@@ -157,6 +157,8 @@ impl<'a> ControlState<'a> {
         }
         viewport.rows = total_rows.saturating_sub(screen::status_line_rows(active));
         let modes = &mut *self.modes;
+        modes.clear_locator_position();
+        let locator_reset_epoch = modes.locator.reset_epoch();
         *modes = TerminalModes {
             default_pointer: modes.default_pointer,
             grabbed_pointer: modes.grabbed_pointer,
@@ -171,6 +173,7 @@ impl<'a> ControlState<'a> {
             },
             ..TerminalModes::new()
         };
+        modes.locator.set_reset_epoch(locator_reset_epoch);
         modes.conformance_level = crate::ConformanceLevel::Level4;
         modes.select_c1(crate::C1Mode::SevenBit);
         *self.keyboard = crate::KittyKeyboardState::new();

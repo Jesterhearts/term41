@@ -15,6 +15,11 @@ pub(crate) struct Locator {
     buttons: u8,
     position: Option<(u32, u32)>,
     filter: Option<Filter>,
+    /// Incremented whenever a known locator position is cleared (geometry
+    /// change, pointer leave, disable, or unit switch), so frontends can
+    /// invalidate cached silent-motion deduplication without waking on every
+    /// pointer move.
+    reset_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +34,23 @@ enum Filter {
 }
 
 impl Locator {
+    pub(crate) fn clear_position(&mut self) {
+        if self.position.take().is_some() {
+            self.reset_epoch = self.reset_epoch.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn reset_epoch(&self) -> u64 {
+        self.reset_epoch
+    }
+
+    pub(crate) fn set_reset_epoch(
+        &mut self,
+        epoch: u64,
+    ) {
+        self.reset_epoch = epoch;
+    }
+
     pub(crate) fn mirror(&self) -> crate::LocatorMirror {
         crate::LocatorMirror {
             report_press: self.down,
@@ -47,6 +69,7 @@ impl Locator {
                     right,
                 },
             }),
+            reset_epoch: self.reset_epoch,
         }
     }
 }
@@ -89,13 +112,17 @@ pub(crate) fn parse(
 impl TerminalModes {
     /// Stop reporting stale coordinates when the pointer leaves the grid.
     pub(crate) fn clear_locator_position(&mut self) {
-        self.locator.position = None;
+        self.locator.clear_position();
     }
 }
 
 pub(crate) fn reset(modes: &mut TerminalModes) {
     disable(modes);
-    modes.locator = Locator::default();
+    let reset_epoch = modes.locator.reset_epoch;
+    modes.locator = Locator {
+        reset_epoch,
+        ..Locator::default()
+    };
 }
 
 pub(crate) fn disable(modes: &mut TerminalModes) {
@@ -103,7 +130,7 @@ pub(crate) fn disable(modes: &mut TerminalModes) {
         modes.mouse_tracking = MouseTracking::Off;
     }
     // DECSLE subscriptions survive DECELR and one-shot completion.
-    modes.locator.position = None;
+    modes.locator.clear_position();
     modes.locator.buttons = 0;
     modes.locator.filter = None;
 }
@@ -124,7 +151,7 @@ pub(crate) fn apply(
             }
             if !matches!(modes.mouse_tracking, MouseTracking::Locator { pixels: old, .. } if old == pixels)
             {
-                locator.position = None;
+                locator.clear_position();
             }
             locator.filter = None;
             modes.mouse_tracking = MouseTracking::Locator { pixels, one_shot };
@@ -232,6 +259,35 @@ pub(crate) fn mouse(
     }
     if outside_filter(&mut modes.locator) {
         report(modes, 10, page, output);
+    }
+}
+
+/// Apply a button release whose pointer coordinates were computed before a
+/// geometry change: clear the button bit and emit a release report (using any
+/// current post-resize position, or unavailable if geometry cleared it)
+/// without installing stale coordinates or evaluating filter bounds against
+/// them.
+#[cfg(feature = "native-session")]
+pub(crate) fn release_stale(
+    modes: &mut TerminalModes,
+    button: MouseButton,
+    page: u32,
+    output: &mut Vec<u8>,
+) {
+    if !matches!(modes.mouse_tracking, MouseTracking::Locator { .. }) {
+        return;
+    }
+    let button = match button {
+        MouseButton::Left => Some((4, 2)),
+        MouseButton::Middle => Some((2, 4)),
+        MouseButton::Right => Some((1, 6)),
+        _ => None,
+    };
+    if let Some((mask, code)) = button {
+        modes.locator.buttons &= !mask;
+        if modes.locator.up {
+            report(modes, code + 1, page, output);
+        }
     }
 }
 

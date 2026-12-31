@@ -259,6 +259,9 @@ pub struct PaneCore {
     pub(crate) synchronized_scene: Option<Arc<crate::snapshot::SynchronizedScene>>,
     pub(crate) synchronized_update_epoch: u64,
     pub(crate) geometry_invalidated: Arc<AtomicBool>,
+    /// Monotonic counter incremented on every host- or protocol-driven
+    /// geometry change (grid resize, cell dimensions, DECCOLM, status line).
+    pub(crate) geometry_generation: u64,
 }
 
 impl PaneCore {
@@ -379,6 +382,7 @@ impl PaneCore {
             synchronized_scene: None,
             synchronized_update_epoch: 0,
             geometry_invalidated: Arc::default(),
+            geometry_generation: 0,
         };
         let PaneCore {
             active,
@@ -508,6 +512,7 @@ impl PaneCore {
     pub(crate) fn invalidate_geometry_stamp(&mut self) {
         self.geometry_invalidated.store(true, Ordering::Release);
         self.geometry_invalidated = Arc::default();
+        self.geometry_generation = self.geometry_generation.wrapping_add(1);
     }
 
     /// Whether `DECSET 2026` synchronized output is active at `now`.

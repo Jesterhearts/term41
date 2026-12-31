@@ -224,8 +224,7 @@ fn scroll_terminal(
         return;
     };
     let bytes = {
-        let terminal = target.terminal.lock();
-        let mirror = terminal.input_mirror();
+        let mirror = target.input_mirror();
         // DEC locator buttons do not include the scroll wheel.
         let tracking = host::mouse_tracking_enabled(mirror.mouse_tracking)
             && !matches!(
@@ -237,7 +236,7 @@ fn scroll_terminal(
             None
         } else {
             let presented = target.route.presented_scene();
-            let scene = mouse_report_scene_at(target, &terminal, &mirror, presented.as_ref());
+            let scene = mouse_report_scene_at(target, &mirror, presented.as_ref());
             if scene.blocks_local_input(tracking) {
                 host.mouse.wheel.reset();
                 return;
@@ -245,7 +244,7 @@ fn scroll_terminal(
             if matches!(scene, MouseReportScene::Current) && (tracking || alternate_scroll) {
                 mouse_report_position_on_live_scene(
                     target,
-                    &terminal,
+                    &mirror,
                     presented.as_ref(),
                     layout,
                     pane_rect,
@@ -278,7 +277,6 @@ fn scroll_terminal(
             return;
         }
         if let Some(pos) = pos {
-            drop(terminal);
             if tracking {
                 let mut host_bytes = Vec::new();
                 for (lines, negative, positive) in [
@@ -318,7 +316,6 @@ fn scroll_terminal(
                 alternate_scroll_bytes(&mirror.keyboard_modes, y_lines)
             }
         } else {
-            drop(terminal);
             target.scroll_lines(y_lines);
             Vec::new()
         }

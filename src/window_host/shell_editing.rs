@@ -6,6 +6,7 @@ use config41::CommandEditorConfig;
 use pty_pipe41::InputDelivery;
 use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
+#[cfg(test)]
 use terminal41::Terminal;
 
 use super::CommandEditorContext;
@@ -224,16 +225,6 @@ pub(super) fn invalidate_shell_submission_for_prompt(
     {
         editing.submission = None;
     }
-}
-
-pub(super) fn invalidate_shell_submission(
-    editing: &mut ShellEditing,
-    terminal: &Terminal,
-) {
-    if editing.submission.is_none() {
-        return;
-    }
-    invalidate_shell_submission_for_prompt(editing, &terminal.input_mirror().prompt);
 }
 
 pub(crate) enum ShellEditPolicy {
@@ -575,16 +566,6 @@ pub(super) fn accept_shell_handoff_for_prompt(
     // write cannot confirm a submission or advance the suspended prompt ID.
     invalidate_shell_submission_for_prompt(editing, prompt);
     suspend_shell_editing_at(editing, prompt.prompt_id);
-}
-
-pub(super) fn accept_shell_handoff(
-    editing: &mut ShellEditing,
-    terminal: &Terminal,
-) {
-    // Do this while the write still holds the terminal lock. Its reply can
-    // confirm a submission as soon as the parser gets the terminal back.
-    invalidate_shell_submission(editing, terminal);
-    suspend_shell_editing_at(editing, terminal.shell_prompt_id());
 }
 
 #[derive(Clone, Copy)]

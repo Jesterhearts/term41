@@ -24,6 +24,9 @@ use pty_pipe41::WriteReservation;
 use crate::C1Mode;
 use crate::GlyphCoverage;
 use crate::HostInput;
+use crate::HostMouse;
+use crate::MouseEventKind;
+use crate::MouseTracking;
 use crate::PasteMode;
 use crate::PreparedKittyFile;
 use crate::PromptInputMirror;
@@ -68,6 +71,10 @@ impl<T> HostReply<T> {
 impl<T> HostReplyReceiver<T> {
     pub fn recv(self) -> Result<T, mpsc::RecvError> {
         self.0.recv()
+    }
+
+    pub fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
+        self.0.try_recv()
     }
 }
 
@@ -257,6 +264,47 @@ pub struct PasteSearchRequest {
     pub reply: HostReply<Result<(), &'static str>>,
 }
 
+/// Host-originated DEC locator transition serialized on the terminal worker.
+///
+/// DEC locator state (`position`, `buttons`, `filter`, one-shot disarm, and
+/// pointer shape) is jointly mutated and queried by PTY escape sequences
+/// (`DECRQLP`, `DECEFR`, `DECELR`, `DECSLE`), so mutations run on the worker
+/// and return encoded report bytes for the UI thread's shared `PtyWriter`
+/// path. Because the UI thread awaits each reply and writes the bytes before
+/// processing the next pointer or focus event, UI-to-UI ordering
+/// (`PointerLeft`, `Mouse`, `FocusLost` + `CSI O`) stays intact without
+/// duplicating `PtyWriter` reservation, delivery, and shell-handoff logic
+/// across crates. This intentionally accepts the narrow cross-thread
+/// scheduling window where a PTY-originated `DECRQLP` reply parsed right after
+/// the worker replies can enter the PTY queue ahead of the UI-written locator
+/// report (matching the concurrent-writer model already used by standard xterm
+/// mouse and keyboard input).
+pub enum LocatorInput {
+    Mouse {
+        input: HostMouse,
+        expected_geometry_generation: u64,
+    },
+    /// Clear DEC locator position and consume any active filter rectangle on
+    /// pointer leave or focus loss.
+    Leave,
+}
+
+/// Result of executing a [`LocatorInput`] transition on the terminal worker.
+pub struct LocatorInputResult {
+    /// Encoded DEC locator report bytes (empty when no report fired or when
+    /// the request was rejected as stale).
+    pub host_bytes: Vec<u8>,
+    /// Whether the event was applied (`false` when locator tracking was no
+    /// longer active or `expected_geometry_generation` did not match the
+    /// worker's current geometry generation).
+    pub applied: bool,
+    /// Whether `modes.pointer` changed (for example, one-shot disarm).
+    pub pointer_changed: bool,
+    /// Latest prompt mirror for shell handoff tracking after a successful PTY
+    /// write.
+    pub prompt: PromptInputMirror,
+}
+
 /// Host-originated mutation queued for execution on the terminal worker task.
 pub enum HostCommand {
     /// Synchronize the terminal grid, font metrics, and PTY geometry.
@@ -329,6 +377,12 @@ pub enum HostCommand {
     /// Validate live terminal state, install any Kitty paste grant, write the
     /// paste to the PTY, and reset the viewport atomically on the worker task.
     CommitPaste(Box<CommitPasteRequest>),
+    /// Serialize DEC locator mouse, pointer-leave, and focus-loss transitions
+    /// on the terminal worker task.
+    LocatorInput {
+        input: LocatorInput,
+        reply: HostReply<LocatorInputResult>,
+    },
     /// Deliver queued Kitty graphics file denial replies in order.
     KittyFileDenials {
         replies: Vec<Vec<u8>>,
@@ -390,6 +444,7 @@ impl HostCommand {
             | Self::ResetViewport
             | Self::EchoKeyboardInput(_)
             | Self::CommitPaste(_)
+            | Self::LocatorInput { .. }
             | Self::KittyFileDenials { .. }
             | Self::ApplyKittyFile { .. } => None,
         }
@@ -457,6 +512,7 @@ pub(crate) enum PostPublishReply {
         HostReply<Result<CommitPasteResult, CommitPasteError>>,
         Result<CommitPasteResult, CommitPasteError>,
     ),
+    LocatorInput(HostReply<LocatorInputResult>, LocatorInputResult),
 }
 
 impl PostPublishReply {
@@ -466,6 +522,7 @@ impl PostPublishReply {
             Self::PasteSearch(tx, result) => tx.send(result),
             Self::LocalEcho(tx, result) => tx.send(result),
             Self::CommitPaste(tx, result) => tx.send(result),
+            Self::LocatorInput(tx, result) => tx.send(result),
         }
     }
 }
@@ -741,6 +798,83 @@ fn execute_commit_paste(
     PostPublishReply::CommitPaste(reply, result)
 }
 
+fn execute_locator_input(
+    terminal: &mut Terminal,
+    input: LocatorInput,
+) -> LocatorInputResult {
+    let prompt = crate::PromptInputMirror::capture(&terminal.pane);
+    match input {
+        LocatorInput::Mouse {
+            input,
+            expected_geometry_generation,
+        } => {
+            if !matches!(
+                terminal.pane().modes.mouse_tracking,
+                MouseTracking::Locator { .. }
+            ) {
+                return LocatorInputResult {
+                    host_bytes: Vec::new(),
+                    applied: false,
+                    pointer_changed: false,
+                    prompt,
+                };
+            }
+            if terminal.pane.geometry_generation != expected_geometry_generation {
+                if input.kind != MouseEventKind::Release {
+                    return LocatorInputResult {
+                        host_bytes: Vec::new(),
+                        applied: false,
+                        pointer_changed: false,
+                        prompt,
+                    };
+                }
+                let tracking_before = terminal.pane().modes.mouse_tracking;
+                let pointer_before = terminal.pane().modes.pointer;
+                let page = crate::report::current_page_number(&terminal.pane.active);
+                let mut host_bytes = Vec::new();
+                crate::locator::release_stale(
+                    &mut terminal.pane.modes,
+                    input.button,
+                    page,
+                    &mut host_bytes,
+                );
+                if tracking_before != terminal.pane.modes.mouse_tracking {
+                    crate::osc::pointer::select(
+                        &mut terminal.pane.modes,
+                        terminal.pane.active.is_alternate,
+                    );
+                }
+                return LocatorInputResult {
+                    host_bytes,
+                    applied: true,
+                    pointer_changed: pointer_before != terminal.pane().modes.pointer,
+                    prompt,
+                };
+            }
+            let pointer_before = terminal.pane().modes.pointer;
+            let host_bytes = apply_host_input(terminal, HostInput::Mouse(input)).host_bytes;
+            LocatorInputResult {
+                host_bytes,
+                applied: true,
+                pointer_changed: pointer_before != terminal.pane().modes.pointer,
+                prompt,
+            }
+        }
+        LocatorInput::Leave => {
+            // Route through `apply_host_input` so disarming a one-shot
+            // locator also refreshes the selected pointer shape.
+            let pointer_before = terminal.pane().modes.pointer;
+            let host_bytes = apply_host_input(terminal, HostInput::PointerLeft).host_bytes;
+            LocatorInputResult {
+                host_bytes,
+                applied: true,
+                pointer_changed: pointer_before != terminal.pane().modes.pointer,
+                prompt,
+            }
+        }
+    }
+}
+
 /// Execute one [`HostCommand`] against `terminal` on the worker task,
 /// collecting host-visible effects and returning any Kitty animation frame
 /// render that must run on Tokio's blocking pool plus any post-publish reply.
@@ -761,7 +895,8 @@ pub(crate) fn execute_host_command(
         | HostCommand::CellDimensions { .. }
         | HostCommand::ApplySettings { .. }
         | HostCommand::SetFeaturePermissions(_)
-        | HostCommand::SetHostResizePermission(_) => {
+        | HostCommand::SetHostResizePermission(_)
+        | HostCommand::LocatorInput { .. } => {
             check_mirror = true;
             (
                 Some(crate::InputMirror::capture_pane(&terminal.pane)),
@@ -936,6 +1071,10 @@ pub(crate) fn execute_host_command(
         }
         HostCommand::CommitPaste(request) => {
             reply = Some(execute_commit_paste(terminal, *request));
+        }
+        HostCommand::LocatorInput { input, reply: tx } => {
+            let result = execute_locator_input(terminal, input);
+            reply = Some(PostPublishReply::LocatorInput(tx, result));
         }
         HostCommand::KittyFileDenials { replies, slot } => {
             for reply_bytes in replies {

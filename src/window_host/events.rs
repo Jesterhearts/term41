@@ -665,24 +665,20 @@ pub(super) fn notify_pointer_left(
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return;
     };
-    // Only DEC locator mode reacts to pointer-leave events. Keep it serialized
-    // with DEC locator mouse presses and motion until all locator reporting
-    // moves onto the worker queue together.
+    // Only DEC locator mode reacts to pointer-leave events. Route through the
+    // worker's ordered LocatorInput queue so PointerLeft stays serialized with
+    // DEC locator mouse events and focus loss.
     if !matches!(
         target.input_mirror().mouse_tracking,
         terminal41::MouseTracking::Locator { .. }
     ) {
         return;
     }
-    let effects = terminal41::apply_host_input(
-        &mut target.terminal.lock(),
-        terminal41::HostInput::PointerLeft,
-    );
-    if !effects.is_empty() {
-        target.wake_terminal();
-        if let Err(error) = target.writer.write_owned_reply(effects.host_bytes) {
-            host.show_pty_write_error(error, PtyWriteKind::Reply);
-        }
+    if let Some(result) = target.send_locator_input(terminal41::LocatorInput::Leave)
+        && !result.host_bytes.is_empty()
+        && let Err(error) = target.writer.write_owned_reply(result.host_bytes)
+    {
+        host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
 }
 

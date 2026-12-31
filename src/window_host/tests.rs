@@ -1291,6 +1291,45 @@ fn ctrl_click_routes_full_osc8_url_to_permission_review() {
 
 #[cfg(unix)]
 #[test]
+fn ctrl_click_resolves_osc8_link_on_bottom_aligned_primary_screen() {
+    let url = "https://bottom-aligned.example/osc8";
+    let mut terminal = TestTerm::new(20, 6, 100, 16, 8);
+    // Single row on the primary screen: stored at screen_row 0, displayed at
+    // bottom row 5.
+    terminal.process(format!("\x1b]8;;{url}\x07click\x1b]8;;\x07").as_bytes());
+    let presented_snap = std::sync::Arc::new(terminal41::snapshot_terminal(&mut terminal.inner));
+    let mut fx = super::test_support::HostFixture::cat(terminal.inner);
+    let tab_bar = fx.configure_grid(20, 6, 0, false);
+    fx.set_modifiers(ModifiersState::CONTROL);
+
+    // Top row (display row 0) is empty bottom-alignment padding and must not
+    // open the link.
+    let x = 12.0;
+    fx.click_at(MouseButton::Left, x, f64::from(tab_bar + 8));
+    assert_eq!(fx.opened_link(), None);
+
+    // Bottom row (display row 5) renders the link and must open it (live path).
+    let bottom_y = f64::from(tab_bar + 5 * 16 + 8);
+    fx.click_at(MouseButton::Left, x, bottom_y);
+    assert_eq!(fx.opened_link(), Some(url));
+
+    // Also verify the frozen/synchronized presented path on a bottom-aligned
+    // screen.
+    let mut frozen_term = TestTerm::new(20, 6, 100, 16, 8);
+    frozen_term.process(format!("\x1b]8;;{url}\x07click\x1b]8;;\x07").as_bytes());
+    frozen_term.process(b"\x1b[?2026h\r\nsecond");
+    let mut frozen_fx = super::test_support::HostFixture::cat(frozen_term.inner);
+    let frozen_tab_bar = frozen_fx.configure_grid(20, 6, 0, true);
+    frozen_fx.commit_presented_snapshot(frozen_fx.tab, presented_snap, std::sync::Arc::new([]));
+    frozen_fx.set_modifiers(ModifiersState::CONTROL);
+    frozen_fx.click_at(MouseButton::Left, x, f64::from(frozen_tab_bar + 8));
+    assert_eq!(frozen_fx.opened_link(), None);
+    frozen_fx.click_at(MouseButton::Left, x, f64::from(frozen_tab_bar + 5 * 16 + 8));
+    assert_eq!(frozen_fx.opened_link(), Some(url));
+}
+
+#[cfg(unix)]
+#[test]
 fn ctrl_click_routes_plain_text_url_and_wrapped_url_to_permission_review() {
     let mut terminal = TestTerm::new(20, 4, 100, 16, 8);
     terminal.process(b"\x1b[?1049hSee (https://example.test/wrapped/path).");

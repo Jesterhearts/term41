@@ -133,6 +133,18 @@ impl TerminalViewportGeometry {
         }
     }
 
+    pub(super) fn from_mirror_in_rect(
+        layout: LayoutMetrics,
+        rect: ViewRect,
+        mirror: &terminal41::InputMirror,
+    ) -> Self {
+        let viewport = ViewViewport::from_mirror(layout.view_metrics(), rect, mirror);
+        Self {
+            viewport,
+            pitch_y: viewport.pitch_y(),
+        }
+    }
+
     #[cfg(test)]
     fn new(
         layout: LayoutMetrics,

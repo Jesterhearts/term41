@@ -457,6 +457,22 @@ impl PaneSession {
         Ok(result)
     }
 
+    /// Apply a DEC locator transition on the terminal worker and return the
+    /// encoded report bytes for the UI thread's shared `PtyWriter` path.
+    ///
+    /// Keeping PTY writes on the UI thread avoids duplicating reservation,
+    /// delivery, and shell-handoff logic across crates while preserving strict
+    /// UI-to-UI ordering (the UI awaits each reply and writes before handling
+    /// the next event); see [`terminal41::LocatorInput`] for the rationale.
+    pub(crate) fn send_locator_input(
+        &self,
+        input: terminal41::LocatorInput,
+    ) -> Option<terminal41::LocatorInputResult> {
+        let (reply, rx) = terminal41::host_reply_channel();
+        self.run_host_command(terminal41::HostCommand::LocatorInput { input, reply });
+        rx.recv().ok()
+    }
+
     pub(crate) fn bind_presentation_owner(&mut self) -> crate::session::PresenterId {
         let owner = crate::session::PresenterId::next();
         self.presentation_owner = owner;
@@ -1267,6 +1283,7 @@ pub(crate) struct MouseRuntime {
     pub(in crate::window_host) mouse_buttons: MouseButtonState,
     pub(in crate::window_host) reported_presses: HashMap<MouseButton, ReportedMousePress>,
     pub(in crate::window_host) last_motion_position: Option<(ViewId, (u32, u32))>,
+    pub(in crate::window_host) last_locator_reset_epoch: Option<(ViewId, u64)>,
     pub(in crate::window_host) last_click_time: Option<Instant>,
     pub(in crate::window_host) last_titlebar_click: Option<(Instant, (f64, f64))>,
     pub(in crate::window_host) last_click_cell: Option<(u32, u32)>,
@@ -1285,6 +1302,7 @@ pub(crate) struct MouseRuntime {
 pub(crate) struct ReportedMousePress {
     pub(crate) tab: ViewId,
     pub(crate) last_position: MouseReportPosition,
+    pub(crate) last_position_geometry_generation: u64,
     pub(crate) delivery: MouseDelivery,
     pub(crate) release: pty_pipe41::WriteReservation,
 }
@@ -1882,5 +1900,74 @@ mod tests {
         assert!(pane.sync_worker_barrier());
         assert_eq!(pane.input_mirror().viewport_offset, 0);
         assert_eq!(pane.terminal.lock().viewport_offset(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_loss_with_active_locator_filter_orders_locator_leave_before_focus_out_on_worker() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        // Enable focus reporting + DEC Locator + active filter rectangle.
+        term.process(b"\x1b[?1004h\x1b[1;2'z\x1b[1'{");
+        term.mouse_report(
+            terminal41::MouseEventKind::Motion,
+            terminal41::MouseButton::None,
+            1,
+            1,
+            Default::default(),
+        );
+        term.process(b"\x1b[1;1;10;10'w");
+        let mut pane =
+            super::super::test_support::test_running_pty(ViewId(1), term.inner, "exec cat");
+        let (writer, sink) = pty_pipe41::test_support::memory_pty_writer().unwrap();
+        pane.writer = writer;
+
+        super::super::input::report_terminal_focus(&mut pane, false, std::time::Instant::now())
+            .unwrap();
+        let expected = b"\x1b[0&w\x1b[O";
+        assert_eq!(
+            sink.wait_for_len(expected.len(), std::time::Duration::from_secs(2)),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_loss_disarming_one_shot_locator_restores_default_pointer() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.compatibility.default_pointer = winit::window::CursorIcon::Text;
+        config.compatibility.grabbed_pointer = winit::window::CursorIcon::Default;
+        term.inner.apply_settings((&config).into());
+        let default_pointer = term.inner.input_mirror().pointer;
+        assert_eq!(default_pointer, winit::window::CursorIcon::Text);
+        // Enable one-shot DEC Locator (`CSI 2;2'z`) + active filter rectangle.
+        term.process(b"\x1b[2;2'z\x1b[1'{");
+        assert_eq!(
+            term.inner.input_mirror().pointer,
+            winit::window::CursorIcon::Default
+        );
+        term.mouse_report(
+            terminal41::MouseEventKind::Motion,
+            terminal41::MouseButton::None,
+            1,
+            1,
+            Default::default(),
+        );
+        term.process(b"\x1b[1;1;10;10'w");
+
+        let mut pane =
+            super::super::test_support::test_running_pty(ViewId(1), term.inner, "exec cat");
+        let (writer, sink) = pty_pipe41::test_support::memory_pty_writer().unwrap();
+        pane.writer = writer;
+
+        super::super::input::report_terminal_focus(&mut pane, false, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(
+            sink.wait_for_len(5, std::time::Duration::from_secs(2)),
+            b"\x1b[0&w"
+        );
+        let mirror = pane.input_mirror();
+        assert_eq!(mirror.mouse_tracking, terminal41::MouseTracking::Off);
+        assert_eq!(mirror.pointer, default_pointer);
     }
 }

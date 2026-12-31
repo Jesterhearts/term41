@@ -415,6 +415,9 @@ pub struct LocatorMirror {
     pub report_press: bool,
     pub report_release: bool,
     pub filter: Option<LocatorFilterMirror>,
+    /// Monotonic counter incremented when a recorded locator position is
+    /// cleared (for example, by resize, pointer leave, or mode reset).
+    pub reset_epoch: u64,
 }
 
 /// Read-only snapshot of all terminal and view state needed for zero-RTT
@@ -458,9 +461,14 @@ pub struct InputMirror {
     pub has_selection: bool,
     pub viewport_offset: u32,
     pub host_resize_epoch: u64,
+    /// Monotonic counter incremented on every host- or protocol-driven
+    /// geometry change (grid resize, cell dimensions, DECCOLM, status line).
+    pub geometry_generation: u64,
     pub viewport_cols: u32,
     pub viewport_rows: u32,
     pub total_rows: u32,
+    pub status_line_row: Option<u32>,
+    pub synchronized_update_since: Option<utils41::Instant>,
     pub prompt: PromptInputMirror,
 }
 
@@ -501,9 +509,12 @@ impl InputMirror {
             has_selection: false,
             viewport_offset: 0,
             host_resize_epoch: 0,
+            geometry_generation: pane.geometry_generation,
             viewport_cols: pane.viewport.cols,
             viewport_rows: pane.viewport.rows,
             total_rows: screen::total_rows(&pane.active, &pane.viewport),
+            status_line_row: screen::status_line_row(&pane.active).map(|_| pane.viewport.rows),
+            synchronized_update_since: pane.modes.synchronized_update_since(),
             prompt: PromptInputMirror::capture(pane),
         }
     }
