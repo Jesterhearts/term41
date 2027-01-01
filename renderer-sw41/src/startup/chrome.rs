@@ -121,6 +121,7 @@ impl ChromePaintSink for SwChromeSink<'_> {
                 sample_bounds: placement.sample_bounds,
                 sampling: placement.sampling,
                 shear: (0.0, 0.0),
+                clip_x: None,
             },
             raster,
             color,

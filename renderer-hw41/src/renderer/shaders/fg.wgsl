@@ -11,16 +11,19 @@ struct VsInput {
     @location(2) y: vec2<f32>,
     @location(3) uv: vec4<f32>,
     @location(4) uv_bounds: vec4<f32>,
-    @location(5) color: u32,
-    @location(6) flags: u32,
+    @location(5) clip_x: vec2<f32>,
+    @location(6) color: u32,
+    @location(7) flags: u32,
 }
 
 struct VsOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) uv_bounds: vec4<f32>,
-    @location(2) @interpolate(flat) color: u32,
-    @location(3) @interpolate(flat) flags: u32,
+    @location(2) @interpolate(flat) clip_x: vec2<f32>,
+    @location(3) screen_x: f32,
+    @location(4) @interpolate(flat) color: u32,
+    @location(5) @interpolate(flat) flags: u32,
 }
 
 fn unpack_color(c: u32) -> vec4<f32> {
@@ -55,6 +58,8 @@ fn vs_main(in: VsInput) -> VsOutput {
     // Convert atlas pixel coordinates to normalized UVs.
     out.uv = uv_px / atlas_size;
     out.uv_bounds = in.uv_bounds / vec4<f32>(atlas_size, atlas_size);
+    out.clip_x = in.clip_x;
+    out.screen_x = pos.x;
     out.color = in.color;
     out.flags = in.flags;
     return out;
@@ -62,6 +67,9 @@ fn vs_main(in: VsInput) -> VsOutput {
 
 @fragment
 fn fs_main(in: VsOutput) -> @location(0) vec4<f32> {
+    if (in.screen_x < in.clip_x.x || in.screen_x >= in.clip_x.y) {
+        discard;
+    }
     let tex_size = vec2<f32>(textureDimensions(atlas_tex));
     let half_texel = vec2<f32>(0.5) / tex_size;
     let lo = min(in.uv_bounds.xy + half_texel, 0.5 * (in.uv_bounds.xy + in.uv_bounds.zw));

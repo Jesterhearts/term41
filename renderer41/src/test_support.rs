@@ -174,6 +174,7 @@ impl ChromePaintSink for RecordingChromeSink {
 pub struct RecordedRowGlyph {
     pub placement: TerminalGlyphPlacement,
     pub fg: Srgba<u8>,
+    pub raster_foreground: [u8; 3],
 }
 
 /// In-memory [`RowGlyphSink`] for testing shared row glyph placement and
@@ -186,8 +187,14 @@ pub struct RecordingRowGlyphSink {
     lookups: usize,
 }
 
+impl RecordingRowGlyphSink {
+    pub fn lookup_count(&self) -> usize {
+        self.lookups
+    }
+}
+
 impl RowGlyphSink for RecordingRowGlyphSink {
-    type Glyph = ();
+    type Glyph = [u8; 3];
 
     fn lookup_glyph(
         &mut self,
@@ -203,7 +210,7 @@ impl RowGlyphSink for RecordingRowGlyphSink {
         }
         self.lookups += 1;
         GlyphLookup::Ready(CachedGlyph {
-            glyph: (),
+            glyph: request.foreground,
             raster: GlyphRaster {
                 size: [raster.width, raster.height],
                 bearing: [raster.bearing_x, raster.bearing_y],
@@ -215,11 +222,15 @@ impl RowGlyphSink for RecordingRowGlyphSink {
 
     fn push_glyph(
         &mut self,
-        _glyph: &Self::Glyph,
+        &raster_foreground: &Self::Glyph,
         placement: TerminalGlyphPlacement,
         fg: Srgba<u8>,
     ) {
-        self.glyphs.push(RecordedRowGlyph { placement, fg });
+        self.glyphs.push(RecordedRowGlyph {
+            placement,
+            fg,
+            raster_foreground,
+        });
     }
 
     fn on_glyph_pinned(&mut self) {
@@ -245,22 +256,22 @@ mod tests {
         row.cells[1] = "B".into();
         row.cells[2] = "C".into();
         let layout = plain_layout(fonts.cell_width() as f32, fonts.cell_height() as f32);
-        let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 4, None, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 4, false, false);
         assert_eq!(glyphs.len(), 4);
 
         let mut sink = RecordingRowGlyphSink {
             pin_after: Some(2),
             ..Default::default()
         };
-        emit_row_glyphs(
-            &mut sink,
-            &mut fonts,
+        let ctx = crate::paint::RowEmitContext::new(
             &snap,
-            &glyphs,
-            (0.0, layout.cell_h),
-            layout.cell_w,
+            &snap.rows[0],
             &layout,
+            (0.0, layout.cell_h),
+            false,
+            None,
         );
+        emit_row_glyphs(&mut sink, &mut fonts, &ctx, &glyphs);
         assert_eq!(sink.glyphs.len(), 2);
         assert_eq!(sink.pinned_count, 1);
     }

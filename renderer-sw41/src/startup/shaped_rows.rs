@@ -20,7 +20,6 @@ pub(super) struct ShapedRows {
 
 struct ShapedRow {
     glyphs: Vec<CollectedGlyph>,
-    block_cursor: Option<(u32, u32)>,
     visible_cols: u32,
     blinks: CellAttrs,
     hidden: CellAttrs,
@@ -103,7 +102,6 @@ impl ShapedRows {
         snap: &TermSnapshot,
         row: &RowSnapshot,
         visible_cols: u32,
-        block_cursor: Option<(u32, u32)>,
         blink_off: bool,
         rapid_blink_off: bool,
     ) -> &[CollectedGlyph] {
@@ -112,9 +110,7 @@ impl ShapedRows {
         hidden.set(CellAttrs::RAPID_BLINK, rapid_blink_off);
         let entry = &mut self.rows[row.screen_row as usize];
         if entry.as_ref().is_some_and(|cached| {
-            cached.visible_cols != visible_cols
-                || cached.block_cursor != block_cursor
-                || cached.hidden != hidden & cached.blinks
+            cached.visible_cols != visible_cols || cached.hidden != hidden & cached.blinks
         }) {
             *entry = None;
         }
@@ -123,20 +119,11 @@ impl ShapedRows {
             {
                 self.misses += 1;
             }
-            let glyphs = collect_row_glyphs(
-                fonts,
-                snap,
-                row,
-                row.screen_row,
-                visible_cols,
-                block_cursor,
-                blink_off,
-                rapid_blink_off,
-            );
+            let glyphs =
+                collect_row_glyphs(fonts, snap, row, visible_cols, blink_off, rapid_blink_off);
             let blinks = row_blink_attrs(snap, row);
             ShapedRow {
                 glyphs,
-                block_cursor,
                 visible_cols,
                 blinks,
                 hidden: hidden & blinks,
@@ -230,9 +217,9 @@ mod tests {
         assert_eq!(draw(&snap, None, 1, true, false), 1);
         assert_eq!(draw(&snap, None, 1, true, true), 1);
         snap.cursor = Some((0, 0));
-        assert_eq!(draw(&snap, None, 1, true, true), 1);
+        assert_eq!(draw(&snap, None, 1, true, true), 0);
         snap.cursor = Some((2, 1));
-        assert_eq!(draw(&snap, None, 1, true, true), 2);
+        assert_eq!(draw(&snap, None, 1, true, true), 0);
         let row = Arc::make_mut(&mut snap.rows[1]);
         row.cells[0] = "B".into();
         row.generation += 1;
@@ -259,7 +246,7 @@ mod tests {
         Arc::make_mut(&mut snap.rows[0]).cells[0] = font41::encode_drcs_cell(0).unwrap();
         let mut draw = |snap: &TermSnapshot| {
             cache.begin_frame(snap, &fonts);
-            let glyphs = cache.glyphs(&mut fonts, snap, &snap.rows[0], 1, None, false, false);
+            let glyphs = cache.glyphs(&mut fonts, snap, &snap.rows[0], 1, false, false);
             glyphs
                 .iter()
                 .any(|g| g.font_id == font41::FontId::Drcs && g.fills_cell)

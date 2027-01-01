@@ -344,6 +344,7 @@ mod tests {
                     positions: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
                     samples: [0.0, 0.0, 1.0, 1.0],
                     bounds: [0.0, 0.0, 1.0, 1.0],
+                    clip_x: None,
                 },
                 index as u32,
                 false,

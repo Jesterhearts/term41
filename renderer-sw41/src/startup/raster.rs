@@ -35,6 +35,7 @@ pub(super) struct GlyphBlit {
     pub(super) sample_bounds: [f32; 4],
     pub(super) sampling: GlyphSampling,
     pub(super) shear: (f32, f32),
+    pub(super) clip_x: Option<Range<f32>>,
 }
 
 #[cfg(test)]
@@ -59,6 +60,7 @@ pub(super) fn blit_glyph(
             sample_bounds: [0.0, 0.0, glyph_w, glyph_h],
             sampling: GlyphSampling::Linear,
             shear: (0.0, 0.0),
+            clip_x: None,
         },
         glyph,
         fg,
@@ -173,6 +175,7 @@ pub(super) fn blit_tinted_glyph_region(
         sample_bounds,
         sampling,
         shear,
+        clip_x,
     } = blit;
     let glyph_w = glyph.width as usize;
     let glyph_h = glyph.height as usize;
@@ -187,14 +190,20 @@ pub(super) fn blit_tinted_glyph_region(
     if y_start >= y_end {
         return;
     }
+    let (clip_start, clip_end) = clip_x.as_ref().map_or((0, width), |clip| {
+        (pixel_start(clip.start), pixel_start(clip.end).min(width))
+    });
+    if clip_start >= clip_end {
+        return;
+    }
     let x_clamp = texel_clamp_range(sample_bounds[0], sample_bounds[2]);
     let y_clamp = texel_clamp_range(sample_bounds[1], sample_bounds[3]);
 
     // Unscaled, unsheared, pixel-aligned glyphs land on exact texel centers,
     // so both nearest and clamped linear filtering reduce to direct indexing.
     if shear.0 == 0.0 && sample_x == 1.0 && sample_y == 1.0 {
-        let x_start = pixel_start(x.start);
-        let x_end = pixel_start(x.end).min(width);
+        let x_start = pixel_start(x.start).max(clip_start);
+        let x_end = pixel_start(x.end).min(clip_end);
         if let (Some(dx), Some(dy)) = (
             direct_texel_offset(x.start, tex_x.start, x_start, x_end, x_clamp, glyph_w),
             direct_texel_offset(y.start, tex_y.start, y_start, y_end, y_clamp, glyph_h),
@@ -235,7 +244,7 @@ pub(super) fn blit_tinted_glyph_region(
                 let shift = renderer41::text::shear_offset(shear, py as f32 + 0.5);
                 let left = x.start + shift;
                 let right = x.end + shift;
-                for px in pixel_start(left)..pixel_start(right).min(width) {
+                for px in pixel_start(left).max(clip_start)..pixel_start(right).min(clip_end) {
                     let u = (tex_x.start + (px as f32 + 0.5 - left) * sample_x).floor() + 0.5;
                     let gx =
                         (u.clamp(x_clamp.0, x_clamp.1).floor().max(0.0) as usize).min(glyph_w - 1);
@@ -272,7 +281,7 @@ pub(super) fn blit_tinted_glyph_region(
                 let shift = renderer41::text::shear_offset(shear, py as f32 + 0.5);
                 let left = x.start + shift;
                 let right = x.end + shift;
-                for px in pixel_start(left)..pixel_start(right).min(width) {
+                for px in pixel_start(left).max(clip_start)..pixel_start(right).min(clip_end) {
                     let u = (tex_x.start + (px as f32 + 0.5 - left) * sample_x)
                         .clamp(x_clamp.0, x_clamp.1);
                     let fx = (u - 0.5).max(0.0);
@@ -508,6 +517,7 @@ mod tests {
                 sample_bounds: bounds,
                 sampling: GlyphSampling::Linear,
                 shear: (0.0, 0.0),
+                clip_x: None,
             },
             &raster,
             Srgb::new(255, 255, 255),
@@ -552,6 +562,7 @@ mod tests {
                     sample_bounds: [0.0, 0.0, 4.0, 4.0],
                     sampling: GlyphSampling::Linear,
                     shear: (0.0, 0.0),
+                    clip_x: None,
                 },
                 &raster,
                 Srgb::new(255, 255, 255),
@@ -617,6 +628,7 @@ mod tests {
                 sample_bounds: bounds,
                 sampling: GlyphSampling::Linear,
                 shear: (0.0, 0.0),
+                clip_x: None,
             },
             &glyph,
             Srgb::new(255, 255, 255),
@@ -679,6 +691,7 @@ mod tests {
                 sample_bounds: [0.0, 0.0, 4.0, 16.0],
                 sampling: GlyphSampling::Nearest,
                 shear: (0.0, 0.0),
+                clip_x: None,
             },
             &glyph,
             Srgb::new(255, 255, 255),

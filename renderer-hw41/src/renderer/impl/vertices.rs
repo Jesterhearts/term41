@@ -9,8 +9,9 @@ pub(super) struct BgVertex {
 }
 
 /// Packed per-glyph instance for foreground quads: sheared top/bottom X spans,
-/// top/bottom Y edges, atlas UV rect, texel clamp bounds, color, and flags.
-/// Storing one 64-byte instance per glyph avoids four-vertex duplication and
+/// top/bottom Y edges, atlas UV rect, texel clamp bounds, screen-space
+/// horizontal clip bounds, color, and flags.
+/// Storing one 72-byte instance per glyph avoids four-vertex duplication and
 /// index buffers while keeping dense terminal repaints within GPU buffer
 /// limits.
 /// - `flags & 1`: selects the color-glyph shader path (sample atlas RGBA as-is
@@ -24,6 +25,7 @@ pub(super) struct FgQuad {
     pub(super) y: [f32; 2],
     pub(super) uv: [f32; 4],
     pub(super) uv_bounds: [f32; 4],
+    pub(super) clip_x: [f32; 2],
     pub(super) color: u32,
     pub(super) flags: u32,
 }

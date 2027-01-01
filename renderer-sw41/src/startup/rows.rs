@@ -203,6 +203,7 @@ impl RowGlyphSink for SwRowGlyphSink<'_> {
                 sample_bounds: placement.sample_bounds,
                 sampling: placement.sampling,
                 shear: placement.shear,
+                clip_x: placement.clip_x,
             },
             raster,
             fg,
@@ -261,7 +262,6 @@ pub(super) fn paint_content(
             snap,
             row,
             visible_cols,
-            block_cursor,
             blink_off,
             rapid_blink_off,
         );
@@ -273,15 +273,17 @@ pub(super) fn paint_content(
             glyph_cache,
             surface_alpha,
         };
-        emit_row_glyphs(
-            &mut sink,
-            font_system,
+        let glyph_ctx = RowEmitContext {
             snap,
-            glyphs,
-            (top, nominal_bottom),
-            cell_w,
+            row,
             layout,
-        );
+            row_edges: (top, nominal_bottom),
+            effective_cell_w: cell_w,
+            visible_cols,
+            has_wallpaper,
+            block_cursor,
+        };
+        emit_row_glyphs(&mut sink, font_system, &glyph_ctx, glyphs);
     }
 }
 
@@ -745,6 +747,313 @@ mod tests {
             paint_cursor_overlay(&mut on, &paint, Some(&cursor));
             assert_ne!(on, off);
             assert!(on.contains(&0x0000ff));
+        }
+    }
+
+    #[test]
+    fn block_cursor_blinking_on_ligature_preserves_non_cursor_cell_pixels() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let cell_w = fonts.cell_width() as usize;
+        let cell_h = fonts.cell_height() as usize;
+        let width = 2 * cell_w;
+        let height = cell_h;
+
+        let mut term =
+            terminal41::test_support::TestTerm::new(2, 1, 0, cell_h as u32, cell_w as u32);
+        // Fairfax HD forms a 2-cell ligature for U+E026 followed by U+E041.
+        term.process("\u{e026}\u{e041}".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.output_buffer().as_ref().clone();
+        Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
+        Arc::make_mut(&mut snap.palette).fg = Srgb::new(255, 255, 255);
+        Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 255, 255));
+        Arc::make_mut(&mut snap.palette).cursor_text = Some(Srgb::new(0, 0, 0));
+
+        let layout = layout(cell_w as f32, cell_h as f32);
+        let mut glyph_cache = GlyphCache::new();
+        let mut shaped = ShapedRows::default();
+
+        let mut render = |cursor_col: Option<u32>| {
+            snap.cursor = cursor_col.map(|col| (0, col));
+            let cursor = cursor_col.map(|col| {
+                VisibleCursor::new(
+                    &snap,
+                    FrameCursor {
+                        row: 0,
+                        col,
+                        shape: CursorShape::Block,
+                    },
+                )
+            });
+            let mut pixels = vec![0; width * height];
+            let paint = RowPaint {
+                snap: &snap,
+                rows: &snap.rows,
+                layout: &layout,
+                width,
+                height,
+                has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
+            };
+            paint_backgrounds(
+                &mut pixels,
+                &paint,
+                cursor.as_ref(),
+                &ImageCoverage::default(),
+            );
+            paint_content(
+                &mut pixels,
+                &paint,
+                cursor.as_ref(),
+                &mut fonts,
+                &mut glyph_cache,
+                &mut shaped,
+                false,
+                false,
+            );
+            pixels
+        };
+
+        let off = render(None);
+        let on_left = render(Some(0));
+        let on_right = render(Some(1));
+
+        let cell_pixels = |frame: &[u32], col: usize| -> Vec<u32> {
+            frame
+                .chunks_exact(width)
+                .flat_map(|scanline| &scanline[col * cell_w..(col + 1) * cell_w])
+                .copied()
+                .collect()
+        };
+
+        // Blinking the block cursor on either cell of the 2-cell ligature must
+        // keep the other cell's pixels bit-for-bit identical to the cursor-off
+        // ligature (proving the ligature did not break into separate glyphs).
+        assert_eq!(cell_pixels(&on_left, 1), cell_pixels(&off, 1));
+        assert_eq!(cell_pixels(&on_right, 0), cell_pixels(&off, 0));
+
+        // Col 0 holds the Fairfax HD ligature's ink, so blinking the cursor
+        // onto col 0 paints dark ligature ink over the white cursor fill.
+        let col0_with_cursor = cell_pixels(&on_left, 0);
+        assert!(col0_with_cursor.contains(&0xffffff));
+        assert!(col0_with_cursor.iter().any(|&px| px != 0xffffff));
+
+        // Col 1 is empty when the ligature is intact (if the ligature broke,
+        // col 1 would show the standalone U+E041 glyph instead of a solid
+        // block cursor).
+        let col1_with_cursor = cell_pixels(&on_right, 1);
+        assert!(col1_with_cursor.iter().all(|&px| px == 0xffffff));
+    }
+
+    #[test]
+    fn block_cursor_slices_two_cell_glyph_pixels_across_both_columns() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let cell_w = fonts.cell_width() as usize;
+        let cell_h = fonts.cell_height() as usize;
+        let width = 2 * cell_w;
+        let height = cell_h;
+
+        let mut term =
+            terminal41::test_support::TestTerm::new(2, 1, 0, cell_h as u32, cell_w as u32);
+        let wide_square = std::str::from_utf8(terminal41::test_support::FOREGROUND_SQUARE)
+            .unwrap()
+            .replace("reply=0;", "reply=0;width=2;");
+        term.process(wide_square.as_bytes());
+        term.process("\u{100000} ".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.output_buffer().as_ref().clone();
+        Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
+        Arc::make_mut(&mut snap.palette).fg = Srgb::new(255, 255, 255);
+        Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(255, 255, 255));
+        Arc::make_mut(&mut snap.palette).cursor_text = Some(Srgb::new(0, 255, 0));
+        Arc::make_mut(&mut snap.rows[0])
+            .fg
+            .fill(Srgb::new(255, 0, 0));
+
+        let layout = layout(cell_w as f32, cell_h as f32);
+        let mut glyph_cache = GlyphCache::new();
+        let mut shaped = ShapedRows::default();
+
+        let mut render = |cursor_col: Option<u32>| {
+            snap.cursor = cursor_col.map(|col| (0, col));
+            let cursor = cursor_col.map(|col| {
+                VisibleCursor::new(
+                    &snap,
+                    FrameCursor {
+                        row: 0,
+                        col,
+                        shape: CursorShape::Block,
+                    },
+                )
+            });
+            let mut pixels = vec![0; width * height];
+            let paint = RowPaint {
+                snap: &snap,
+                rows: &snap.rows,
+                layout: &layout,
+                width,
+                height,
+                has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
+            };
+            paint_backgrounds(
+                &mut pixels,
+                &paint,
+                cursor.as_ref(),
+                &ImageCoverage::default(),
+            );
+            paint_content(
+                &mut pixels,
+                &paint,
+                cursor.as_ref(),
+                &mut fonts,
+                &mut glyph_cache,
+                &mut shaped,
+                false,
+                false,
+            );
+            pixels
+        };
+
+        let off = render(None);
+        let on_left = render(Some(0));
+        let on_right = render(Some(1));
+
+        let cell_pixels = |frame: &[u32], col: usize| -> Vec<u32> {
+            frame
+                .chunks_exact(width)
+                .flat_map(|scanline| &scanline[col * cell_w..(col + 1) * cell_w])
+                .copied()
+                .collect()
+        };
+
+        // Cursor on col 0 paints green cursor ink in col 0 and keeps red ink
+        // in col 1 identical to cursor-off; cursor on col 1 does the reverse.
+        assert_eq!(cell_pixels(&on_left, 0), vec![0x00ff00; cell_w * cell_h]);
+        assert_eq!(cell_pixels(&on_left, 1), cell_pixels(&off, 1));
+        assert_eq!(cell_pixels(&on_left, 1), vec![0xff0000; cell_w * cell_h]);
+
+        assert_eq!(cell_pixels(&on_right, 0), cell_pixels(&off, 0));
+        assert_eq!(cell_pixels(&on_right, 0), vec![0xff0000; cell_w * cell_h]);
+        assert_eq!(cell_pixels(&on_right, 1), vec![0x00ff00; cell_w * cell_h]);
+    }
+
+    #[test]
+    fn synthetic_italic_ligature_clips_cursor_color_to_rectangular_cursor_bounds() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        let cell_w = fonts.cell_width() as usize;
+        let cell_h = fonts.cell_height() as usize;
+        let width = 3 * cell_w;
+        let height = cell_h;
+
+        let mut term =
+            terminal41::test_support::TestTerm::new(3, 1, 0, cell_h as u32, cell_w as u32);
+        // Embedded Fairfax HD has no italic face, so SGR 3 produces a sheared
+        // synthetic italic ligature.
+        term.process("\x1b[3m\u{e026}\u{e041} ".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.output_buffer().as_ref().clone();
+        // Distinct channels make any color bleed across the cursor edge
+        // immediately detectable: normal ink uses red on black, while cursor
+        // ink uses green on blue.
+        Arc::make_mut(&mut snap.palette).bg = Srgb::new(0, 0, 0);
+        Arc::make_mut(&mut snap.palette).fg = Srgb::new(255, 0, 0);
+        Arc::make_mut(&mut snap.palette).cursor = Some(Srgb::new(0, 0, 255));
+        Arc::make_mut(&mut snap.palette).cursor_text = Some(Srgb::new(0, 255, 0));
+        Arc::make_mut(&mut snap.rows[0])
+            .fg
+            .fill(Srgb::new(255, 0, 0));
+        Arc::make_mut(&mut snap.rows[0]).bg.fill(Srgb::new(0, 0, 0));
+
+        let layout = layout(cell_w as f32, cell_h as f32);
+        let base_glyphs =
+            renderer41::text::collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 2, false, false);
+        assert_eq!(base_glyphs.len(), 1);
+        assert!(base_glyphs[0].synth_italic);
+        // Stretch the synthetic italic ligature across columns 0 and 1 so its
+        // sheared outline crosses the vertical boundary between them.
+        let wide_italic = vec![renderer41::text::CollectedGlyph {
+            x_scale: 2.0,
+            ..base_glyphs[0]
+        }];
+
+        let mut glyph_cache = GlyphCache::new();
+        let mut render = |cursor_col: Option<u32>| {
+            snap.cursor = cursor_col.map(|col| (0, col));
+            let cursor = cursor_col.map(|col| {
+                VisibleCursor::new(
+                    &snap,
+                    FrameCursor {
+                        row: 0,
+                        col,
+                        shape: CursorShape::Block,
+                    },
+                )
+            });
+            let mut pixels = vec![0; width * height];
+            let paint = RowPaint {
+                snap: &snap,
+                rows: &snap.rows,
+                layout: &layout,
+                width,
+                height,
+                has_wallpaper: false,
+                surface_alpha: SurfaceAlpha::Opaque,
+            };
+            paint_backgrounds(
+                &mut pixels,
+                &paint,
+                cursor.as_ref(),
+                &ImageCoverage::default(),
+            );
+            let mut sink = SwRowGlyphSink {
+                buffer: &mut pixels,
+                width,
+                blit_height: height,
+                glyph_cache: &mut glyph_cache,
+                surface_alpha: SurfaceAlpha::Opaque,
+            };
+            let ctx = RowEmitContext::new(
+                &snap,
+                &snap.rows[0],
+                &layout,
+                (0.0, cell_h as f32),
+                false,
+                cursor_col.map(|col| (0, col)),
+            );
+            emit_row_glyphs(&mut sink, &mut fonts, &ctx, &wide_italic);
+            pixels
+        };
+
+        let off = render(None);
+        for cursor_col in [0_usize, 1] {
+            let frame = render(Some(cursor_col as u32));
+            let cursor_x = cursor_col * cell_w..(cursor_col + 1) * cell_w;
+            let mut saw_cursor_ink = false;
+            for y in 0..height {
+                for x in 0..width {
+                    let px = frame[y * width + x];
+                    let r = (px >> 16) & 0xff;
+                    let g = (px >> 8) & 0xff;
+                    if cursor_x.contains(&x) {
+                        assert_eq!(
+                            r, 0,
+                            "normal red ink leaked into cursor column {cursor_col} at ({x}, {y})"
+                        );
+                        saw_cursor_ink |= g > 0;
+                    } else {
+                        assert_eq!(
+                            px,
+                            off[y * width + x],
+                            "cursor color spilled outside column {cursor_col} at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+            assert!(
+                saw_cursor_ink,
+                "cursor column {cursor_col} should contain green cursor-colored italic ink"
+            );
         }
     }
 }

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use config41::CursorShape;
 use font41::FontSystem;
 use font41::GlyphRasterRequest;
 use font41::attrs::CellAttrs;
@@ -543,16 +542,9 @@ fn append_row_geometry(
     append_row_glyphs(
         uploader,
         font_system,
-        snap,
-        snap_row,
-        row,
-        (y, nominal_bottom),
-        row_ctx.effective_cell_w,
-        row_ctx.visible_cols,
-        cursor_state,
+        &row_ctx,
         blink_off,
         rapid_blink_off,
-        layout,
         geometry,
     );
     cutouts
@@ -745,54 +737,29 @@ impl RowGlyphSink for HwRowGlyphSink<'_, '_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_row_glyphs(
     uploader: &mut GlyphUploader<'_>,
     font_system: &mut FontSystem,
-    snap: &TermSnapshot,
-    snap_row: &RowSnapshot,
-    row: u32,
-    row_edges: (f32, f32),
-    effective_cell_w: f32,
-    visible_cols: u32,
-    cursor_state: CursorRenderState,
+    row_ctx: &RowEmitContext<'_>,
     blink_off: bool,
     rapid_blink_off: bool,
-    layout: &FrameLayout,
     geometry: &mut RowGeometry<'_>,
 ) {
-    let block_cursor = match cursor_state {
-        CursorRenderState::Visible {
-            row,
-            col,
-            shape: CursorShape::Block,
-        } => Some((row, col)),
-        _ => None,
-    };
     let glyphs = collect_row_glyphs(
         font_system,
-        snap,
-        snap_row,
-        row,
-        visible_cols,
-        block_cursor,
+        row_ctx.snap,
+        row_ctx.row,
+        row_ctx.visible_cols,
         blink_off,
         rapid_blink_off,
     );
     let mut sink = HwRowGlyphSink { uploader, geometry };
-    emit_row_glyphs(
-        &mut sink,
-        font_system,
-        snap,
-        &glyphs,
-        row_edges,
-        effective_cell_w,
-        layout,
-    );
+    emit_row_glyphs(&mut sink, font_system, row_ctx, &glyphs);
 }
 
 #[cfg(test)]
 mod tests {
+    use config41::CursorShape;
     use palette::Srgb;
     use renderer41::paint::gutter_fill_bg_for_col0;
     use renderer41::text::GlyphLayout;
@@ -829,6 +796,7 @@ mod tests {
             positions: [[0.0; 2]; 4],
             samples: [0.0; 4],
             bounds: [0.0; 4],
+            clip_x: None,
         };
         let mut frame = PaneRenderGeometry::default();
         let mut first = frame.begin_row();
@@ -865,6 +833,45 @@ mod tests {
         assert_eq!(batches[1].quads.len(), 1);
         assert_eq!(batches[2].page_index, 2);
         assert_eq!(batches[2].quads.len(), 1);
+    }
+
+    #[test]
+    fn sheared_cursor_quad_carries_vertical_screen_space_clip_x() {
+        let mut frame = PaneRenderGeometry::default();
+        let row = frame.begin_row();
+        let sheared = renderer41::text::AtlasQuad {
+            positions: [[2.5, 0.0], [18.5, 0.0], [-0.5, 16.0], [15.5, 16.0]],
+            samples: [0.0, 0.0, 16.0, 16.0],
+            bounds: [0.0, 0.0, 16.0, 16.0],
+            clip_x: Some([8.0, 16.0]),
+        };
+        push_fg_quad(
+            row.fg,
+            0,
+            sheared,
+            1,
+            false,
+            renderer41::text::GlyphSampling::Linear,
+        );
+        let unclipped = renderer41::text::AtlasQuad {
+            clip_x: None,
+            ..sheared
+        };
+        push_fg_quad(
+            row.fg,
+            0,
+            unclipped,
+            2,
+            false,
+            renderer41::text::GlyphSampling::Linear,
+        );
+        let quads = &frame.terminal.fg.batches[0].quads;
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[0].top_x, [2.5, 18.5]);
+        assert_eq!(quads[0].bottom_x, [-0.5, 15.5]);
+        assert_eq!(quads[0].clip_x, [8.0, 16.0]);
+        assert!(quads[1].clip_x[0] < -0.5);
+        assert!(quads[1].clip_x[1] > 18.5);
     }
 
     #[test]

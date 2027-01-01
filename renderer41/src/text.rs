@@ -15,7 +15,6 @@ pub use utils41::blend_colors as blend;
 
 use crate::layout::FrameLayout;
 use crate::paint::blink_animation_enabled;
-use crate::paint::block_cursor_columns;
 use crate::paint::bold_glyph_enabled;
 use crate::paint::pixel_edge;
 #[cfg(test)]
@@ -239,6 +238,9 @@ pub struct AtlasQuad {
     pub positions: [[f32; 2]; 4],
     pub samples: [f32; 4],
     pub bounds: [f32; 4],
+    /// Optional screen-space horizontal clip `[left, right]` applied after
+    /// shear so synthetic italic glyphs clip cleanly to vertical cell edges.
+    pub clip_x: Option<[f32; 2]>,
 }
 
 /// Bitmap metrics in texels, relative to the bitmap's own origin.
@@ -259,6 +261,8 @@ pub struct TerminalGlyphPlacement {
     pub sampling: GlyphSampling,
     /// Shear coefficient and screen-space baseline.
     pub shear: (f32, f32),
+    /// Optional screen-space horizontal clip applied after shear.
+    pub clip_x: Option<Range<f32>>,
 }
 
 impl TerminalGlyphPlacement {
@@ -294,6 +298,7 @@ impl TerminalGlyphPlacement {
                 atlas_x + max_x,
                 atlas_y + max_y,
             ],
+            clip_x: self.clip_x.as_ref().map(|clip| [clip.start, clip.end]),
         }
     }
 }
@@ -352,6 +357,7 @@ pub fn place_terminal_glyph(
         sample_bounds,
         sampling,
         shear,
+        clip_x: None,
     })
 }
 
@@ -523,6 +529,7 @@ impl GlyphPlacement {
                 atlas_x + max_x,
                 atlas_y + max_y,
             ],
+            clip_x: None,
         }
     }
 }
@@ -794,13 +801,14 @@ fn fit_kitty_grapheme(
     })
 }
 
+/// Shape a row's visible cells into positioned glyphs using non-cursor cell
+/// colors. Block cursor recoloring happens later during glyph emission so
+/// cursor movement and blinking never split ligature runs.
 pub fn collect_row_glyphs(
     font_system: &mut FontSystem,
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,
-    row: u32,
     visible_cols: u32,
-    block_cursor: Option<(u32, u32)>,
     blink_off: bool,
     rapid_blink_off: bool,
 ) -> Vec<CollectedGlyph> {
@@ -810,17 +818,9 @@ pub fn collect_row_glyphs(
     let sized_text = valid_sized_text(snap_row, paintable_cols);
     let attrs = &snap_row.attrs[..paintable_cols];
     let cells = plain_row_cells(snap_row, attrs, sized_text.clone());
-    let cursor_columns = block_cursor_columns(snap_row, row, block_cursor);
     let foregrounds = (0..cells.len())
         .map(|col| {
-            let color = resolve_painted_row_cell(
-                snap,
-                snap_row,
-                col as u32,
-                cursor_columns.as_ref(),
-                false,
-            )
-            .fg;
+            let color = resolve_painted_row_cell(snap, snap_row, col as u32, None, false).fg;
             u32::from_be_bytes([color.alpha, color.red, color.green, color.blue])
         })
         .collect::<Vec<_>>();
@@ -1268,10 +1268,10 @@ mod tests {
         let mut row = (*snap.rows[0]).clone();
         assert_eq!(row.sized_text[0].columns(), 1..7);
 
-        let full = collect_row_glyphs(&mut fonts, snap, &row, 0, 80, None, false, false);
+        let full = collect_row_glyphs(&mut fonts, snap, &row, 80, false, false);
         assert!(full.iter().any(|glyph| glyph.layout.columns == Some(6)));
         row.fg.truncate(2);
-        let truncated = collect_row_glyphs(&mut fonts, snap, &row, 0, 80, None, false, false);
+        let truncated = collect_row_glyphs(&mut fonts, snap, &row, 80, false, false);
         assert!(truncated.iter().all(|glyph| glyph.layout.columns.is_none()));
         assert_eq!(truncated[0].glyph_id, full[0].glyph_id);
         assert_eq!(truncated[0].col, 0);
@@ -1285,7 +1285,7 @@ mod tests {
         term.process("\x1b]66;w=3:s=2;\u{100000}\x07".as_bytes());
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 80, false, false);
         let glyph = glyphs
             .iter()
             .find(|g| g.font_id == font41::FontId::Glossary)
@@ -1307,8 +1307,7 @@ mod tests {
         term.process("\x1b[3m\u{100000}\x1b]66;w=3;\u{100000}\x07\u{100000} ".as_bytes());
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        let mut glyphs =
-            collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
+        let mut glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 80, false, false);
         glyphs.retain(|g| g.font_id == font41::FontId::Glossary);
         glyphs.sort_by_key(|g| g.col);
         assert!(glyphs.iter().all(|g| !g.synth_italic));
@@ -1331,7 +1330,7 @@ mod tests {
         let row = &snap.rows[0];
         assert_eq!(row.cells[1], "X");
 
-        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 2, None, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 2, false, false);
         let glyph = glyphs
             .iter()
             .find(|glyph| glyph.col == 0 && glyph.layout.columns.is_some())
@@ -1376,13 +1375,30 @@ mod tests {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
         let row = &snap.rows[0];
-        let cursor = Some((0, 3));
-        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 4, cursor, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 4, false, false);
         assert!(glyphs.iter().any(|glyph| glyph.col == 3));
-        for glyph in glyphs {
-            let expected = resolve_painted_cell(snap, row, 0, glyph.col.into(), cursor, false);
+        for glyph in &glyphs {
+            let expected = resolve_painted_cell(snap, row, 0, glyph.col.into(), None, false);
             assert_eq!(glyph.fg, expected.fg);
         }
+
+        let cursor = Some((0, 3));
+        let layout = FrameLayout::new(&fonts, 0, false, fonts.cell_height());
+        let ctx = crate::paint::RowEmitContext::new(
+            snap,
+            row,
+            &layout,
+            (0.0, layout.cell_h),
+            false,
+            cursor,
+        );
+        let mut sink = crate::test_support::RecordingRowGlyphSink::default();
+        crate::paint::emit_row_glyphs(&mut sink, &mut fonts, &ctx, &glyphs);
+        let cursor_left = 3.0 * layout.cell_w;
+        assert!(sink.glyphs.iter().any(|recorded| {
+            recorded.placement.x.0.start >= cursor_left
+                && recorded.fg == resolve_painted_cell(snap, row, 0, 3, cursor, false).fg
+        }));
     }
 
     #[test]
@@ -1397,17 +1413,8 @@ mod tests {
         );
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        let collect = |fonts: &mut FontSystem, row| {
-            collect_row_glyphs(
-                fonts,
-                snap,
-                &snap.rows[row as usize],
-                row,
-                2,
-                None,
-                false,
-                false,
-            )
+        let collect = |fonts: &mut FontSystem, row: u32| {
+            collect_row_glyphs(fonts, snap, &snap.rows[row as usize], 2, false, false)
         };
         let joined = collect(&mut fonts, 0);
         assert_eq!(joined.len(), 1);
@@ -1433,8 +1440,7 @@ mod tests {
         // Before installing system fonts both glyphs use the embedded fallback.
         for supersample in [1, 4] {
             let mut fonts = FontSystem::embedded(16.0, supersample);
-            let glyphs =
-                collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 2, None, false, false);
+            let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 2, false, false);
             let [regular, bold] = glyphs.as_slice() else {
                 panic!("expected two glyphs");
             };
@@ -1471,16 +1477,8 @@ mod tests {
         let mut previous = None;
         let mut visible_rows = 0;
         for row in 0..3 {
-            let glyphs = collect_row_glyphs(
-                &mut fonts,
-                snap,
-                &snap.rows[row as usize],
-                row,
-                3,
-                None,
-                false,
-                false,
-            );
+            let glyphs =
+                collect_row_glyphs(&mut fonts, snap, &snap.rows[row as usize], 3, false, false);
             let [glyph] = glyphs.as_slice() else {
                 panic!("expected one scaled glyph per slice");
             };
@@ -1714,7 +1712,7 @@ mod tests {
         }
         snap.drcs_glyphs = definitions;
         let mut fonts = FontSystem::embedded(16.0, 1);
-        let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 2, None, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 2, false, false);
         assert_eq!(glyphs.len(), 2);
         let fitted = fonts.cell_height() as f32 + 0.5;
         for (glyph, full_cell) in glyphs.iter().zip([true, false]) {
@@ -1753,7 +1751,7 @@ mod tests {
         let snap = output.read();
         assert_eq!(snap.rows[0].cells[1], "B");
         let mut fonts = FontSystem::embedded(16.0, 1);
-        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 5, None, false, false);
+        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 5, false, false);
         let columns: Vec<_> = glyphs.into_iter().map(|glyph| glyph.col).collect();
         assert_eq!(columns, [0, 4]);
     }

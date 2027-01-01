@@ -146,6 +146,11 @@ pub(super) fn push_fg_quad(
         } else {
             0
         };
+    let quad_min_x = quad.positions[0][0].min(quad.positions[2][0]);
+    let quad_max_x = quad.positions[1][0].max(quad.positions[3][0]);
+    let clip_x = quad
+        .clip_x
+        .unwrap_or([quad_min_x.floor() - 1.0, quad_max_x.ceil() + 1.0]);
     let batch = fg_batch_for_page(geometry, page_index);
     batch.quads.push(FgQuad {
         top_x: [quad.positions[0][0], quad.positions[1][0]],
@@ -153,6 +158,7 @@ pub(super) fn push_fg_quad(
         y: [quad.positions[0][1], quad.positions[2][1]],
         uv: quad.samples,
         uv_bounds: quad.bounds,
+        clip_x,
         color,
         flags,
     });

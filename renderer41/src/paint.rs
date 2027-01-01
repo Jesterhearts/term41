@@ -674,6 +674,48 @@ pub fn block_cursor_columns(
     (cursor_row == row).then(|| text_columns(snap_row, cursor_col))
 }
 
+fn block_cursor_text_color(
+    snap: &TermSnapshot,
+    base_bg: Srgba<u8>,
+) -> Srgba<u8> {
+    snap.palette
+        .cursor_text
+        .map_or(base_bg, |v| rgba(v, snap.runtime_colors.cursor_text()))
+}
+
+/// Resolve the block cursor's text color on `col` when `col` paints a block
+/// cursor fill (not overridden by selection or an active search match).
+/// Keeps the cursor text color even on concealed cells so visible glyphs
+/// overhanging from adjacent cells remain legible over the cursor.
+pub(crate) fn block_cursor_cell_fg(
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    col: u32,
+    cursor_columns: &Range<u32>,
+) -> Option<Srgba<u8>> {
+    if !cursor_columns.contains(&col) {
+        return None;
+    }
+    let index = col as usize;
+    if snap_row.active_match.get(index).copied().unwrap_or(false)
+        || snap_row.selected.get(index).copied().unwrap_or(false)
+    {
+        return None;
+    }
+    if let Some(cursor_text) = snap.palette.cursor_text {
+        return Some(rgba(cursor_text, snap.runtime_colors.cursor_text()));
+    }
+    let (_, base_bg, _) = resolve_dec_color_cell(
+        snap,
+        &snap_row.fg[index],
+        &snap_row.bg[index],
+        snap_row.fg_source[index],
+        snap_row.bg_source[index],
+        snap_row.attrs[index],
+    );
+    Some(base_bg)
+}
+
 pub fn resolve_painted_row_cell(
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,
@@ -723,7 +765,7 @@ pub fn resolve_painted_row_cell(
             .map_or(base_fg, |v| rgba(v, c.selection_bg()));
         (fg, Some(background(snap, bg)))
     } else if block_cursor_here {
-        let fg = p.cursor_text.map_or(base_bg, |v| rgba(v, c.cursor_text()));
+        let fg = block_cursor_text_color(snap, base_bg);
         let bg = p.cursor.map(|v| rgba(v, c.cursor())).or_else(|| {
             if cell_attrs.contains(CellAttrs::HIDDEN) {
                 default_cursor_color(snap, snap_row, col as usize)
@@ -1226,8 +1268,7 @@ mod tests {
         }
 
         let mut fonts = font41::FontSystem::embedded(16.0, 1);
-        let glyphs =
-            crate::text::collect_row_glyphs(&mut fonts, snap, row, 0, 3, snap.cursor, false, false);
+        let glyphs = crate::text::collect_row_glyphs(&mut fonts, snap, row, 3, false, false);
         assert!(glyphs.is_empty());
     }
 

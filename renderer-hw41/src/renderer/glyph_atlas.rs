@@ -1094,9 +1094,7 @@ mod tests {
                 &mut fonts,
                 snap,
                 &snap.rows[row as usize],
-                row,
                 1,
-                None,
                 false,
                 false,
             )

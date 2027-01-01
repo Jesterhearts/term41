@@ -287,17 +287,8 @@ mod tests {
             let row = Arc::make_mut(&mut snap.rows[index]);
             row.cells[0] = "H".into();
             row.line_attr = line_attr;
-            let glyph = collect_row_glyphs(
-                &mut fonts,
-                &snap,
-                &snap.rows[index],
-                index as u32,
-                1,
-                None,
-                false,
-                false,
-            )
-            .remove(0);
+            let glyph =
+                collect_row_glyphs(&mut fonts, &snap, &snap.rows[index], 1, false, false).remove(0);
             assert_eq!(glyph.raster_scale(), [2.0; 2]);
             rasters.push(cache.get_or_rasterize(&fonts, glyph.raster_request(None)));
         }
