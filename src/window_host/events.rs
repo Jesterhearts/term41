@@ -19,7 +19,7 @@ pub(crate) use tab_lifecycle::request_split_pane;
 pub(crate) use tab_lifecycle::select_input_pane;
 pub(crate) use tab_lifecycle::select_input_tab;
 use tab_lifecycle::set_window_focus;
-pub(super) use tab_lifecycle::sync_all_tab_visibilities;
+pub(crate) use tab_lifecycle::sync_all_tab_visibilities;
 use tab_lifecycle::sync_window_visibility;
 use winit::event::ElementState;
 use winit::event::MouseScrollDelta;

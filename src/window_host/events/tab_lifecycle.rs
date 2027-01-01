@@ -726,7 +726,7 @@ pub(super) fn sync_window_visibility(host: &mut WindowHost) {
     }
 }
 
-pub(in crate::window_host) fn sync_all_tab_visibilities(host: &mut WindowHost) {
+pub(crate) fn sync_all_tab_visibilities(host: &mut WindowHost) {
     let visible = if host.input.window_hidden {
         Vec::new()
     } else if let Some(active) = host.input.active_tab {

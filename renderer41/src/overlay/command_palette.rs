@@ -74,6 +74,26 @@ pub fn command_palette_can_accept(
         .is_some_and(|panel| panel.visible_rows > 0 && panel.text_cells > 0)
 }
 
+pub fn command_palette_row_truncated(
+    view: &CommandPaletteView,
+    cell: (f32, f32),
+    surface: (f32, f32),
+    tab_bar_h: f32,
+    row: usize,
+) -> bool {
+    let Some(label) = view.labels.get(row) else {
+        return false;
+    };
+    let Some(panel) = palette_layout(view, cell, surface, tab_bar_h) else {
+        return true;
+    };
+    let display_cols: usize = label
+        .graphemes(true)
+        .map(crate::text::reserved_columns)
+        .sum();
+    display_cols > panel.text_cells
+}
+
 fn palette_layout(
     palette_view: &CommandPaletteView,
     (cell_w, cell_h): (f32, f32),

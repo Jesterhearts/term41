@@ -19,6 +19,7 @@ use crate::app_events::WindowLifecycleEvent;
 use crate::window_host::command_palette::CommandPaletteArgument;
 use crate::window_host::command_palette::CommandPaletteInvocation;
 use crate::window_host::command_palette::open_command_palette;
+use crate::window_host::command_palette::open_command_palette_with_query;
 use crate::window_host::command_runtime::command_editor_is_open_for_tab;
 use crate::window_host::command_runtime::toggle_command_editor;
 use crate::window_host::history_actions::open_clear_all_history_confirmation;
@@ -28,6 +29,9 @@ use crate::window_host::interaction::show_toast;
 use crate::window_host::recording::toggle_output_recording;
 use crate::window_host::selection::copy_active_selection_to_clipboard;
 use crate::window_host::selection::stop_selection_drag;
+use crate::workspace::WorkspacePickerMode;
+use crate::workspace::WorkspaceRestoreTarget;
+use crate::workspace::WorkspaceSlot;
 
 pub(super) fn dispatch_action(
     host: &mut WindowHost,
@@ -117,6 +121,28 @@ fn run_action(
         Action::ApplyHistoryLimits => super::modals::review_limits(host),
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
+        Action::SaveWorkspaceLayout => {
+            host.render.event_proxy.send_lifecycle_event(
+                WindowLifecycleEvent::SaveWorkspaceLayout(WorkspaceSlot::Default),
+            );
+        }
+        Action::SaveWorkspaceLayoutAs => {
+            open_command_palette_with_query(
+                host,
+                format!("{} ", Action::SaveWorkspaceLayoutAs.palette_label()),
+            );
+        }
+        Action::RestoreWorkspaceLayout => {
+            host.render.event_proxy.send_lifecycle_event(
+                WindowLifecycleEvent::RestoreWorkspaceLayout(WorkspaceRestoreTarget::Latest),
+            );
+        }
+        Action::RestoreWorkspaceLayoutFromSlot => {
+            open_workspace_slot_picker(host, WorkspacePickerMode::Restore);
+        }
+        Action::DeleteWorkspaceLayout => {
+            open_workspace_slot_picker(host, WorkspacePickerMode::Delete);
+        }
         Action::CloseActiveTab => {
             if let Some(owner_tab) = host.session.splits.tab_id_for_pane(tab_id) {
                 super::events::request_close_tab(host, owner_tab);
@@ -233,6 +259,23 @@ fn select_adjacent_tab(
         });
     if let Some(id) = destination {
         super::events::select_input_tab(host, id);
+    }
+}
+
+fn open_workspace_slot_picker(
+    host: &mut WindowHost,
+    mode: WorkspacePickerMode,
+) {
+    match crate::workspace::load_slot_summaries() {
+        Ok(slots) if slots.is_empty() => {
+            show_toast(host, "No saved workspace layouts");
+        }
+        Ok(slots) => {
+            super::open_workspace_picker(host, mode, slots);
+        }
+        Err(error) => {
+            show_toast(host, error);
+        }
     }
 }
 
@@ -354,6 +397,26 @@ fn run_command_palette_invocation(
                     .send_lifecycle_event(WindowLifecycleEvent::OpenWindow(launch));
             } else {
                 super::events::queue_input_tab(host, launch, super::NewTabPlacement::End);
+            }
+        }
+        Some(CommandPaletteArgument::WorkspaceSlot(slot_name))
+            if matches!(
+                invocation.action,
+                Action::SaveWorkspaceLayoutAs | Action::RestoreWorkspaceLayout
+            ) =>
+        {
+            match WorkspaceSlot::parse_name(&slot_name) {
+                Ok(slot) => {
+                    let event = if invocation.action == Action::SaveWorkspaceLayoutAs {
+                        WindowLifecycleEvent::SaveWorkspaceLayout(slot)
+                    } else {
+                        WindowLifecycleEvent::RestoreWorkspaceLayout(WorkspaceRestoreTarget::Slot(
+                            slot,
+                        ))
+                    };
+                    host.render.event_proxy.send_lifecycle_event(event);
+                }
+                Err(error) => show_toast(host, error),
             }
         }
         None => run_action(host, invocation.action, tab_id),

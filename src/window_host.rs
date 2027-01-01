@@ -20,6 +20,7 @@ mod interaction;
 mod keyboard;
 mod kitty_files;
 mod lifecycle;
+pub(crate) use lifecycle::capture_workspace_tab;
 mod modals;
 mod mouse;
 mod notifications;
@@ -38,6 +39,7 @@ pub(crate) mod tab_launch;
 mod tab_preview;
 mod terminal_state;
 mod window_picker;
+mod workspace_picker;
 
 #[cfg(target_os = "linux")]
 pub(crate) const DESKTOP_APP_ID: &str = "com.jesterhearts.term41";
@@ -65,6 +67,7 @@ pub(crate) use events::initial_window_size;
 #[cfg(test)]
 pub(crate) use events::request_split_pane;
 pub(crate) use events::sizing::window_is_expanded;
+pub(crate) use events::sync_all_tab_visibilities;
 #[cfg(test)]
 use history_deletion::history_deletion_view;
 #[cfg(test)]
@@ -150,6 +153,9 @@ pub(crate) use tab_preview::tab_bar_entries;
 use window_picker::handle_window_picker_key;
 use window_picker::handle_window_picker_mouse;
 pub(crate) use window_picker::open_window_picker;
+use workspace_picker::handle_workspace_picker_key;
+use workspace_picker::handle_workspace_picker_mouse;
+pub(crate) use workspace_picker::open_workspace_picker;
 
 #[cfg(all(test, unix))]
 mod session_tests;

@@ -686,6 +686,49 @@ impl TabMoveState {
             })
             .collect()
     }
+
+    /// Snapshot tabs currently detached from their source window while a new
+    /// transfer window is preparing, ordered in reverse detachment order so
+    /// re-inserting adjacent tabs finds each earlier tab's `before` anchor.
+    pub(super) fn capture_preparing_tabs(
+        &self
+    ) -> Vec<(
+        WindowAddress,
+        TabId,
+        TabRestore,
+        crate::workspace::CapturedTab,
+    )> {
+        let mut preparing: Vec<_> = self
+            .pending_moves
+            .iter()
+            .filter_map(|(&tab_id, pending)| {
+                let preparation = pending.preparation()?;
+                let tab = crate::window_host::capture_workspace_tab(
+                    &preparation.group.split_tab,
+                    |view_id| {
+                        preparation
+                            .group
+                            .panes
+                            .iter()
+                            .find(|pane| pane.id == view_id)
+                    },
+                    None,
+                );
+                Some((
+                    preparation.request,
+                    preparation.origin.source,
+                    tab_id,
+                    preparation.origin.restore,
+                    tab,
+                ))
+            })
+            .collect();
+        preparing.sort_by_key(|(request, _, _, _, _)| std::cmp::Reverse(*request));
+        preparing
+            .into_iter()
+            .map(|(_, source, tab_id, restore, tab)| (source, tab_id, restore, tab))
+            .collect()
+    }
 }
 
 fn can_present_moved_tab(group: &TabGroup) -> bool {

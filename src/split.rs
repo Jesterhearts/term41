@@ -59,6 +59,19 @@ enum SplitNode {
     },
 }
 
+/// Public structural representation of a [`SplitTree`] for persistence and
+/// reconstruction without exposing internal node IDs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SplitTreeNode<T> {
+    Leaf(T),
+    Branch {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<SplitTreeNode<T>>,
+        second: Box<SplitTreeNode<T>>,
+    },
+}
+
 /// Result of attempting to remove a view from a [`SplitTree`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseViewOutcome {
@@ -96,6 +109,39 @@ impl SplitTree {
             zoomed: false,
             next_node_id: 1,
         }
+    }
+
+    /// Reconstruct a [`SplitTree`] from a public [`SplitTreeNode`] tree while
+    /// enforcing all tree invariants (unique leaf IDs, valid focus, clamped
+    /// finite branch ratios, sequential branch node IDs, and zoom cleared on a
+    /// single-pane tree).
+    pub fn from_nodes(
+        root: SplitTreeNode<ViewId>,
+        focused: ViewId,
+        zoomed: bool,
+    ) -> Option<Self> {
+        let mut next_node_id = 1u64;
+        let mut seen = std::collections::HashSet::new();
+        let root = SplitNode::from_public_node(root, &mut next_node_id, &mut seen)?;
+        if !seen.contains(&focused) {
+            return None;
+        }
+        let is_split = matches!(root, SplitNode::Branch { .. });
+        Some(Self {
+            root,
+            focused,
+            zoomed: zoomed && is_split,
+            next_node_id,
+        })
+    }
+
+    /// Export the split tree structure, mapping each leaf [`ViewId`] in
+    /// deterministic left-to-right, top-to-bottom order.
+    pub fn map_nodes<T>(
+        &self,
+        mut map_leaf: impl FnMut(ViewId) -> T,
+    ) -> SplitTreeNode<T> {
+        self.root.map_nodes(&mut map_leaf)
     }
 
     pub fn focused(&self) -> ViewId {
@@ -291,6 +337,55 @@ impl SplitTree {
 }
 
 impl SplitNode {
+    fn from_public_node(
+        node: SplitTreeNode<ViewId>,
+        next_node_id: &mut u64,
+        seen: &mut std::collections::HashSet<ViewId>,
+    ) -> Option<Self> {
+        match node {
+            SplitTreeNode::Leaf(id) => seen.insert(id).then_some(Self::Leaf(id)),
+            SplitTreeNode::Branch {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let id = SplitNodeId(*next_node_id);
+                *next_node_id = next_node_id.wrapping_add(1);
+                let first = Self::from_public_node(*first, next_node_id, seen)?;
+                let second = Self::from_public_node(*second, next_node_id, seen)?;
+                Some(Self::Branch {
+                    id,
+                    axis,
+                    ratio: clamp_ratio(ratio),
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
+            }
+        }
+    }
+
+    fn map_nodes<T>(
+        &self,
+        map_leaf: &mut impl FnMut(ViewId) -> T,
+    ) -> SplitTreeNode<T> {
+        match self {
+            Self::Leaf(id) => SplitTreeNode::Leaf(map_leaf(*id)),
+            Self::Branch {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => SplitTreeNode::Branch {
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(first.map_nodes(map_leaf)),
+                second: Box::new(second.map_nodes(map_leaf)),
+            },
+        }
+    }
+
     fn leaf_count(&self) -> usize {
         match self {
             Self::Leaf(_) => 1,
@@ -1160,5 +1255,49 @@ mod tests {
             let layout = layout_split_tree(&tree, area, CONSTRAINTS);
             assert_eq!(layout.panes.len(), 3);
         }
+    }
+
+    #[test]
+    fn map_and_reconstruct_preserve_structure_ratios_focus_and_zoom() {
+        let mut tree = SplitTree::single(ViewId(1));
+        assert!(tree.split_focused(SplitAxis::Horizontal, ViewId(2)));
+        assert!(tree.split_focused(SplitAxis::Vertical, ViewId(3)));
+        assert!(tree.resize_pane(ViewId(1), ResizeDirection::Right, 0.15));
+        assert!(tree.focus(ViewId(2)));
+        assert!(tree.toggle_zoom());
+
+        let exported = tree.map_nodes(|id| ViewId(id.0 + 10));
+        let rebuilt = SplitTree::from_nodes(exported.clone(), ViewId(12), true).unwrap();
+        assert_eq!(rebuilt.views(), vec![ViewId(11), ViewId(12), ViewId(13)]);
+        assert_eq!(rebuilt.focused(), ViewId(12));
+        assert!(rebuilt.is_zoomed());
+        assert_eq!(rebuilt.map_nodes(|id| id), exported);
+
+        // Duplicate leaf IDs or missing focus are rejected.
+        let dup = SplitTreeNode::Branch {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(SplitTreeNode::Leaf(ViewId(1))),
+            second: Box::new(SplitTreeNode::Leaf(ViewId(1))),
+        };
+        assert!(SplitTree::from_nodes(dup, ViewId(1), false).is_none());
+        assert!(SplitTree::from_nodes(exported, ViewId(99), false).is_none());
+
+        // Single-leaf tree clears zoom and out-of-range/NaN ratios clamp
+        // safely.
+        let single =
+            SplitTree::from_nodes(SplitTreeNode::Leaf(ViewId(7)), ViewId(7), true).unwrap();
+        assert!(!single.is_zoomed());
+        let extreme = SplitTreeNode::Branch {
+            axis: SplitAxis::Vertical,
+            ratio: f32::NAN,
+            first: Box::new(SplitTreeNode::Leaf(ViewId(1))),
+            second: Box::new(SplitTreeNode::Leaf(ViewId(2))),
+        };
+        let clamped = SplitTree::from_nodes(extreme, ViewId(1), false).unwrap();
+        let SplitTreeNode::Branch { ratio, .. } = clamped.map_nodes(|id| id) else {
+            panic!("expected branch");
+        };
+        assert_eq!(ratio, 0.5);
     }
 }

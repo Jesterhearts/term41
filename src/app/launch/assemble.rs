@@ -10,6 +10,8 @@ use super::pending::PendingSurface;
 use super::pending::StartupX11Watch;
 use super::startup_input::StartupInput;
 use crate::app_events::SpawnedSession;
+use crate::app_events::SpawnedWindowContent;
+use crate::app_events::SpawnedWorkspace;
 use crate::app_events::WindowProxy;
 use crate::app_events::WindowSetup;
 use crate::history_runtime::SharedHistoryWriter;
@@ -36,12 +38,24 @@ fn reconcile_open_window_config(
         prepared.reconcile_window_config(snapshot.settings.clone(), surface.window.scale_factor());
     surface.size.can_fit_fonts &= !fonts_changed;
     surface.reconcile_wallpaper(&prepared.config);
-    if let Some(session) = &spawned.session {
-        crate::renderer::grid::apply_tab_settings(
-            &session.pane,
-            &prepared.config,
-            snapshot.allows_scrollback_trim(),
-        );
+    match &spawned.content {
+        SpawnedWindowContent::None => {}
+        SpawnedWindowContent::Single(session) => {
+            crate::renderer::grid::apply_tab_settings(
+                &session.pane,
+                &prepared.config,
+                snapshot.allows_scrollback_trim(),
+            );
+        }
+        SpawnedWindowContent::Workspace(workspace) => {
+            for session in &workspace.sessions {
+                crate::renderer::grid::apply_tab_settings(
+                    &session.pane,
+                    &prepared.config,
+                    snapshot.allows_scrollback_trim(),
+                );
+            }
+        }
     }
     if let Some(presenter) = &mut surface.presenter {
         presenter
@@ -84,8 +98,8 @@ pub(in crate::app) fn assemble_window(
         #[cfg(target_os = "linux")]
         x11_watch,
     } = surface;
-    let SpawnedSession { prepared, session } = spawned;
-    let child_started = session.is_some();
+    let SpawnedSession { prepared, content } = spawned;
+    let child_started = !matches!(content, SpawnedWindowContent::None);
     let background = wallpaper.into_background();
     let initial_size = (child_started && size.can_fit_fonts).then_some(size.current.into());
     let WindowSetup {
@@ -103,33 +117,64 @@ pub(in crate::app) fn assemble_window(
     let host_wake = Arc::new(term41::RenderWake::with_notifier(Arc::new(move || {
         wake_proxy.send_event(WindowMessage::HostWake);
     })));
-    let active_tab = session.as_ref().map(|session| session.pane.id);
-    let mut splits = crate::split_state::TabSplits::default();
-    let (endpoints, start_terminal) = match session {
-        Some(session) => {
-            // Re-route the session's wake handle to this window's coalesced UI
-            // wake before starting the terminal worker, carrying forward any
-            // child exit that fired during window setup.
-            let had_wake = {
-                let mut view = session.pane.route.view.lock();
-                let had = view.host_wake.take_redraw()
-                    || session.pane.route.exited.load(Ordering::Acquire);
-                *view = SessionView {
-                    host_wake: host_wake.clone(),
-                    gpu_wake: None,
-                };
-                had
+    let reroute_wake = |pane: &crate::window_host::PaneSession| {
+        let had_wake = {
+            let mut view = pane.route.view.lock();
+            let had = view.host_wake.take_redraw() || pane.route.exited.load(Ordering::Acquire);
+            *view = SessionView {
+                host_wake: host_wake.clone(),
+                gpu_wake: None,
             };
-            if had_wake {
-                host_wake.notify();
-            }
+            had
+        };
+        if had_wake {
+            host_wake.notify();
+        }
+    };
+    let (splits, active_tab_id, active_tab, endpoints, start_terminals) = match content {
+        SpawnedWindowContent::Single(session) => {
+            let session = *session;
+            reroute_wake(&session.pane);
+            let mut splits = crate::split_state::TabSplits::default();
             splits.add_single_tab(tab_id, view_id, None);
+            let pane_id = session.pane.id;
             (
+                splits,
+                view_id,
+                Some(pane_id),
                 HashMap::from([(view_id, session.pane)]),
-                Some(session.start_terminal),
+                vec![(pane_id, session.start_terminal)],
             )
         }
-        None => (HashMap::new(), None),
+        SpawnedWindowContent::Workspace(workspace) => {
+            let SpawnedWorkspace {
+                splits,
+                active_pane,
+                sessions,
+            } = *workspace;
+            let mut endpoints = HashMap::with_capacity(sessions.len());
+            let mut start_terminals = Vec::with_capacity(sessions.len());
+            for session in sessions {
+                reroute_wake(&session.pane);
+                let pane_id = session.pane.id;
+                endpoints.insert(pane_id, session.pane);
+                start_terminals.push((pane_id, session.start_terminal));
+            }
+            (
+                splits,
+                active_pane,
+                Some(active_pane),
+                endpoints,
+                start_terminals,
+            )
+        }
+        SpawnedWindowContent::None => (
+            crate::split_state::TabSplits::default(),
+            view_id,
+            None,
+            HashMap::new(),
+            Vec::new(),
+        ),
     };
 
     let input_state = Arc::new(Mutex::new(SharedPresentation {
@@ -155,7 +200,7 @@ pub(in crate::app) fn assemble_window(
         },
         session: WindowSessionInit {
             splits,
-            active_tab_id: view_id,
+            active_tab_id,
             config: Arc::unwrap_or_clone(config),
             render_settings,
             font_system,
@@ -185,12 +230,35 @@ pub(in crate::app) fn assemble_window(
             test_cell_metrics: None,
         },
     });
+    for tab_id in host.session.splits.tab_ids() {
+        host.sync_tab_host_resize_permissions(tab_id);
+    }
     host.update_monitor_size(true);
     host.reconcile_active_tab_grid();
-    if let Some(start_terminal) = start_terminal {
-        start_terminal
-            .start()
-            .map_err(|error| LaunchFailure::PossiblyStarted(error.to_string()))?;
+    host.update_unfitted_tab_cell_dimensions();
+    crate::window_host::sync_all_tab_visibilities(&mut host);
+    let expected_panes = start_terminals.len();
+    let mut started_panes = 0usize;
+    let mut last_start_error = None;
+    for (pane_id, start_terminal) in start_terminals {
+        match start_terminal.start() {
+            Ok(()) => started_panes += 1,
+            Err(error) => {
+                if expected_panes > 1 {
+                    tracing::warn!(
+                        "Could not start restored terminal pane {}: {error}",
+                        pane_id.0
+                    );
+                    host.close_pane_id(pane_id);
+                }
+                last_start_error = Some(error);
+            }
+        }
+    }
+    if expected_panes > 0 && started_panes == 0 {
+        let error = last_start_error
+            .map_or_else(|| "could not start terminal".into(), |err| err.to_string());
+        return Err(LaunchFailure::PossiblyStarted(error));
     }
     host.sync_active_script_and_title();
     if crate::window_host::present_startup_frame(&mut host, &window) {

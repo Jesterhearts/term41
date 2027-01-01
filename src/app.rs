@@ -58,6 +58,7 @@ mod wayland_registry;
 #[cfg(target_os = "linux")]
 mod wayland_tab_drag;
 mod window_table;
+mod workspace;
 
 use launch::LaunchNotice;
 use launch::LaunchState;
@@ -130,6 +131,7 @@ impl CapturedWindowEvent {
 
 pub(crate) struct InitialLaunch {
     pub(crate) cwd: Option<PathBuf>,
+    pub(crate) explicit_directory: bool,
     pub(crate) command: Option<LaunchCommand>,
     pub(crate) environment: Option<Vec<(OsString, OsString)>>,
     pub(crate) umask: Option<u16>,
@@ -154,6 +156,7 @@ const ALLOCATOR_RECLAIM_DELAY: Duration = Duration::from_secs(1);
 
 struct AppHost {
     launch: LaunchState,
+    workspace_restore: workspace::WorkspaceRestoreState,
     window_table: WindowTable,
     backdrop: BackdropHost,
     moves: TabMoveState,
@@ -228,6 +231,7 @@ impl AppHost {
     ) -> Self {
         Self {
             launch: LaunchState::new(initial_launch),
+            workspace_restore: workspace::WorkspaceRestoreState::default(),
             window_table: WindowTable::default(),
             backdrop: BackdropHost::default(),
             moves: TabMoveState::default(),
@@ -387,6 +391,7 @@ impl AppHost {
         #[cfg(not(feature = "hardware-accelerated"))]
         let gpu_running = false;
         self.launch.initial_launch.is_none()
+            && !self.workspace_restore.has_pending()
             && self.window_table.windows.is_empty()
             && !gpu_running
             && self.launch.pending_windows.is_empty()
@@ -504,6 +509,15 @@ impl AppHost {
             (PickTabDestination(tab), Some(_)) => {
                 self.window_table.pick_tab_destination(address, tab)
             }
+            (SaveWorkspaceLayout(slot), Some(_)) => {
+                self.request_save_workspace(address, slot);
+            }
+            (RestoreWorkspaceLayout(target), Some(_)) => {
+                self.request_restore_workspace(address, target);
+            }
+            (DeleteWorkspaceLayout(slot, expected_revision), Some(_)) => {
+                self.request_delete_workspace(address, slot, expected_revision);
+            }
             (_, None) => {}
         }
     }
@@ -540,7 +554,9 @@ impl AppHost {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) {
-        if let Some(launch) = self.launch.initial_launch.take() {
+        if let Some(launch) = self.launch.initial_launch.take()
+            && let Err(launch) = self.try_start_restored_workspace(event_loop, launch)
+        {
             let prepared = launch::prepare_initial_window(launch, self.proxy.clone());
             self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
@@ -640,11 +656,22 @@ impl AppHost {
                 match spawned.and_then(|spawned| {
                     self.open_prepared_window(event_loop, surface, address, *spawned)
                 }) {
-                    Ok(address) => self.launch.record_pending_presentation(address, requester),
-                    Err(failure) => self.apply_launch_notice(Some(launch::finish_window_launch(
-                        requester.as_ref(),
-                        failure,
-                    ))),
+                    Ok(address) => {
+                        let workspace_restore_id = match requester {
+                            Some(WindowRequester::Workspace { restore_id, .. }) => Some(restore_id),
+                            _ => None,
+                        };
+                        self.launch.record_pending_presentation(address, requester);
+                        if let Some(restore_id) = workspace_restore_id {
+                            self.handle_workspace_window_settled(restore_id);
+                        }
+                    }
+                    Err(failure) => {
+                        self.apply_launch_notice(Some(launch::finish_window_launch(
+                            requester.as_ref(),
+                            failure,
+                        )));
+                    }
                 }
             }
             Ok(None) => {}
@@ -700,6 +727,7 @@ impl AppHost {
     }
 
     fn cancel_pending_windows_for_quit(&mut self) {
+        self.workspace_restore.cancel_for_quit();
         for notice in self
             .launch
             .cancel_pending_windows_for_quit(self.server.as_ref())
@@ -724,6 +752,16 @@ impl AppHost {
             Some(LaunchNotice::Initial(failure)) => {
                 launch::report_initial_launch_failure(io::stderr(), failure);
                 self.exit_status = ExitCode::FAILURE;
+            }
+            Some(LaunchNotice::WorkspaceCanceled { restore_id }) => {
+                self.handle_workspace_window_canceled(restore_id);
+            }
+            Some(LaunchNotice::WorkspaceFailed {
+                restore_id,
+                failure,
+            }) => {
+                warn!("Could not open restored workspace window: {failure}");
+                self.handle_workspace_window_failed(restore_id, failure);
             }
             None => {}
         }
@@ -1360,6 +1398,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
             AppEvent::LogToast => {
                 self.show_pending_toast();
             }
+            AppEvent::WorkspaceSaved(requester, result) => {
+                self.handle_workspace_saved(requester, result);
+            }
+            AppEvent::WorkspaceDeleted(requester, result) => {
+                self.handle_workspace_deleted(requester, result);
+            }
         }
     }
 
@@ -1411,6 +1455,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         self.launch
             .watch_painted_x11_windows(&mut self.x11.lock_keys);
         self.advance_pending_window_launches(now);
+        self.advance_workspace_restore(event_loop);
         self.moves
             .expire_move_preparations(&mut self.window_table, now);
         self.recover_unpresented_moves();
@@ -1435,7 +1480,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
             quit::ShutdownWork {
                 recordings: crate::output_recording::recordings_in_progress(),
                 downloads: crate::window_host::downloads_in_progress()
-                    || crate::renderer::pasted_background::wallpaper_io_in_progress(),
+                    || crate::renderer::pasted_background::wallpaper_io_in_progress()
+                    || crate::workspace::workspace_io_in_progress(),
                 children: self.launch.local_session_workers.has_active()
                     || self.launch.forwarded_session_workers.has_active()
                     || crate::window_host::tab_launch::tab_launch_cleanup_pending()

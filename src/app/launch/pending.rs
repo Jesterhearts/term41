@@ -37,6 +37,8 @@ use super::startup_input::StartupInput;
 use crate::app_events::AppEvent;
 use crate::app_events::PreparedWindow;
 use crate::app_events::SpawnedSession;
+use crate::app_events::SpawnedWindowContent;
+use crate::app_events::SpawnedWorkspace;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowEventSender;
 use crate::app_events::WindowPosition;
@@ -267,15 +269,28 @@ pub(in crate::app) struct SessionSetup {
 }
 
 impl SessionSetup {
+    #[cfg(test)]
     pub(super) fn new(
         address: WindowAddress,
         launch: Option<LaunchId>,
         now: Instant,
     ) -> Self {
+        Self::new_for_panes(address, launch, 1, now)
+    }
+
+    pub(super) fn new_for_panes(
+        address: WindowAddress,
+        launch: Option<LaunchId>,
+        pane_count: usize,
+        now: Instant,
+    ) -> Self {
+        let extra = std::time::Duration::from_secs(
+            pane_count.saturating_sub(1).saturating_mul(2).min(50) as u64,
+        );
         Self {
             address,
             start: SessionSpawnGuard::new(
-                launch.map_or(now + LOCAL_SESSION_SETUP_TIMEOUT, |id| id.deadline),
+                launch.map_or(now + LOCAL_SESSION_SETUP_TIMEOUT + extra, |id| id.deadline),
             ),
         }
     }
@@ -431,32 +446,202 @@ fn session_request(
     }
 }
 
-pub(super) fn spawn_prepared_session(
+pub(in crate::app) fn spawn_prepared_session(
     prepared: PreparedWindow,
+    surface_size: winit::dpi::PhysicalSize<u32>,
     grid: (u32, u32),
     events: WindowEventSender,
     spawn: &session::SessionSpawn,
     deadline: Instant,
 ) -> io::Result<SpawnedSession> {
-    let command = match prepared.start {
-        WindowStart::Shell => None,
-        WindowStart::Command(command) => Some(command),
+    match prepared.start {
+        WindowStart::Shell => {
+            let mut prepared = prepared.window;
+            session::reconcile_shared_pty_launch_config(&mut prepared.config);
+            let session = session::spawn_session_before(
+                session_request(&prepared, grid, None),
+                &prepared.config,
+                &prepared.font_system,
+                prepared.render_thread_handle.clone(),
+                events,
+                spawn,
+                deadline,
+            )?;
+            Ok(SpawnedSession {
+                prepared,
+                content: SpawnedWindowContent::Single(Box::new(session)),
+            })
+        }
+        WindowStart::Command(command) => {
+            let mut prepared = prepared.window;
+            session::reconcile_shared_pty_launch_config(&mut prepared.config);
+            let session = session::spawn_session_before(
+                session_request(&prepared, grid, Some(command)),
+                &prepared.config,
+                &prepared.font_system,
+                prepared.render_thread_handle.clone(),
+                events,
+                spawn,
+                deadline,
+            )?;
+            Ok(SpawnedSession {
+                prepared,
+                content: SpawnedWindowContent::Single(Box::new(session)),
+            })
+        }
+        WindowStart::Workspace(plan) => spawn_workspace_sessions(
+            prepared.window,
+            *plan,
+            surface_size,
+            grid,
+            events,
+            spawn,
+            deadline,
+        ),
         WindowStart::Transfer { .. } => unreachable!("tab transfers already have a PTY"),
-    };
-    let mut prepared = prepared.window;
+    }
+}
+
+fn spawn_workspace_sessions(
+    mut prepared: WindowSetup,
+    mut plan: crate::workspace::WorkspaceWindowPlan,
+    surface_size: winit::dpi::PhysicalSize<u32>,
+    fallback_grid: (u32, u32),
+    events: WindowEventSender,
+    spawn: &session::SessionSpawn,
+    deadline: Instant,
+) -> io::Result<SpawnedSession> {
+    // Reconcile PTY launch config once for the whole restored window so all
+    // panes in a restore launch consistently as if restored together; mid-
+    // restore config edits are intentionally ignored until subsequent updates.
     session::reconcile_shared_pty_launch_config(&mut prepared.config);
-    let session = session::spawn_session_before(
-        session_request(&prepared, grid, command),
-        &prepared.config,
-        &prepared.font_system,
-        prepared.render_thread_handle.clone(),
-        events,
-        spawn,
-        deadline,
-    )?;
+    let cell_width = prepared.font_system.cell_width();
+    let cell_height = prepared.font_system.cell_height();
+    let gutter_width = if prepared.config.gutter {
+        renderer41::compute_gutter_width(cell_width)
+    } else {
+        0
+    };
+    let tab_bar_h = renderer41::layout::tab_bar_height(cell_height);
+    let content_rect = view41::ViewRect::new(
+        0,
+        tab_bar_h,
+        surface_size.width,
+        surface_size.height.saturating_sub(tab_bar_h),
+    );
+    let constraints = crate::split_state::layout_constraints(
+        cell_width,
+        cell_height,
+        gutter_width,
+        prepared.config.panes.divider_width,
+    );
+    let mut pane_grids = std::collections::HashMap::with_capacity(plan.panes.len());
+    if content_rect.width > 0 && content_rect.height > 0 {
+        for tab in plan.splits.tabs() {
+            let unzoomed =
+                term41::split::layout_split_tree_unzoomed(&tab.tree, content_rect, constraints);
+            for slot in unzoomed.panes {
+                let rect = if tab.tree.is_zoomed() && slot.view_id == tab.focused_pane() {
+                    content_rect
+                } else {
+                    slot.rect
+                };
+                let dims = view41::view_grid_dimensions(
+                    &prepared.font_system,
+                    prepared.config.gutter,
+                    (rect.width, rect.height),
+                );
+                pane_grids.insert(slot.view_id, dims);
+            }
+        }
+    }
+    let mut fallback_cwd: Option<Option<std::path::PathBuf>> = None;
+    let mut resolve_fallback_cwd = || -> Option<std::path::PathBuf> {
+        fallback_cwd
+            .get_or_insert_with(|| {
+                prepared
+                    .cwd
+                    .clone()
+                    .filter(|dir| session::usable_launch_directory(dir))
+                    .or_else(|| {
+                        dirs::home_dir().filter(|dir| session::usable_launch_directory(dir))
+                    })
+            })
+            .clone()
+    };
+
+    let mut sessions = Vec::with_capacity(plan.panes.len());
+    let mut last_error = None;
+    for (view_id, saved_cwd) in plan.panes {
+        spawn.check_running(deadline)?;
+        let cwd = match saved_cwd {
+            Some(dir) if session::usable_launch_directory(&dir) => Some(dir),
+            Some(dir) => {
+                tracing::warn!(
+                    "Saved workspace directory {} is unavailable; falling back to default",
+                    dir.display()
+                );
+                resolve_fallback_cwd()
+            }
+            None => resolve_fallback_cwd(),
+        };
+        let (cols, rows) = pane_grids.get(&view_id).copied().unwrap_or(fallback_grid);
+        let request = session::SessionRequest {
+            id: view_id,
+            cols,
+            rows,
+            cwd,
+            command: None,
+            environment: prepared.environment.clone(),
+            umask: prepared.umask,
+            window_sync_epoch: None,
+        };
+        match session::spawn_session_before(
+            request,
+            &prepared.config,
+            &prepared.font_system,
+            prepared.render_thread_handle.clone(),
+            events.clone(),
+            spawn,
+            deadline,
+        ) {
+            Ok(session) => sessions.push(session),
+            Err(error) => {
+                tracing::warn!("Could not restore pane {}: {error}", view_id.0);
+                let removal = plan.splits.remove_pane(view_id);
+                if plan.active_pane == view_id {
+                    plan.active_pane = match removal {
+                        crate::split_state::PaneRemoval::RemovedFromSplit { new_focus, .. } => {
+                            new_focus
+                        }
+                        crate::split_state::PaneRemoval::RemovedTab { tab_index, .. } => {
+                            let tabs = plan.splits.tabs();
+                            tabs.get(tab_index.min(tabs.len().saturating_sub(1)))
+                                .map_or(view_id, crate::split_state::SplitTab::focused_pane)
+                        }
+                        crate::split_state::PaneRemoval::NotFound => view_id,
+                    };
+                }
+                last_error = Some(error);
+            }
+        }
+    }
+    if sessions.is_empty() {
+        return Err(last_error
+            .unwrap_or_else(|| io::Error::other("could not start any restored terminal pane")));
+    }
+    if !plan.splits.contains_pane(plan.active_pane)
+        && let Some(first) = plan.splits.tabs().first()
+    {
+        plan.active_pane = first.focused_pane();
+    }
     Ok(SpawnedSession {
         prepared,
-        session: Some(session),
+        content: SpawnedWindowContent::Workspace(Box::new(SpawnedWorkspace {
+            splits: plan.splits,
+            active_pane: plan.active_pane,
+            sessions,
+        })),
     })
 }
 
@@ -492,6 +677,7 @@ pub(super) fn start_session_worker(
 pub(super) struct SettledWindow {
     pub(super) address: WindowAddress,
     pub(super) prepared: PreparedWindow,
+    pub(super) surface_size: winit::dpi::PhysicalSize<u32>,
     pub(super) grid: (u32, u32),
 }
 
@@ -563,6 +749,7 @@ pub(super) fn start_shell_worker(
         let SettledWindow {
             address,
             prepared,
+            surface_size,
             grid,
         } = window;
         if let Some(Err(error)) = provisional {
@@ -573,15 +760,22 @@ pub(super) fn start_shell_worker(
         }
         let result = run_guarded_spawn(&spawn, deadline, || {
             let Some(Ok(mut session)) = provisional else {
-                return spawn_prepared_session(prepared, grid, events.clone(), &spawn, deadline)
-                    .map(Box::new)
-                    .map_err(LaunchFailure::from_pty_error);
+                return spawn_prepared_session(
+                    prepared,
+                    surface_size,
+                    grid,
+                    events.clone(),
+                    &spawn,
+                    deadline,
+                )
+                .map(Box::new)
+                .map_err(LaunchFailure::from_pty_error);
             };
             let prepared = prepared.window;
             session.resize_before_start(grid.0, grid.1, &prepared.font_system);
             Ok(Box::new(SpawnedSession {
                 prepared,
-                session: Some(session),
+                content: SpawnedWindowContent::Single(Box::new(session)),
             }))
         });
         if let Some(result) = result {
@@ -596,6 +790,13 @@ pub(in crate::app) enum LaunchNotice {
     Broker(LaunchId, LaunchReply),
     Local(WindowAddress, String),
     Initial(LaunchFailure),
+    WorkspaceCanceled {
+        restore_id: u64,
+    },
+    WorkspaceFailed {
+        restore_id: u64,
+        failure: LaunchFailure,
+    },
 }
 
 pub(in crate::app) fn finish_window_launch(
@@ -619,6 +820,10 @@ pub(in crate::app) fn finish_window_launch(
             };
             LaunchNotice::Local(proxy.address(), message)
         }
+        Some(WindowRequester::Workspace { restore_id, .. }) => LaunchNotice::WorkspaceFailed {
+            restore_id: *restore_id,
+            failure,
+        },
         None => LaunchNotice::Initial(failure),
     }
 }
@@ -830,7 +1035,7 @@ impl LaunchState {
         mut prepared: PreparedWindow,
         requester: Option<WindowRequester>,
         start_time: Instant,
-    ) -> Result<(), LaunchNotice> {
+    ) -> Result<Option<WindowId>, LaunchNotice> {
         prepared.window.reconcile_config(config41::config());
         // Wayland tiling can change the grid after the initial buffer maps.
         // Wait for that configure before the child can read its PTY size.
@@ -839,7 +1044,7 @@ impl LaunchState {
         let start_shell_early = start_shell_early && !event_loop.is_wayland();
         let shell = if start_shell_early {
             let Some(lifetime) = self.begin_session_setup(server, requester.as_ref())? else {
-                return Ok(());
+                return Ok(None);
             };
             let deadline = requester
                 .as_ref()
@@ -870,18 +1075,19 @@ impl LaunchState {
             focus_serial,
         ) {
             Ok((surface, config)) => {
+                let id = surface.window.id();
                 self.pending_windows.insert(
-                    surface.window.id(),
+                    id,
                     PendingWindow {
                         surface,
                         requester,
                         phase: WindowLaunchPhase::Configuring(Box::new(config)),
                     },
                 );
+                Ok(Some(id))
             }
-            Err(failure) => return Err(finish_window_launch(requester.as_ref(), failure)),
+            Err(failure) => Err(finish_window_launch(requester.as_ref(), failure)),
         }
-        Ok(())
     }
 
     pub(in crate::app) fn spawn_window_session(
@@ -902,6 +1108,11 @@ impl LaunchState {
         let launch = requester.as_ref().and_then(WindowRequester::broker);
         let shell = config.shell.take();
         let (prepared, grid) = config.settle(&mut surface);
+        let surface_size = surface.size.current;
+        let pane_count = match &prepared.start {
+            WindowStart::Workspace(plan) => plan.pane_count(),
+            _ => 1,
+        };
         let (setup, spawned) = if let Some(StartingShell { start, settled }) = shell {
             // The worker's setup budget started before window creation.
             let setup = SessionSetup { address, start };
@@ -909,6 +1120,7 @@ impl LaunchState {
                 .send(SettledWindow {
                     address,
                     prepared,
+                    surface_size,
                     grid,
                 })
                 .map_err(|_| {
@@ -922,11 +1134,11 @@ impl LaunchState {
             let Some(lifetime) = self.begin_session_setup(server, requester.as_ref())? else {
                 return Ok(());
             };
-            let setup = SessionSetup::new(address, launch, Instant::now());
+            let setup = SessionSetup::new_for_panes(address, launch, pane_count, Instant::now());
             let proxy = events.clone();
             let spawned =
                 start_session_worker(&setup, events.clone(), lifetime, move |spawn, deadline| {
-                    spawn_prepared_session(prepared, grid, proxy, spawn, deadline)
+                    spawn_prepared_session(prepared, surface_size, grid, proxy, spawn, deadline)
                         .map(Box::new)
                         .map_err(LaunchFailure::from_pty_error)
                 })
@@ -999,6 +1211,11 @@ impl LaunchState {
                 setup.start.spawn.cancel(),
             ),
         };
+        if let Some(WindowRequester::Workspace { restore_id, .. }) = requester {
+            return Some(LaunchNotice::WorkspaceCanceled {
+                restore_id: *restore_id,
+            });
+        }
         (requester.is_some() || self.initial_command_requested)
             .then(|| finish_window_launch(requester, failure))
     }
@@ -1235,10 +1452,18 @@ impl LaunchState {
         address: WindowAddress,
         requester: Option<WindowRequester>,
     ) {
-        self.pending_presentations.insert(
-            address,
-            requester.map_or(PendingPresentation::Initial, PendingPresentation::Requested),
-        );
+        let presentation = match requester {
+            None
+            | Some(WindowRequester::Workspace {
+                requester: None, ..
+            }) => PendingPresentation::Initial,
+            Some(WindowRequester::Workspace {
+                requester: Some(proxy),
+                ..
+            }) => PendingPresentation::Requested(WindowRequester::Local(proxy)),
+            Some(requester) => PendingPresentation::Requested(requester),
+        };
+        self.pending_presentations.insert(address, presentation);
     }
 
     pub(in crate::app) fn window_presented(
@@ -1277,7 +1502,7 @@ pub(in crate::app) fn settle_transfer_window(
     };
     let spawned = SpawnedSession {
         prepared: prepared.window,
-        session: None,
+        content: SpawnedWindowContent::None,
     };
     Ok((surface, spawned))
 }

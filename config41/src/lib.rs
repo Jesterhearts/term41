@@ -74,6 +74,8 @@ pub use runtime::profile_dir;
 pub use runtime::recordings_dir_path;
 #[cfg(feature = "file-config")]
 pub use runtime::scripts_dir_path;
+#[cfg(feature = "file-config")]
+pub use runtime::workspaces_file_path;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
 pub use security::PermissionPolicy;
@@ -201,7 +203,7 @@ pub enum BellMode {
 }
 
 /// Requested size of a new window in terminal cells.
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(try_from = "String")]
 pub struct WindowDimensions {
     columns: u32,
@@ -218,6 +220,31 @@ impl Default for WindowDimensions {
 }
 
 impl WindowDimensions {
+    /// Maximum supported extent in terminal cells for either columns or rows.
+    pub const MAX_EXTENT: u32 = 512;
+
+    /// Construct validated window dimensions within the supported `1..=512`
+    /// range for both columns and rows.
+    pub fn new(
+        columns: u32,
+        rows: u32,
+    ) -> Option<Self> {
+        ((1..=Self::MAX_EXTENT).contains(&columns) && (1..=Self::MAX_EXTENT).contains(&rows))
+            .then_some(Self { columns, rows })
+    }
+
+    /// Construct window dimensions by clamping positive column and row counts
+    /// to `1..=512`. Returns `None` if either dimension is zero.
+    pub fn clamped(
+        columns: u32,
+        rows: u32,
+    ) -> Option<Self> {
+        (columns > 0 && rows > 0).then_some(Self {
+            columns: columns.min(Self::MAX_EXTENT),
+            rows: rows.min(Self::MAX_EXTENT),
+        })
+    }
+
     pub fn grid(self) -> (u32, u32) {
         (self.columns, self.rows)
     }
@@ -316,6 +343,8 @@ pub struct Config {
     pub log_level: log::LevelFilter,
     /// Start maximized. Keep the `fullscreen` key for compatibility.
     pub fullscreen: bool,
+    /// Restore the latest saved workspace layout on normal startup.
+    pub restore_workspace_on_startup: bool,
     pub dimensions: WindowDimensions,
     pub opacity: f32,
     pub background_blur: BackgroundBlur,
@@ -365,6 +394,7 @@ impl Default for Config {
         Self {
             log_level: log::LevelFilter::Warn,
             fullscreen: false,
+            restore_workspace_on_startup: false,
             dimensions: WindowDimensions::default(),
             opacity: 1.0,
             background_blur: BackgroundBlur::Disabled,
@@ -785,6 +815,16 @@ keybindings = [{ keys = "Ctrl+Shift+W", action = "None", note = "disable" }]
         assert_eq!(
             parse(r#"power_preference = "low-power""#).power_preference,
             PowerPreference::LowPower
+        );
+        assert!(!parse("").restore_workspace_on_startup);
+        assert!(parse("restore_workspace_on_startup = true").restore_workspace_on_startup);
+        assert!(!parse("restore_workspace_on_startup = false").restore_workspace_on_startup);
+        assert!(!parse("restore_workspace_on_startup = 'yes'").restore_workspace_on_startup);
+        assert_eq!(WindowDimensions::new(0, 24), None);
+        assert_eq!(WindowDimensions::new(513, 24), None);
+        assert_eq!(
+            WindowDimensions::new(120, 40).map(WindowDimensions::grid),
+            Some((120, 40))
         );
     }
 

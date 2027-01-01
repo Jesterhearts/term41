@@ -44,6 +44,7 @@ impl CommandPaletteState {
 pub(crate) enum PaletteOverlay {
     Command,
     WindowPicker,
+    WorkspacePicker,
 }
 
 impl PaletteOverlay {
@@ -51,6 +52,7 @@ impl PaletteOverlay {
         match self {
             Self::Command => super::ModalInput::CommandPalette,
             Self::WindowPicker => super::ModalInput::WindowPicker,
+            Self::WorkspacePicker => super::ModalInput::WorkspacePicker,
         }
     }
 }
@@ -119,8 +121,10 @@ pub(super) fn palette_click(
                 geometry,
             })
         });
-        if overlay == PaletteOverlay::WindowPicker
-            && row.is_none()
+        if matches!(
+            overlay,
+            PaletteOverlay::WindowPicker | PaletteOverlay::WorkspacePicker
+        ) && row.is_none()
             && !renderer41::overlay::command_palette_contains(
                 &view,
                 geometry.cell,
@@ -146,11 +150,13 @@ pub(super) fn palette_click(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandPaletteArgumentKind {
     WorkingDirectory,
+    WorkspaceSlot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommandPaletteArgument {
     WorkingDirectory(String),
+    WorkspaceSlot(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,21 +224,43 @@ fn parse_command_palette_input(query: &str) -> CommandPaletteInput<'_> {
 }
 
 fn command_palette_items_for_action(action: Action) -> impl Iterator<Item = CommandPaletteItem> {
+    if action == Action::SaveWorkspaceLayoutAs {
+        return vec![CommandPaletteItem {
+            label: action.palette_label(),
+            action,
+            argument: Some(CommandPaletteArgumentKind::WorkspaceSlot),
+        }]
+        .into_iter();
+    }
     let primary = CommandPaletteItem {
         label: action.palette_label(),
         action,
         argument: None,
     };
-    let argument_label = match action {
-        Action::OpenWindow => Some("Open new window in dir:"),
-        Action::NewTab => Some("Open new tab in dir:"),
+    let extra = match action {
+        Action::OpenWindow => Some(CommandPaletteItem {
+            label: "Open new window in dir:",
+            action,
+            argument: Some(CommandPaletteArgumentKind::WorkingDirectory),
+        }),
+        Action::NewTab => Some(CommandPaletteItem {
+            label: "Open new tab in dir:",
+            action,
+            argument: Some(CommandPaletteArgumentKind::WorkingDirectory),
+        }),
+        Action::RestoreWorkspaceLayout => Some(CommandPaletteItem {
+            label: "Restore workspace layout:",
+            action,
+            argument: Some(CommandPaletteArgumentKind::WorkspaceSlot),
+        }),
         _ => None,
     };
-    std::iter::once(primary).chain(argument_label.map(|label| CommandPaletteItem {
-        label,
-        action,
-        argument: Some(CommandPaletteArgumentKind::WorkingDirectory),
-    }))
+    let mut items = Vec::with_capacity(1 + usize::from(extra.is_some()));
+    items.push(primary);
+    if let Some(extra) = extra {
+        items.push(extra);
+    }
+    items.into_iter()
 }
 
 fn compare_labels(
@@ -335,6 +363,15 @@ pub(crate) fn command_palette_selected_invocation(
                 argument.to_owned(),
             ))
         }
+        Some(CommandPaletteArgumentKind::WorkspaceSlot) => {
+            let Some(argument) = input.argument.map(str::trim) else {
+                return Some(CommandPaletteAccept::NeedsArgument);
+            };
+            if argument.is_empty() {
+                return Some(CommandPaletteAccept::NeedsArgument);
+            }
+            Some(CommandPaletteArgument::WorkspaceSlot(argument.to_owned()))
+        }
         None => None,
     };
     Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
@@ -345,6 +382,16 @@ pub(crate) fn command_palette_selected_invocation(
 
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
     host.modals.palette = Some(super::state::PaletteModal::Command(command_palette_view()));
+    host.sync_palette_view();
+}
+
+pub(crate) fn open_command_palette_with_query(
+    host: &mut WindowHost,
+    query: String,
+) {
+    let mut view = command_palette_view();
+    set_command_palette_query(&mut view, query);
+    host.modals.palette = Some(super::state::PaletteModal::Command(view));
     host.sync_palette_view();
 }
 
@@ -649,5 +696,60 @@ mod tests {
                 Some(work.as_path())
             );
         }
+    }
+
+    #[test]
+    fn command_palette_supports_workspace_save_and_restore_commands() {
+        let mut view = command_palette_view();
+        set_command_palette_query(&mut view, "Save workspace layout as".to_owned());
+        assert_eq!(
+            view.items.first().map(|item| item.action),
+            Some(Action::SaveWorkspaceLayoutAs)
+        );
+        assert_eq!(
+            command_palette_selected_invocation(&view),
+            Some(CommandPaletteAccept::NeedsArgument)
+        );
+
+        set_command_palette_query(&mut view, "Save workspace layout as:  work  ".to_owned());
+        assert_eq!(
+            command_palette_selected_invocation(&view),
+            Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
+                action: Action::SaveWorkspaceLayoutAs,
+                argument: Some(CommandPaletteArgument::WorkspaceSlot("work".to_owned())),
+            }))
+        );
+
+        set_command_palette_query(&mut view, "Restore workspace layout: project".to_owned());
+        assert_eq!(
+            command_palette_selected_invocation(&view),
+            Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
+                action: Action::RestoreWorkspaceLayout,
+                argument: Some(CommandPaletteArgument::WorkspaceSlot("project".to_owned())),
+            }))
+        );
+
+        set_command_palette_query(&mut view, "Restore workspace layout".to_owned());
+        assert_eq!(
+            command_palette_selected_invocation(&view),
+            Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
+                action: Action::RestoreWorkspaceLayout,
+                argument: None,
+            }))
+        );
+
+        let (mut host, events) = super::super::test_support::headless_host();
+        assert!(super::super::actions::run_local_action(
+            &mut host,
+            Action::SaveWorkspaceLayoutAs,
+            super::super::ViewId(1),
+        ));
+        assert_eq!(
+            host.modals
+                .command_palette()
+                .map(|palette| palette.query.as_str()),
+            Some("Save workspace layout as: ")
+        );
+        assert!(events.try_recv().is_err());
     }
 }

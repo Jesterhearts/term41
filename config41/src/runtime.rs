@@ -321,6 +321,11 @@ pub fn history_db_path() -> Option<PathBuf> {
     data_dir_path().map(|dir| dir.join("history.sqlite3"))
 }
 
+/// Path to the saved workspace layouts store.
+pub fn workspaces_file_path() -> Option<PathBuf> {
+    data_dir_path().map(|dir| dir.join("workspaces.json"))
+}
+
 /// Load configuration and notify the caller when config or scripts change.
 pub fn init_config(
     on_change: impl Fn(ConfigChange) + Send + 'static

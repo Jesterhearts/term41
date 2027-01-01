@@ -631,6 +631,7 @@ fn dismissing_the_initial_window_during_setup_only_fails_an_explicit_command() {
         ] {
             let launch = InitialLaunch {
                 cwd: None,
+                explicit_directory: false,
                 command,
                 environment: Some(vec![]),
                 umask: None,
@@ -951,6 +952,7 @@ fn initial_shell_launch_can_be_forwarded_with_its_launch_context() {
     let environment = vec![("LAUNCH_TEST".into(), "value".into())];
     let launch = InitialLaunch {
         cwd: Some(cwd.clone()),
+        explicit_directory: false,
         command: None,
         environment: Some(environment.clone()),
         umask: Some(0o077),
@@ -984,6 +986,7 @@ fn explicit_argv_skips_election_and_preserves_empty_and_quoted_arguments() {
     let argv = ["cmd.exe", "/C", r#"type "two words""#, ""].map(OsString::from);
     let launch = InitialLaunch {
         cwd: None,
+        explicit_directory: false,
         command: Some(LaunchCommand::Argv(argv.to_vec())),
         environment: Some(Vec::new()),
         umask: None,
@@ -1001,6 +1004,7 @@ fn dedicated_cmd_skips_election_and_preserves_its_command_string() {
     let command = r#"".\copy file.cmd" "source file.txt""#;
     let launch = InitialLaunch {
         cwd: None,
+        explicit_directory: false,
         command: Some(LaunchCommand::Cmd(command.into())),
         environment: Some(Vec::new()),
         umask: None,
@@ -1081,7 +1085,14 @@ fn canceling_an_entered_session_worker_prevents_the_shell_from_creating_a_marker
         move |spawn, deadline| {
             entered.send(()).unwrap();
             resume.recv_timeout(timeout).unwrap();
-            let result = spawn_prepared_session(prepared, (80, 24), events, spawn, deadline);
+            let result = spawn_prepared_session(
+                prepared,
+                PhysicalSize::new(800, 600),
+                (80, 24),
+                events,
+                spawn,
+                deadline,
+            );
             finished
                 .send(result.as_ref().err().map(io::Error::kind))
                 .unwrap();
@@ -1188,6 +1199,7 @@ fn shell_runs_before_window_settles_and_receives_the_final_grid() {
         .send(SettledWindow {
             address: setup.address,
             prepared,
+            surface_size: PhysicalSize::new(800, 600),
             grid: (103, 37),
         })
         .unwrap();
@@ -1197,7 +1209,7 @@ fn shell_runs_before_window_settles_and_receives_the_final_grid() {
         panic!("expected a shell session");
     };
     assert!(address == setup.address);
-    let session = spawned.session.unwrap();
+    let session = spawned.into_single_session().unwrap();
     let tab = session.pane;
     let terminal = session.start_terminal.terminal_for_test().unwrap();
     let viewport = terminal.viewport();
@@ -1234,6 +1246,7 @@ fn shell_starts_on_the_settled_grid_when_it_is_already_available() {
         .send(SettledWindow {
             address: setup.address,
             prepared,
+            surface_size: PhysicalSize::new(800, 600),
             grid: (cols, rows),
         })
         .unwrap();
@@ -1254,7 +1267,7 @@ fn shell_starts_on_the_settled_grid_when_it_is_already_available() {
         panic!("expected a shell session");
     };
     assert!(address == setup.address);
-    let tab = spawned.session.unwrap().pane;
+    let tab = spawned.into_single_session().unwrap().pane;
     // The first snapshot records the grid at spawn.
     let snapshots = tab.snapshot_output.lock();
     let initial = snapshots.output_buffer();
@@ -1279,6 +1292,7 @@ fn spawn_test_session(
 ) -> io::Result<SpawnedSession> {
     spawn_prepared_session(
         prepared,
+        PhysicalSize::new(800, 600),
         grid,
         events,
         &session::SessionSpawn::default(),
@@ -1307,7 +1321,7 @@ fn spawn_test_command(script: &str) -> (session::Session, mpsc::Receiver<AppEven
     let (send, events) = mpsc::channel();
     let session = spawn_test_session(prepared, (80, 24), WindowEventSender::Headless(send))
         .unwrap()
-        .session
+        .into_single_session()
         .unwrap();
     (session, events)
 }
@@ -1397,7 +1411,7 @@ fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
         let send = WindowEventSender::Headless(send);
         let session = spawn_test_session(prepared, (80, 24), send.clone())
             .unwrap()
-            .session
+            .into_single_session()
             .unwrap();
         wait_for_child_exit(&session.pane.route);
         let (mut host, requests) = crate::window_host::headless_host();
@@ -1432,7 +1446,7 @@ fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
             .unwrap();
         let follow_up = spawn_test_session(follow_up, (80, 24), send)
             .unwrap()
-            .session
+            .into_single_session()
             .unwrap();
         wait_for_child_exit(&follow_up.pane.route);
         for path in [forwarded_path, follow_up_path] {
@@ -1558,6 +1572,7 @@ fn both_window_startup_paths_use_reloaded_child_settings() {
                 generation: 1,
             },
             prepared: early,
+            surface_size: PhysicalSize::new(800, 600),
             grid: (80, 24),
         })
         .unwrap();
@@ -1568,7 +1583,10 @@ fn both_window_startup_paths_use_reloaded_child_settings() {
     };
     let settled = spawn_test_session(settled, (80, 24), wallpaper_test_events()).unwrap();
     wait_for_features(&settled_dir);
-    for session in [early.session.unwrap(), settled.session.unwrap()] {
+    for session in [
+        early.into_single_session().unwrap(),
+        settled.into_single_session().unwrap(),
+    ] {
         assert!(session.pane.pty.shell_prompt_token().is_some());
         assert!(
             session
@@ -1578,4 +1596,75 @@ fn both_window_startup_paths_use_reloaded_child_settings() {
                 .macro_feature_enabled()
         );
     }
+}
+
+#[test]
+fn workspace_window_geometry_overrides_survive_config_reconciliation() {
+    let saved = crate::workspace::SavedWindow {
+        dimensions: Some((132, 43)),
+        fullscreen: true,
+        tabs: vec![crate::workspace::SavedTab {
+            tree: crate::workspace::SavedSplitNode::Leaf { cwd: None },
+            focused_pane: 0,
+            zoomed: false,
+        }],
+        active_tab: 0,
+    };
+    let plan = crate::workspace::WorkspaceWindowPlan::from_saved(&saved).unwrap();
+    let mut prepared = prepare_workspace_window(
+        Box::new(plan),
+        None,
+        None,
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+        wallpaper_test_events(),
+    );
+
+    let global = Arc::new(config41::Config {
+        dimensions: config41::WindowDimensions::new(80, 24).unwrap(),
+        fullscreen: false,
+        ..config41::Config::default()
+    });
+
+    prepared.window.reconcile_config(global.clone());
+    assert_eq!(prepared.window.config.dimensions.grid(), (132, 43));
+    assert!(prepared.window.config.fullscreen);
+
+    prepared.window.reconcile_window_config(global, 1.0);
+    assert_eq!(prepared.window.config.dimensions.grid(), (132, 43));
+    assert!(prepared.window.config.fullscreen);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn startup_launch_context_strips_activation_and_wayland_socket_from_environment() {
+    let launch = InitialLaunch {
+        cwd: Some(PathBuf::from("/work")),
+        command: None,
+        environment: Some(vec![
+            (OsString::from("KEEP"), OsString::from("yes")),
+            (OsString::from("WAYLAND_SOCKET"), OsString::from("7")),
+            (
+                OsString::from("XDG_ACTIVATION_TOKEN"),
+                OsString::from("wl-token"),
+            ),
+            (
+                OsString::from("DESKTOP_STARTUP_ID"),
+                OsString::from("x11-token"),
+            ),
+        ]),
+        umask: Some(0o022),
+        explicit_directory: false,
+    };
+    let context = prepare_startup_launch_context(&launch);
+    assert_eq!(context.cwd, Some(PathBuf::from("/work")));
+    assert_eq!(context.umask, Some(0o022));
+    assert_eq!(
+        context.environment.as_deref(),
+        Some([(OsString::from("KEEP"), OsString::from("yes"))].as_slice())
+    );
+    let activation = context.activation.unwrap();
+    assert_eq!(activation.wayland.as_deref(), Some("wl-token"));
+    assert_eq!(activation.x11.as_deref(), Some("x11-token"));
 }

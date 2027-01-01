@@ -783,6 +783,11 @@ pub(crate) enum Confirmation {
     Limits(config41::HistoryLimits),
     CloseWindow(Vec<ViewId>),
     History(HistoryConfirmation),
+    RestoreWorkspace(crate::workspace::WorkspaceSlot),
+    DeleteWorkspace(
+        crate::workspace::WorkspaceSlot,
+        crate::workspace::WorkspaceSlotRevision,
+    ),
 }
 
 pub(crate) enum HistoryConfirmation {
@@ -883,7 +888,9 @@ impl ModalViews {
         let dialog = match active {
             Some(ModalInput::Permission) => self.permission.clone().map(Dialog::Permission),
             Some(ModalInput::Confirmation) => self.confirmation.clone().map(Dialog::Confirmation),
-            Some(ModalInput::WindowPicker | ModalInput::CommandPalette) => self
+            Some(
+                ModalInput::WindowPicker | ModalInput::WorkspacePicker | ModalInput::CommandPalette,
+            ) => self
                 .palette
                 .as_ref()
                 .map(|slot| Dialog::Palette(Arc::clone(&slot.view))),
@@ -1291,8 +1298,8 @@ pub(crate) struct InputRuntime {
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(in crate::window_host) window_hidden: bool,
     pub(in crate::window_host) window_focused: bool,
-    pub(in crate::window_host) launch_environment: Option<LaunchEnvironment>,
-    pub(in crate::window_host) launch_umask: Option<u16>,
+    pub(crate) launch_environment: Option<LaunchEnvironment>,
+    pub(crate) launch_umask: Option<u16>,
 }
 
 impl InputRuntime {
@@ -1547,6 +1554,7 @@ pub(crate) struct WindowMetrics {
 pub(crate) enum PaletteModal {
     Command(super::command_palette::CommandPaletteState),
     WindowPicker(super::window_picker::WindowPicker),
+    WorkspacePicker(super::workspace_picker::WorkspacePicker),
 }
 
 impl PaletteModal {
@@ -1554,6 +1562,7 @@ impl PaletteModal {
         match self {
             Self::Command(_) => super::command_palette::PaletteOverlay::Command,
             Self::WindowPicker(_) => super::command_palette::PaletteOverlay::WindowPicker,
+            Self::WorkspacePicker(_) => super::command_palette::PaletteOverlay::WorkspacePicker,
         }
     }
 
@@ -1561,6 +1570,7 @@ impl PaletteModal {
         let view = match self {
             Self::Command(palette) => palette.render_view(),
             Self::WindowPicker(picker) => picker.render_view(),
+            Self::WorkspacePicker(picker) => picker.render_view(),
         };
         PaletteViewSlot {
             overlay: self.overlay(),
@@ -1761,6 +1771,34 @@ impl ModalRuntime {
         }
     }
 
+    pub(crate) fn workspace_picker(&self) -> Option<&super::workspace_picker::WorkspacePicker> {
+        match &self.palette {
+            Some(PaletteModal::WorkspacePicker(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+
+    pub(super) fn workspace_picker_mut(
+        &mut self
+    ) -> Option<&mut super::workspace_picker::WorkspacePicker> {
+        match &mut self.palette {
+            Some(PaletteModal::WorkspacePicker(picker)) => Some(picker),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_workspace_picker(
+        &mut self
+    ) -> Option<super::workspace_picker::WorkspacePicker> {
+        match self.palette.take() {
+            Some(PaletteModal::WorkspacePicker(picker)) => Some(picker),
+            other => {
+                self.palette = other;
+                None
+            }
+        }
+    }
+
     pub(super) fn remove_tab_picker(
         &mut self,
         tab_id: TabId,
@@ -1782,6 +1820,7 @@ pub(crate) enum ModalInput {
     Permission,
     Confirmation,
     WindowPicker,
+    WorkspacePicker,
     CommandPalette,
     HistoryDeletion,
     Recording,

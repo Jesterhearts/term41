@@ -163,4 +163,109 @@ impl WindowHost {
                 self.input.active_tab,
             )
     }
+
+    /// Snapshot this window's layout and deferred working-directory probes for
+    /// saving off the UI thread. Any `extra_tabs` (such as tabs detached from
+    /// this window while preparing a tab move, supplied in reverse detachment
+    /// order) are re-inserted into this window's tab list using their anchors.
+    pub(crate) fn capture_workspace_window(
+        &self,
+        extra_tabs: &[(
+            super::TabId,
+            crate::session::TabRestore,
+            crate::workspace::CapturedTab,
+        )],
+    ) -> Option<crate::workspace::CapturedWindow> {
+        if self.session.should_exit {
+            return None;
+        }
+        let active_tab_id = self
+            .session
+            .splits
+            .tab_id_for_pane(self.session.active_tab_id);
+        let mut active_tab = 0;
+        let mut has_active_tab = false;
+        let mut tab_ids = Vec::with_capacity(self.session.splits.tab_count() + extra_tabs.len());
+        let mut tabs = Vec::with_capacity(self.session.splits.tab_count() + extra_tabs.len());
+        for tab in self.session.splits.tabs() {
+            if Some(tab.tab_id) == active_tab_id {
+                active_tab = tabs.len();
+                has_active_tab = true;
+            }
+            tab_ids.push(tab.tab_id);
+            tabs.push(capture_workspace_tab(
+                tab,
+                |view_id| self.input.endpoints.get(&view_id),
+                self.session.launch_directory.as_deref(),
+            ));
+        }
+        for (tab_id, restore, extra) in extra_tabs {
+            let insert_at = restore
+                .before
+                .and_then(|anchor| tab_ids.iter().position(|id| *id == anchor))
+                .unwrap_or(tabs.len());
+            if has_active_tab && insert_at <= active_tab {
+                active_tab += 1;
+            } else if !has_active_tab && restore.was_active {
+                active_tab = insert_at;
+                has_active_tab = true;
+            }
+            tab_ids.insert(insert_at, *tab_id);
+            tabs.insert(insert_at, extra.clone());
+        }
+        if tabs.is_empty() {
+            return None;
+        }
+        let dimensions = self
+            .current_window_grid_size()
+            .or_else(|| Some(self.metrics.initial_grid.grid()));
+        let fullscreen = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized() || window.fullscreen().is_some());
+        Some(crate::workspace::CapturedWindow {
+            dimensions,
+            fullscreen,
+            tabs,
+            active_tab,
+        })
+    }
+}
+
+pub(crate) fn capture_workspace_tab<'a>(
+    tab: &crate::split_state::SplitTab,
+    lookup_pane: impl Fn(ViewId) -> Option<&'a PaneSession>,
+    fallback_dir: Option<&std::path::Path>,
+) -> crate::workspace::CapturedTab {
+    let mut focused_pane = 0;
+    let mut leaf_index = 0;
+    let focused_view = tab.focused_pane();
+    let tree = tab.tree.map_nodes(|view_id| {
+        if view_id == focused_view {
+            focused_pane = leaf_index;
+        }
+        leaf_index += 1;
+        if let Some(pane) = lookup_pane(view_id) {
+            crate::workspace::PaneDirectoryProbe {
+                foreground: Some(pane.foreground.clone()),
+                reported: pane
+                    .input_mirror()
+                    .prompt
+                    .shell_filesystem_directory()
+                    .map(std::path::Path::to_owned),
+                initial: pane.launch.directory.clone(),
+            }
+        } else {
+            crate::workspace::PaneDirectoryProbe {
+                foreground: None,
+                reported: None,
+                initial: fallback_dir.map(std::path::Path::to_owned),
+            }
+        }
+    });
+    crate::workspace::CapturedTab {
+        tree,
+        focused_pane,
+        zoomed: tab.tree.is_zoomed(),
+    }
 }

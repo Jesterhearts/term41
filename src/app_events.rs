@@ -26,6 +26,8 @@ use crate::session::{
 };
 use crate::window_host::TabMessage;
 use crate::window_host::WindowMessage;
+use crate::workspace::WorkspaceRestoreTarget;
+use crate::workspace::WorkspaceSlot;
 
 mod launch;
 pub(crate) use launch::*;
@@ -51,6 +53,8 @@ pub(crate) enum AppEvent {
     PastedBackgroundDiscovered,
     PastedBackgroundCleared(u64),
     LogToast,
+    WorkspaceSaved(WindowAddress, Result<String, String>),
+    WorkspaceDeleted(WindowAddress, Result<String, String>),
 }
 
 /// Events addressed to the application that affect a window's lifecycle or tab
@@ -62,6 +66,12 @@ pub(crate) enum WindowLifecycleEvent {
     MoveTab(TabId, TabDestination),
     DropTab(TabId, (f64, f64)),
     PickTabDestination(TabId),
+    SaveWorkspaceLayout(WorkspaceSlot),
+    RestoreWorkspaceLayout(WorkspaceRestoreTarget),
+    DeleteWorkspaceLayout(
+        WorkspaceSlot,
+        Option<crate::workspace::WorkspaceSlotRevision>,
+    ),
     CloseWindow(Result<(), &'static str>),
     #[cfg(feature = "hardware-accelerated")]
     GpuPresenterStopped(Result<(), &'static str>),
@@ -69,7 +79,7 @@ pub(crate) enum WindowLifecycleEvent {
     QuitWindowApproved,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct WindowAddress {
     pub(crate) id: WindowId,
     // A queued timer or worker reply can outlive a window and its native ID.

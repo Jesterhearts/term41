@@ -36,6 +36,7 @@ existing heading.
 ## Find a setting
 
 - [Window size, fonts and display](#window-size-fonts-and-display)
+- [Workspace layouts](#workspace-layouts)
 - [Split panes](#split-panes)
 - [Post-processing shaders](#post-processing-shaders)
 - [Colors and background images](#colors-and-background-images)
@@ -99,6 +100,36 @@ With hardware acceleration, you can also adjust these settings:
 - `vsync` controls when term41 displays each frame. Use `"auto"` (default) to let the system choose,
   `"on"` to wait for the screen to refresh or `"fast"` to reduce the wait where supported. `"off"`
   can cause parts of different frames to appear together.
+
+## Workspace layouts
+
+You can save all open windows, tabs, split panes (with their ratios, focus, and zoom state), window
+dimensions, and working directories to a default slot or to named slots. term41 never auto-saves
+layouts; layouts are only updated when you run a save command.
+
+- `Save workspace layout` (`SaveWorkspaceLayout`) saves the current workspace to the `default` slot.
+- `Save workspace layout as:` (`SaveWorkspaceLayoutAs`) saves the current workspace to a named slot.
+- `Restore workspace layout` (`RestoreWorkspaceLayout`) restores the latest saved layout. You can
+  also run `Restore workspace layout: <name>` from the command palette to restore a specific slot.
+- `Restore workspace layout from slot...` (`RestoreWorkspaceLayoutFromSlot`) opens a picker listing
+  all saved slots (including `default`).
+- `Delete saved workspace layout...` (`DeleteWorkspaceLayout`) opens a picker to delete a saved
+  slot.
+
+Restoring a workspace opens its saved windows in addition to your current windows. Saving captures a
+best-effort snapshot of the currently open windows at the moment you run the command (windows that
+have not finished spawning yet are not included). If a workspace restore is still launching windows,
+saving shows a notice instead of writing a partial layout; run the save command again once restore
+finishes.
+
+To restore the latest saved workspace layout automatically when starting term41 without an explicit
+command or directory URI, put this setting at the top of `config.toml`:
+
+```toml
+restore_workspace_on_startup = true
+```
+
+`restore_workspace_on_startup` defaults to `false`.
 
 ## Split panes
 
@@ -263,8 +294,9 @@ Remove `keybindings` to restore the defaults. The shortcuts below assume you use
 Unbound actions can still be added to `keybindings` and are available from the command palette.
 Examples include `OpenRegexSearch`, `FocusNextPane`, `FocusPrevPane`, `EqualizePanes`,
 `BreakPaneToTab`, `JumpToPreviousFailed`, `JumpToPreviousCommand`, `JumpToPreviousSuccessful`,
-`QuitApplication`, and `ApplyHistoryLimits`. Existing configs using `OpenNewWindow` continue to work
-as an alias for `OpenWindow`.
+`QuitApplication`, `ApplyHistoryLimits`, `SaveWorkspaceLayout`, `SaveWorkspaceLayoutAs`,
+`RestoreWorkspaceLayout`, `RestoreWorkspaceLayoutFromSlot`, and `DeleteWorkspaceLayout`. Existing
+configs using `OpenNewWindow` continue to work as an alias for `OpenWindow`.
 
 Inside the scrollback search bar, press `Enter` for the next match, `Shift+Enter` for the previous
 match, `Ctrl+R` to toggle regular expression mode while keeping your query, and `Escape` to close

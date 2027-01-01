@@ -51,6 +51,9 @@ pub(crate) struct ConfigFile {
     log_level: Option<log::LevelFilter>,
     #[serde(default, deserialize_with = "bool_default")]
     fullscreen: bool,
+    /// Restore the latest saved workspace layout on normal startup.
+    #[serde(default, deserialize_with = "bool_default")]
+    restore_workspace_on_startup: bool,
     #[serde(default, deserialize_with = "tolerant_default")]
     dimensions: crate::WindowDimensions,
     #[serde(default, deserialize_with = "tolerant_opt")]
@@ -340,6 +343,7 @@ fn parse_settings(
     let config = Config {
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
         fullscreen: file.fullscreen,
+        restore_workspace_on_startup: file.restore_workspace_on_startup,
         dimensions: file.dimensions,
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         background_blur: file.background_blur.unwrap_or_default(),

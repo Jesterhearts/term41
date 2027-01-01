@@ -92,6 +92,39 @@ fn show_close_window_confirmation(
     )));
 }
 
+pub(super) fn open_restore_workspace_confirmation(
+    host: &mut WindowHost,
+    slot: crate::workspace::WorkspaceSlot,
+) {
+    host.cancel_pending_tab_input("Queued input canceled for workspace restore confirmation");
+    let detail = format!(
+        "Restore \"{}\"? Enter restores this saved layout. Escape cancels.",
+        slot.display_name()
+    );
+    host.modals.confirmation = Some(Confirmation::RestoreWorkspace(slot));
+    host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
+        "Restore saved workspace layout?".into(),
+        detail,
+    )));
+}
+
+pub(super) fn open_delete_workspace_confirmation(
+    host: &mut WindowHost,
+    slot: crate::workspace::WorkspaceSlot,
+    revision: crate::workspace::WorkspaceSlotRevision,
+) {
+    host.cancel_pending_tab_input("Queued input canceled for workspace deletion confirmation");
+    let detail = format!(
+        "Delete \"{}\"? Enter deletes this saved layout. Escape cancels.",
+        slot.display_name()
+    );
+    host.modals.confirmation = Some(Confirmation::DeleteWorkspace(slot, revision));
+    host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
+        "Delete saved workspace layout?".into(),
+        detail,
+    )));
+}
+
 pub(super) fn review_limits(host: &mut WindowHost) {
     let limits = config41::config_snapshot().pending_limits;
     let mut fields = Vec::new();
@@ -141,6 +174,21 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
                 host.dismiss_history_deletion();
             }
             submit_history_mutation(host, confirmation);
+        }
+        Confirmation::RestoreWorkspace(slot) => {
+            host.render.event_proxy.send_lifecycle_event(
+                crate::app_events::WindowLifecycleEvent::RestoreWorkspaceLayout(
+                    crate::workspace::WorkspaceRestoreTarget::Slot(slot),
+                ),
+            );
+        }
+        Confirmation::DeleteWorkspace(slot, revision) => {
+            host.render.event_proxy.send_lifecycle_event(
+                crate::app_events::WindowLifecycleEvent::DeleteWorkspaceLayout(
+                    slot,
+                    Some(revision),
+                ),
+            );
         }
     }
     advance_pending_modals(host);
@@ -193,11 +241,16 @@ impl WindowHost {
                 slot.view()
                     .was_presented_at(geometry, layout.gutter_width as f32)
             }),
-            ModalInput::CommandPalette | ModalInput::WindowPicker => {
-                let overlay = if modal == ModalInput::CommandPalette {
-                    super::command_palette::PaletteOverlay::Command
-                } else {
-                    super::command_palette::PaletteOverlay::WindowPicker
+            ModalInput::CommandPalette | ModalInput::WindowPicker | ModalInput::WorkspacePicker => {
+                let overlay = match modal {
+                    ModalInput::CommandPalette => super::command_palette::PaletteOverlay::Command,
+                    ModalInput::WindowPicker => {
+                        super::command_palette::PaletteOverlay::WindowPicker
+                    }
+                    ModalInput::WorkspacePicker => {
+                        super::command_palette::PaletteOverlay::WorkspacePicker
+                    }
+                    _ => unreachable!(),
                 };
                 state.modals.palette_view(overlay).is_some_and(|view| {
                     renderer41::overlay::command_palette_can_accept(

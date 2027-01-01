@@ -9,7 +9,7 @@ pub(super) struct LaunchState {
     pub(super) local_session_workers: Arc<BoundedSlots>,
     pub(super) forwarded_session_workers: Arc<BoundedSlots>,
     pub(super) initial_launch: Option<InitialLaunch>,
-    initial_command_requested: bool,
+    pub(super) initial_command_requested: bool,
     #[cfg(test)]
     local_preparation_pause: Option<PreparationPause>,
 }
@@ -54,7 +54,7 @@ pub(super) use pending::advance_window_launch;
 pub(super) use pending::finish_window_launch;
 pub(super) use pending::settle_transfer_window;
 #[cfg(test)]
-use pending::spawn_prepared_session;
+pub(in crate::app) use pending::spawn_prepared_session;
 #[cfg(test)]
 use pending::start_session_worker;
 #[cfg(test)]
@@ -93,6 +93,7 @@ use crate::app_events::PreparedWindow;
 use crate::app_events::SpawnedSession;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowEventSender;
+use crate::app_events::WindowGeometryOverride;
 #[cfg(test)]
 use crate::app_events::WindowLifecycleEvent;
 use crate::app_events::WindowPosition;
@@ -116,13 +117,17 @@ use crate::window_host::WindowMessage;
 pub(super) enum WindowRequester {
     Broker(LaunchId),
     Local(WindowProxy),
+    Workspace {
+        restore_id: u64,
+        requester: Option<WindowProxy>,
+    },
 }
 
 impl WindowRequester {
     fn broker(&self) -> Option<LaunchId> {
         match self {
             Self::Broker(id) => Some(*id),
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Workspace { .. } => None,
         }
     }
 }
@@ -148,13 +153,13 @@ impl WindowStart {
     }
 
     fn needs_session(&self) -> bool {
-        matches!(self, Self::Shell | Self::Command(_))
+        matches!(self, Self::Shell | Self::Command(_) | Self::Workspace(_))
     }
 
     fn position(&self) -> Option<WindowPosition> {
         match self {
             Self::Transfer { position, .. } => *position,
-            Self::Shell | Self::Command(_) => None,
+            Self::Shell | Self::Command(_) | Self::Workspace(_) => None,
         }
     }
 }
@@ -195,8 +200,9 @@ impl DesktopActivation {
 impl WindowSetup {
     fn reconcile_config(
         &mut self,
-        current: Arc<config41::Config>,
+        mut current: Arc<config41::Config>,
     ) -> bool {
+        self.geometry_override.apply(&mut current);
         let fonts_changed = current.fonts != self.config.fonts
             || current.font_size != self.config.font_size
             || current.font_supersampling != self.config.font_supersampling;
@@ -269,7 +275,17 @@ fn prepare_window(
     // so a slow data directory or busy wallpaper lock never delays or times out
     // window creation or tab transfers.
     crate::renderer::pasted_background::spawn_discover_pasted_background(events.clone());
-    let config = config41::config();
+    let mut config = config41::config();
+    let geometry_override = match &start {
+        WindowStart::Workspace(plan) => WindowGeometryOverride {
+            dimensions: plan.dimensions,
+            fullscreen: Some(plan.fullscreen),
+        },
+        WindowStart::Shell | WindowStart::Command(_) | WindowStart::Transfer { .. } => {
+            WindowGeometryOverride::default()
+        }
+    };
+    geometry_override.apply(&mut config);
     let wallpaper = StartupWallpaper::new(&config, events);
     let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
         FontSystem::new(
@@ -279,11 +295,19 @@ fn prepare_window(
         )
     });
     let render_thread_handle = Arc::default();
-    let tab_id = match &start {
-        WindowStart::Transfer { id, .. } => *id,
-        WindowStart::Shell | WindowStart::Command(_) => session::next_tab_id(),
+    let (tab_id, view_id) = match &start {
+        WindowStart::Transfer { id, .. } => (*id, session::next_view_id()),
+        WindowStart::Workspace(plan) => (
+            plan.splits
+                .tabs()
+                .first()
+                .map_or_else(session::next_tab_id, |tab| tab.tab_id),
+            plan.active_pane,
+        ),
+        WindowStart::Shell | WindowStart::Command(_) => {
+            (session::next_tab_id(), session::next_view_id())
+        }
     };
-    let view_id = session::next_view_id();
     PreparedWindow {
         window: WindowSetup {
             wallpaper: Some(wallpaper),
@@ -291,6 +315,7 @@ fn prepare_window(
             environment,
             umask,
             config,
+            geometry_override,
             font_system,
             render_thread_handle,
             tab_id,
@@ -343,6 +368,48 @@ fn prepare_window_with_environment(
     prepared
 }
 
+pub(super) struct StartupLaunchContext {
+    pub(super) cwd: Option<PathBuf>,
+    pub(super) environment: Option<LaunchEnvironment>,
+    pub(super) umask: Option<u16>,
+    #[cfg(target_os = "linux")]
+    pub(super) activation: Option<DesktopActivation>,
+}
+
+pub(super) fn prepare_startup_launch_context(launch: &InitialLaunch) -> StartupLaunchContext {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let mut environment = launch.environment.clone().unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let activation = Some(DesktopActivation::take_from(&mut environment));
+        #[cfg(windows)]
+        let cwd = launch.cwd.clone().or_else(|| {
+            utils41::lookup_env(&environment, "USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_dir())
+                .or_else(dirs::home_dir)
+        });
+        #[cfg(not(windows))]
+        let cwd = launch.cwd.clone();
+        StartupLaunchContext {
+            cwd,
+            environment: Some(environment.into()),
+            umask: launch.umask,
+            #[cfg(target_os = "linux")]
+            activation,
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        StartupLaunchContext {
+            cwd: launch.cwd.clone(),
+            environment: None,
+            umask: launch.umask,
+        }
+    }
+}
+
 pub(super) fn prepare_initial_window(
     launch: InitialLaunch,
     events: WindowEventSender,
@@ -389,6 +456,37 @@ fn prepare_local_window(
     ))
 }
 
+pub(super) fn prepare_workspace_window(
+    plan: Box<crate::workspace::WorkspaceWindowPlan>,
+    fallback_cwd: Option<PathBuf>,
+    environment: Option<LaunchEnvironment>,
+    umask: Option<u16>,
+    #[cfg(target_os = "linux")] activation: Option<DesktopActivation>,
+    events: WindowEventSender,
+) -> PreparedWindow {
+    #[cfg(target_os = "linux")]
+    let mut prepared = prepare_window(
+        fallback_cwd,
+        WindowStart::Workspace(plan),
+        environment,
+        umask,
+        events,
+    );
+    #[cfg(target_os = "linux")]
+    if let Some(activation) = activation {
+        prepared.window.activation = activation;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let prepared = prepare_window(
+        fallback_cwd,
+        WindowStart::Workspace(plan),
+        environment,
+        umask,
+        events,
+    );
+    prepared
+}
+
 impl LaunchState {
     pub(super) fn new(initial_launch: Option<super::InitialLaunch>) -> Self {
         Self {
@@ -420,8 +518,8 @@ impl LaunchState {
 }
 
 pub(super) struct LocalWindowPreparation {
-    requester: WindowProxy,
-    task: PreparationDeadline,
+    pub(super) requester: WindowProxy,
+    pub(super) task: PreparationDeadline,
 }
 
 pub(super) struct PreparationDeadline {

@@ -683,6 +683,10 @@ fn handle_modal_mouse_input(
         super::handle_window_picker_mouse(host, pressed, button);
         return;
     }
+    if owner == ModalInput::WorkspacePicker {
+        super::handle_workspace_picker_mouse(host, pressed, button);
+        return;
+    }
     if button != MouseButton::Left {
         return;
     }

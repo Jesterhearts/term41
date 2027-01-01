@@ -144,6 +144,18 @@ pub enum Action {
     ClearDirectoryHistory,
     /// Open a searchable persistent-history deletion view. Unbound by default.
     ClearHistoryEntries,
+    /// Save the current workspace layout and working directories to the default
+    /// slot. Unbound by default.
+    SaveWorkspaceLayout,
+    /// Save the current workspace layout and working directories to a named
+    /// slot. Unbound by default.
+    SaveWorkspaceLayoutAs,
+    /// Restore the latest saved workspace layout. Unbound by default.
+    RestoreWorkspaceLayout,
+    /// Choose a saved workspace layout slot to restore. Unbound by default.
+    RestoreWorkspaceLayoutFromSlot,
+    /// Choose a saved workspace layout slot to delete. Unbound by default.
+    DeleteWorkspaceLayout,
 }
 
 struct ActionMeta {
@@ -242,6 +254,13 @@ impl Action {
             Self::ClearAllHistory => meta("Clear all history...", false),
             Self::ClearDirectoryHistory => meta("Clear directory history...", false),
             Self::ClearHistoryEntries => meta("Clear history entries...", false),
+            Self::SaveWorkspaceLayout => meta("Save workspace layout", false),
+            Self::SaveWorkspaceLayoutAs => meta("Save workspace layout as:", false),
+            Self::RestoreWorkspaceLayout => meta("Restore workspace layout", false),
+            Self::RestoreWorkspaceLayoutFromSlot => {
+                meta("Restore workspace layout from slot...", false)
+            }
+            Self::DeleteWorkspaceLayout => meta("Delete saved workspace layout...", false),
         }
     }
 }

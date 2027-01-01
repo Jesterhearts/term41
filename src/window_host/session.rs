@@ -469,7 +469,7 @@ impl WindowHost {
         self.notify_window_grid_changed();
     }
 
-    fn update_unfitted_tab_cell_dimensions(&self) {
+    pub(crate) fn update_unfitted_tab_cell_dimensions(&self) {
         let visible = if self.active_content_rect().is_some() {
             self.visible_pane_ids()
         } else {

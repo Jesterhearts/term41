@@ -14,6 +14,7 @@ pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_contains;
 pub use command_palette::command_palette_row_at;
+pub use command_palette::command_palette_row_truncated;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 pub use history_confirmation::history_confirmation_fits;

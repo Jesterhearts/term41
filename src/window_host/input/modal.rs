@@ -46,6 +46,9 @@ pub(super) fn handle_modal_input(
         ModalInput::WindowPicker => {
             host::handle_window_picker_key(host, key);
         }
+        ModalInput::WorkspacePicker => {
+            host::handle_workspace_picker_key(host, key);
+        }
         ModalInput::CommandPalette => {
             if let Some(tab_id) = host.input.active_tab {
                 handle_command_palette_key(host, tab_id, field_key, modifiers);

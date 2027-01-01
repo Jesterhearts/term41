@@ -16,6 +16,7 @@ mod renderer;
 mod session;
 mod split_state;
 mod window_host;
+mod workspace;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -357,6 +358,7 @@ fn run_launch(
         LaunchTarget::Shell(directory) => (directory, None),
         LaunchTarget::Command(command) => (None, Some(command)),
     };
+    let explicit_directory = directory.is_some();
     let cwd = match directory.map_or_else(std::env::current_dir, Ok) {
         Ok(path) => Some(path),
         Err(error) if command.is_some() => {
@@ -370,6 +372,7 @@ fn run_launch(
     let environment = (!cfg!(target_os = "macos")).then(|| std::env::vars_os().collect());
     let launch = app::InitialLaunch {
         cwd,
+        explicit_directory,
         command,
         environment,
         umask,
