@@ -1340,8 +1340,13 @@ fn explicit_command_completion_survives_exit_before_endpoint_registration() {
 
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
-        AppEvent::Tab(tab, crate::window_host::TabMessage::LaunchCommandFinished(Some(7)))
-            if tab == id
+        AppEvent::Tab(
+            tab,
+            crate::window_host::TabMessage::LaunchCommandFinished {
+                exit: Some(7),
+                command: Some(command),
+            }
+        ) if tab == id && command == r#"/bin/sh -c "exit 7""#
     ));
     assert!(events.try_recv().is_err());
 }
@@ -1366,8 +1371,13 @@ fn explicit_command_completion_reports_signal_after_endpoint_registration() {
 
     assert!(matches!(
         events.recv_timeout(Duration::from_secs(5)).unwrap(),
-        AppEvent::Tab(tab, crate::window_host::TabMessage::LaunchCommandFinished(None))
-            if tab == id
+        AppEvent::Tab(
+            tab,
+            crate::window_host::TabMessage::LaunchCommandFinished {
+                exit: None,
+                command: Some(command),
+            }
+        ) if tab == id && command == r#"/bin/sh -c "read -r line; kill -TERM \"$$\"" "#.trim_end()
     ));
     assert!(events.try_recv().is_err());
 }

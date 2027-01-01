@@ -141,7 +141,7 @@ impl ProgramAllowlist {
     }
 }
 
-/// Read/write permission gates for host-driven clipboard access.
+/// Permission gates for host-driven clipboard access.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct ClipboardPermissions {
@@ -151,6 +151,16 @@ pub struct ClipboardPermissions {
     /// Whether host programs may write local clipboard contents.
     #[serde(deserialize_with = "tolerant_default")]
     pub write: PermissionPolicy,
+}
+
+/// Privacy policy for local desktop notifications sent by term41.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct NotificationSecurityConfig {
+    /// Include verified command text in command-completion desktop
+    /// notifications.
+    #[serde(deserialize_with = "bool_default")]
+    pub display_command_text: bool,
 }
 
 /// Permission policy for one host-mediated local resource access direction.
@@ -198,6 +208,7 @@ pub(crate) struct SecuritySettings {
     features: AllowFeaturesConfig,
     clipboard: ClipboardPermissions,
     kitty_graphics: KittyGraphicsPermissionsConfig,
+    notifications: NotificationSecurityConfig,
     limits: TerminalLimits,
     scripts: BTreeMap<String, ScriptPermissionSettings>,
 }
@@ -205,6 +216,7 @@ pub(crate) struct SecuritySettings {
 #[derive(Debug)]
 pub(crate) struct BuiltSecurity {
     pub feature_permissions: FeaturePermissions,
+    pub notification_security: NotificationSecurityConfig,
     pub limits: TerminalLimits,
     pub script_permissions: BTreeMap<String, ScriptPermissions>,
 }
@@ -246,6 +258,7 @@ impl SecuritySettings {
                 notifications: self.features.notifications,
                 screen_checksums: self.features.screen_checksums,
             },
+            notification_security: self.notifications,
             limits: self.limits,
             script_permissions: self
                 .scripts

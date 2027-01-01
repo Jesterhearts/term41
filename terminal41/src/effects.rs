@@ -51,6 +51,15 @@ pub struct ItermDownload {
     pub bytes: Vec<u8>,
 }
 
+/// Verified shell-hook command completion reported by the emulator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandFinished {
+    pub exit_status: i32,
+    /// Captured visible command text when the prompt and execution were
+    /// verified.
+    pub command: Option<String>,
+}
+
 /// Host-facing side effects produced while applying terminal input.
 #[derive(Debug, Default)]
 pub struct TerminalEffects {
@@ -80,8 +89,8 @@ pub struct TerminalEffects {
     pub notification: Option<String>,
     pub kitty_notifications: crate::NotificationBatch,
     pub pointer_changed: bool,
-    /// Last exit status reported by a term41 shell hook in this batch.
-    pub command_finished: Option<i32>,
+    /// Last verified completion reported by a term41 shell hook in this batch.
+    pub command_finished: Option<CommandFinished>,
     /// Latest runtime emoji compatibility mode selected by a host action.
     pub emoji_compatibility_mode: Option<config41::EmojiCompatibilityMode>,
     /// Host-driven OSC 52 clipboard requests that need app-level approval.
@@ -240,7 +249,9 @@ impl TerminalEffects {
         if other.notification.is_some() {
             self.notification = other.notification;
         }
-        self.command_finished = other.command_finished.or(self.command_finished);
+        if other.command_finished.is_some() {
+            self.command_finished = other.command_finished;
+        }
         self.emoji_compatibility_mode = other
             .emoji_compatibility_mode
             .or(self.emoji_compatibility_mode);
@@ -379,4 +390,30 @@ fn clipboard_writes_coalesce_only_without_an_intervening_operation() {
         })
         .collect();
     assert_eq!(texts, ["A", "B", "A", "B"]);
+}
+
+#[test]
+fn merging_command_finished_keeps_latest_command_pairing() {
+    let mut first = TerminalEffects {
+        command_finished: Some(CommandFinished {
+            exit_status: 0,
+            command: Some("cargo test".into()),
+        }),
+        ..Default::default()
+    };
+    let second = TerminalEffects {
+        command_finished: Some(CommandFinished {
+            exit_status: 1,
+            command: None,
+        }),
+        ..Default::default()
+    };
+    first.extend(second);
+    assert_eq!(
+        first.command_finished,
+        Some(CommandFinished {
+            exit_status: 1,
+            command: None,
+        })
+    );
 }

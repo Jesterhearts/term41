@@ -274,7 +274,13 @@ mod tests {
             assert_eq!(term.effects.command_finished, None);
             term.resize(5, 8);
             term.process(b"\x1b]133;D;1;term41=local\x07\x1b]133;A;term41=local;zsh=2\x07$ \x1b]133;B;term41=local\x07");
-            assert_eq!(term.effects.command_finished, Some(1));
+            assert_eq!(
+                term.effects.command_finished,
+                Some(crate::CommandFinished {
+                    exit_status: 1,
+                    command: Some("false".into()),
+                })
+            );
             let doc = command_block_document(&term.pane.active, &term.pane.metadata.command_metas);
             assert_eq!(doc.blocks.len(), 2);
             assert_eq!(doc.blocks[0].state, CommandBlockState::Failed);
@@ -333,7 +339,13 @@ mod tests {
         let end = term.pane.metadata.command_metas[&prompt]
             .finished_at
             .unwrap();
-        assert_eq!(term.effects.command_finished.take(), Some(0));
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(crate::CommandFinished {
+                exit_status: 0,
+                command: Some("echo one".into()),
+            })
+        );
         term.process(b"tail\x1b]633;C\x07\x1b]133;D;7\x07\x1b]133;B\x07");
         for archived in [false, true] {
             if archived {
@@ -350,6 +362,141 @@ mod tests {
                 assert_eq!(doc.blocks[1].state, CommandBlockState::Failed);
             }
         }
+    }
+
+    #[test]
+    fn command_finished_keeps_verified_command_across_overwrites_alt_screen_and_eviction() {
+        let mut term = TestTerm::new(40, 4, 4, 16, 8);
+        term.set_shell_prompt_token(Some("local"));
+        term.process(
+            b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07make all\r\n\
+              \x1b]133;C;term41=local\x07",
+        );
+        // Overwrite the prompt row, switch through the alternate screen with a
+        // finish marker there, and push the prompt out of scrollback.
+        term.process(b"\x1b[H$ injected\x1b[?1049h\x1b]133;D;9;term41=local\x07\x1b[?1049l");
+        assert_eq!(term.effects.command_finished, None);
+        for line in 0..20 {
+            term.process(format!("line {line}\r\n").as_bytes());
+        }
+        assert!(term.pane.metadata.command_metas.is_empty());
+        term.process(b"\x1b]133;D;2;term41=local\x07");
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(crate::CommandFinished {
+                exit_status: 2,
+                command: Some("make all".into()),
+            })
+        );
+
+        // Bracketed-paste-unsafe visible text is still verified for display.
+        term.process(
+            "\x1b]133;A;term41=local;bash=2\x07$ \
+             \x1b]133;B;term41=local\x07\u{db}201~\r\n\x1b]133;C;term41=local\x07out\r\n\x1b]133;\
+             D;0;term41=local\x07"
+                .as_bytes(),
+        );
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(crate::CommandFinished {
+                exit_status: 0,
+                command: Some("\u{db}201~".into()),
+            })
+        );
+        let metas = &term.pane.metadata.command_metas;
+        let prompt = command_block_document(&term.pane.active, metas)
+            .blocks
+            .last()
+            .unwrap()
+            .prompt;
+        assert_eq!(
+            rerun_text_for_prompt(prompt, metas, &term.pane.active),
+            None
+        );
+    }
+
+    #[test]
+    fn command_finished_omits_unverified_hidden_blank_or_nested_commands() {
+        for (name, sequence, expected_exit) in [
+            (
+                "unauthenticated prompt",
+                "\x1b]133;A\x07$ \x1b]133;B\x07echo \
+                 raw\r\n\x1b]133;C;term41=local\x07\x1b]133;D;0;term41=local\x07",
+                0,
+            ),
+            (
+                "unauthenticated start",
+                "\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07echo \
+                 raw\r\n\x1b]133;C\x07\x1b]133;D;0;term41=local\x07",
+                0,
+            ),
+            (
+                "untrusted osc 633 E metadata",
+                concat!(
+                    "\x1b]133;A;term41=local;bash=1\x07$ ",
+                    "\x1b]133;B;term41=local\x07",
+                    "\x1b]633;E;echo\\x20fake\x07",
+                    "\x1b]133;C;term41=local\x07",
+                    "\x1b]133;D;0;term41=local\x07",
+                ),
+                0,
+            ),
+            (
+                "hidden cells",
+                "\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07echo \
+                 \x1b[8msecret\x1b[28m\r\n\x1b]133;C;term41=local\x07\x1b]133;D;0;term41=local\x07",
+                0,
+            ),
+            (
+                "blank command",
+                "\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07   \
+                 \r\n\x1b]133;C;term41=local\x07\x1b]133;D;0;term41=local\x07",
+                0,
+            ),
+            (
+                "nested unauthenticated prompt during output",
+                "\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07ssh \
+                 host\r\n\x1b]133;C;term41=local\x07\x1b]633;A\x07> \x1b]633;B\x07evil \
+                 remote\r\n\x1b]633;C\x07\x1b]133;D;255;term41=local\x07",
+                255,
+            ),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(sequence.as_bytes());
+            assert_eq!(
+                term.effects.command_finished,
+                Some(crate::CommandFinished {
+                    exit_status: expected_exit,
+                    command: None,
+                }),
+                "{name}"
+            );
+        }
+
+        // An unprompted execution after a verified finish must not reuse the
+        // previous command.
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(
+            b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07first\r\n\
+              \x1b]133;C;term41=local\x07\x1b]133;D;0;term41=local\x07",
+        );
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(crate::CommandFinished {
+                exit_status: 0,
+                command: Some("first".into()),
+            })
+        );
+        term.process(b"\x1b]133;C;term41=local\x07out\x1b]133;D;4;term41=local\x07");
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(crate::CommandFinished {
+                exit_status: 4,
+                command: None,
+            })
+        );
     }
 
     #[test]

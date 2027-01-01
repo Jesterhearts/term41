@@ -372,6 +372,7 @@ fn parse_settings(
         font_supersampling: bounded_integer(file.font_supersampling, "font_supersampling", 4, 1, 8),
         palette,
         feature_permissions: security.feature_permissions,
+        notification_security: security.notification_security,
         limits: security.limits,
         script_permissions: security.script_permissions,
         compatibility: file.compatibility,

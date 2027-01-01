@@ -96,7 +96,10 @@ pub(crate) enum TabMessage {
         group: u32,
         bytes: Vec<u8>,
     },
-    LaunchCommandFinished(Option<u32>),
+    LaunchCommandFinished {
+        exit: Option<u32>,
+        command: Option<String>,
+    },
     TerminalEffects(crate::session::PendingEffects),
     PtyWriteFailed(String),
     ClipboardWritten(clip41::WriteOutcome),

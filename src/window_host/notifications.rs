@@ -2,6 +2,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use notify41::Urgency;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::InputRuntime;
 use super::ViewId;
@@ -25,20 +26,56 @@ fn window_allows_notifications(
     enabled && !input.window_focused && focus == Some(false)
 }
 
+const MAX_NOTIFICATION_COMMAND_GRAPHEMES: usize = 120;
+
+fn format_notification_command(command: &str) -> Option<String> {
+    let sanitized = terminal41::single_line_display_text(command, Some(' '));
+    let flattened = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flattened.is_empty() {
+        return None;
+    }
+    if flattened
+        .grapheme_indices(true)
+        .nth(MAX_NOTIFICATION_COMMAND_GRAPHEMES)
+        .is_none()
+    {
+        return Some(flattened);
+    }
+    let (cut, _) = flattened
+        .grapheme_indices(true)
+        .nth(MAX_NOTIFICATION_COMMAND_GRAPHEMES - 3)
+        .expect("flattened command exceeds the notification grapheme limit");
+    let prefix = flattened[..cut].trim_end();
+    Some(format!("{prefix}..."))
+}
+
+#[derive(Clone, Copy)]
+struct CompletionNotificationPolicy {
+    enabled: bool,
+    display_command_text: bool,
+}
+
 pub(super) fn command_finished(
     host: &WindowHost,
     id: ViewId,
     exit: Option<i64>,
+    command: Option<&str>,
 ) {
     if host.input.window_focused {
         return;
     }
+    let config = config41::config();
+    let policy = CompletionNotificationPolicy {
+        enabled: config.shell_integration.notify_on_finish,
+        display_command_text: config.notification_security.display_command_text,
+    };
     if let Some(message) = completion_message(
         &host.input,
         id,
         host.window.as_ref().map(|window| window.has_focus()),
-        config41::config().shell_integration.notify_on_finish,
+        policy,
         exit,
+        command,
     ) {
         send(message);
     }
@@ -48,19 +85,28 @@ fn completion_message(
     input: &InputRuntime,
     id: ViewId,
     focus: Option<bool>,
-    enabled: bool,
+    policy: CompletionNotificationPolicy,
     exit: Option<i64>,
+    command: Option<&str>,
 ) -> Option<String> {
-    if !window_allows_notifications(input, focus, enabled)
+    if !window_allows_notifications(input, focus, policy.enabled)
         || !input.endpoints.contains_key(&id)
         || input.closing_tabs.contains(&id)
     {
         return None;
     }
-    Some(match exit {
-        Some(0) => "Command finished successfully".into(),
-        Some(code) => format!("Command exited with status {code}"),
-        None => "Command finished".into(),
+    let command = policy
+        .display_command_text
+        .then_some(command)
+        .flatten()
+        .and_then(format_notification_command);
+    Some(match (exit, command) {
+        (Some(0), Some(command)) => format!("Command finished successfully: {command}"),
+        (Some(0), None) => "Command finished successfully".into(),
+        (Some(code), Some(command)) => format!("Command exited with status {code}: {command}"),
+        (Some(code), None) => format!("Command exited with status {code}"),
+        (None, Some(command)) => format!("Command finished: {command}"),
+        (None, None) => "Command finished".into(),
     })
 }
 
@@ -236,7 +282,17 @@ mod tests {
         let input = &mut host.input;
         input.active_tab = Some(ViewId(2));
         let message = |input: &InputRuntime, focus, enabled| {
-            completion_message(input, tab, focus, enabled, Some(23))
+            completion_message(
+                input,
+                tab,
+                focus,
+                CompletionNotificationPolicy {
+                    enabled,
+                    display_command_text: false,
+                },
+                Some(23),
+                Some("cargo test"),
+            )
         };
         input.window_focused = true;
         assert_eq!(message(input, Some(true), true), None);
@@ -254,6 +310,95 @@ mod tests {
         input.closing_tabs.remove(&tab);
         input.endpoints.remove(&tab);
         assert_eq!(message(input, Some(false), true), None);
+    }
+
+    #[test]
+    fn completion_message_includes_formatted_verified_command() {
+        let tab = ViewId(1);
+        let (mut host, _events, _reader) = super::super::test_support::echo_editor_pty(tab);
+        let input = &mut host.input;
+        input.window_focused = false;
+        let msg = |display_command_text, exit, command| {
+            completion_message(
+                input,
+                tab,
+                Some(false),
+                CompletionNotificationPolicy {
+                    enabled: true,
+                    display_command_text,
+                },
+                exit,
+                command,
+            )
+        };
+
+        assert_eq!(
+            msg(false, Some(0), Some("cargo test")).as_deref(),
+            Some("Command finished successfully")
+        );
+        assert_eq!(
+            msg(false, Some(23), Some("cargo test")).as_deref(),
+            Some("Command exited with status 23")
+        );
+        assert_eq!(
+            msg(false, None, Some("cargo test")).as_deref(),
+            Some("Command finished")
+        );
+        assert_eq!(
+            msg(true, Some(0), Some("cargo test")).as_deref(),
+            Some("Command finished successfully: cargo test")
+        );
+        assert_eq!(
+            msg(true, Some(0), None).as_deref(),
+            Some("Command finished successfully")
+        );
+        assert_eq!(
+            msg(true, Some(23), Some("  ls\r\n\t -la  ")).as_deref(),
+            Some("Command exited with status 23: ls -la")
+        );
+        assert_eq!(
+            msg(true, Some(23), None).as_deref(),
+            Some("Command exited with status 23")
+        );
+        assert_eq!(
+            msg(true, None, Some("echo\u{2028}a\u{2029}b\u{202e}c")).as_deref(),
+            Some("Command finished: echo a b c")
+        );
+        assert_eq!(msg(true, None, None).as_deref(), Some("Command finished"));
+        assert_eq!(
+            msg(true, Some(0), Some("   \u{202e}\n\t  ")).as_deref(),
+            Some("Command finished successfully")
+        );
+
+        let exact = "a".repeat(MAX_NOTIFICATION_COMMAND_GRAPHEMES);
+        assert_eq!(
+            msg(true, Some(0), Some(&exact)).as_deref(),
+            Some(format!("Command finished successfully: {exact}").as_str())
+        );
+
+        let emoji = "👩🏽\u{200d}💻";
+        let long_emoji = emoji.repeat(MAX_NOTIFICATION_COMMAND_GRAPHEMES + 1);
+        let expected_emoji = format!(
+            "Command finished successfully: {}...",
+            emoji.repeat(MAX_NOTIFICATION_COMMAND_GRAPHEMES - 3)
+        );
+        assert_eq!(
+            msg(true, Some(0), Some(&long_emoji)).as_deref(),
+            Some(expected_emoji.as_str())
+        );
+
+        let space_at_cut = format!(
+            "{} trailing",
+            "x".repeat(MAX_NOTIFICATION_COMMAND_GRAPHEMES - 4)
+        );
+        let expected_trimmed = format!(
+            "Command finished successfully: {}...",
+            "x".repeat(MAX_NOTIFICATION_COMMAND_GRAPHEMES - 4)
+        );
+        assert_eq!(
+            msg(true, Some(0), Some(&space_at_cut)).as_deref(),
+            Some(expected_trimmed.as_str())
+        );
     }
 
     #[test]
@@ -324,7 +469,13 @@ mod tests {
         let output = read_pty_until(&mut bash.reader, ready.as_bytes(), timeout);
         assert!(output.ends_with(ready.as_bytes()));
         let effects = processor.process_bytes(&mut bash.endpoint.terminal.lock(), &output);
-        assert_eq!(effects.command_finished, Some(23));
+        assert_eq!(
+            effects.command_finished,
+            Some(terminal41::CommandFinished {
+                exit_status: 23,
+                command: Some("sh -c 'printf job%s ready; read answer; exit 23'".into()),
+            })
+        );
         assert_eq!(
             bash.endpoint
                 .foreground

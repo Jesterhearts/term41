@@ -167,8 +167,13 @@ pub(super) fn apply_window_effects(
     if bell {
         host.handle_terminal_bell(tab_id);
     }
-    if let Some(exit) = command_finished {
-        super::notifications::command_finished(host, tab_id, Some(exit.into()));
+    if let Some(finished) = command_finished {
+        super::notifications::command_finished(
+            host,
+            tab_id,
+            Some(finished.exit_status.into()),
+            finished.command.as_deref(),
+        );
     }
     if let Some(mode) = emoji_compatibility_mode {
         info!("emoji compatibility mode: {}", mode.label());
@@ -2120,7 +2125,10 @@ mod tests {
         for i in 1..=1000 {
             let effects = TerminalEffects {
                 resize_request: Some((i, 24)),
-                command_finished: Some(i as i32),
+                command_finished: Some(terminal41::CommandFinished {
+                    exit_status: i as i32,
+                    command: (i % 2 == 0).then(|| format!("cmd {i}")),
+                }),
                 ..Default::default()
             };
             assert!(pending.publish(&writer, effects).is_none());
@@ -2135,7 +2143,13 @@ mod tests {
         let batch = notification.take();
         assert!(batch.bell && batch.input_context_changed);
         assert_eq!(batch.resize_request, Some((1000, 24)));
-        assert_eq!(batch.command_finished, Some(1000));
+        assert_eq!(
+            batch.command_finished,
+            Some(terminal41::CommandFinished {
+                exit_status: 1000,
+                command: Some("cmd 1000".into()),
+            })
+        );
         assert!(batch.reply_error.is_none());
         drop(endpoint);
         let mut term = TestTerm::new_80x24();

@@ -24,6 +24,7 @@ use crate::TerminalMetadata;
 use crate::Viewport;
 use crate::metadata::ObservedCommand;
 use crate::screen;
+use crate::screen::ObservedCommandTrust;
 use crate::screen::grid::RowShift;
 use crate::screen::row::CellSpace;
 use crate::selection;
@@ -776,16 +777,24 @@ pub(crate) fn capture_observed_command(
             .marks
             .authenticated_prompt
             .is_some();
-        let rerunnable = authenticated && command_cells_can_rerun(screen, range, &text).is_some();
+        let trust = if authenticated && command_cells_are_visible(screen, range, &text) {
+            if command_text_can_rerun(&text) {
+                ObservedCommandTrust::Rerunnable
+            } else {
+                ObservedCommandTrust::VerifiedDisplayOnly
+            }
+        } else {
+            ObservedCommandTrust::Unverified
+        };
         Some(ObservedCommand {
             text: (!text.is_empty()).then_some(text),
-            rerunnable,
+            trust,
         })
     };
     // Record empty captures too. A second C marker must not adopt output.
     capture().unwrap_or(ObservedCommand {
         text: None,
-        rerunnable: false,
+        trust: ObservedCommandTrust::Unverified,
     })
 }
 
@@ -813,7 +822,7 @@ pub fn rerun_text_for_prompt(
     let info = rendered_row_info(screen, prompt.rendered_row)?;
     info.row.marks.authenticated_prompt?;
     if let Some(capture) = observed_command(prompt, command_metas, &info) {
-        return capture.rerunnable.then(|| capture.text.clone()).flatten();
+        return capture.rerun_text().map(str::to_owned);
     }
     let prompt_abs = prompt.active_abs_row?;
     if command_metas.get(&prompt_abs)?.finished_at.is_some() {
@@ -821,21 +830,30 @@ pub fn rerun_text_for_prompt(
     }
     let range = rendered_command_text_range(prompt, command_metas, screen)?;
     let text = extract_rendered_range_text(screen, range);
-    command_cells_can_rerun(screen, range, &text)?;
+    if !command_cells_are_visible(screen, range, &text) || !command_text_can_rerun(&text) {
+        return None;
+    }
     Some(text)
 }
 
-fn command_cells_can_rerun(
+fn command_cells_are_visible(
     screen: &Screen,
     range: TextRange,
     text: &str,
-) -> Option<()> {
-    let info = rendered_row_info(screen, range.start.row)?;
-    let last = last_row_in_range(range)?;
+) -> bool {
+    let Some(info) = rendered_row_info(screen, range.start.row) else {
+        return false;
+    };
+    let Some(last) = last_row_in_range(range) else {
+        return false;
+    };
     for index in range.start.row..=last {
-        let row = info
+        let Some(row) = info
             .rows
-            .get(info.local + (index - range.start.row) as usize)?;
+            .get(info.local + (index - range.start.row) as usize)
+        else {
+            return false;
+        };
         let start = if index == range.start.row {
             range.start.col as usize
         } else {
@@ -846,23 +864,24 @@ fn command_cells_can_rerun(
         } else {
             row.wrapped_text_limit()
         };
-        if row
-            .meta
-            .get(start..end)?
+        let Some(meta) = row.meta.get(start..end) else {
+            return false;
+        };
+        if meta
             .iter()
             .any(|cell| cell.attrs.contains(font41::attrs::CellAttrs::HIDDEN))
         {
-            return None;
+            return false;
         }
     }
+    !text.trim().is_empty()
+}
+
+fn command_text_can_rerun(text: &str) -> bool {
     // Bracketed paste strips end markers, including a CSI byte at the
     // end of a UTF-8 character. Never preview text that paste would alter.
-    if text.chars().any(|ch| ch.is_control() && ch != '\n')
-        || text.as_bytes().windows(5).any(|bytes| bytes == b"\x9b201~")
-    {
-        return None;
-    }
-    (!text.trim().is_empty()).then_some(())
+    !text.chars().any(|ch| ch.is_control() && ch != '\n')
+        && !text.as_bytes().windows(5).any(|bytes| bytes == b"\x9b201~")
 }
 
 struct PromptTexts {

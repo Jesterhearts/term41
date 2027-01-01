@@ -121,13 +121,21 @@ fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviationHint>
     })
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default)]
 enum HookOutput {
     #[default]
     Unverified,
-    Running,
-    AwaitingHookFinish,
-    Archived(Instant),
+    Running {
+        prompt_id: u64,
+        command: Option<String>,
+    },
+    AwaitingHookFinish {
+        command: Option<String>,
+    },
+    Archived {
+        started: Instant,
+        command: Option<String>,
+    },
     Finished,
 }
 
@@ -202,8 +210,12 @@ pub(crate) enum MarkerObservation {
         id: u64,
         exit: i32,
         started: Instant,
+        command: Option<String>,
     },
-    AuthenticatedFinish(i32),
+    AuthenticatedFinish {
+        exit: i32,
+        command: Option<String>,
+    },
 }
 
 impl ShellPromptTrust {
@@ -304,22 +316,29 @@ impl ShellPromptTrust {
         let phase = metadata.shell_integration_phase;
         // A nested shell cannot move the hook's output boundaries until a new
         // prompt.
-        match (self.pending.output, action) {
-            (HookOutput::Archived(started), CommandFinished { exit: Some(exit) })
+        match (&self.pending.output, action) {
+            (HookOutput::Archived { .. }, CommandFinished { exit: Some(exit) })
                 if hook && self.matches_token(token) =>
             {
-                self.pending.output = HookOutput::Unverified;
+                let HookOutput::Archived { started, command } =
+                    std::mem::replace(&mut self.pending.output, HookOutput::Unverified)
+                else {
+                    unreachable!();
+                };
                 return MarkerObservation::ArchivedFinish {
                     id: self.config.prompt_id,
                     exit,
                     started,
+                    command,
                 };
             }
-            (HookOutput::Archived(_), CommandFinished { .. }) => return MarkerObservation::Ignore,
-            (HookOutput::Archived(_), CommandStart | OutputStart) => {
-                self.pending.output = HookOutput::Unverified
+            (HookOutput::Archived { .. }, CommandFinished { .. }) => {
+                return MarkerObservation::Ignore;
             }
-            (HookOutput::Finished | HookOutput::AwaitingHookFinish, OutputStart)
+            (HookOutput::Archived { .. }, CommandStart | OutputStart) => {
+                self.pending.output = HookOutput::Unverified;
+            }
+            (HookOutput::Finished | HookOutput::AwaitingHookFinish { .. }, OutputStart)
                 if hook && self.matches_token(token) =>
             {
                 // A prompt theme can replace the prompt while the command hooks
@@ -329,7 +348,9 @@ impl ShellPromptTrust {
                 return MarkerObservation::UnpromptedOutputStart;
             }
             (
-                HookOutput::Running | HookOutput::AwaitingHookFinish | HookOutput::Finished,
+                HookOutput::Running { .. }
+                | HookOutput::AwaitingHookFinish { .. }
+                | HookOutput::Finished,
                 CommandStart | OutputStart,
             )
             | (HookOutput::Finished, CommandFinished { .. }) => return MarkerObservation::Ignore,
@@ -357,11 +378,32 @@ impl ShellPromptTrust {
     }
 
     pub(crate) fn replaces_output_start(&self) -> bool {
-        self.pending.output == HookOutput::Running || self.pending.execution_prompt.is_some()
+        matches!(self.pending.output, HookOutput::Running { .. })
+            || self.pending.execution_prompt.is_some()
     }
 
     pub(crate) fn awaiting_hook_finish(&self) -> bool {
-        self.pending.output == HookOutput::AwaitingHookFinish
+        matches!(self.pending.output, HookOutput::AwaitingHookFinish { .. })
+    }
+
+    pub(crate) fn running_prompt_id(&self) -> Option<u64> {
+        match self.pending.output {
+            HookOutput::Running { prompt_id, .. } => Some(prompt_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_running_command(
+        &mut self,
+        command: Option<String>,
+    ) {
+        if let HookOutput::Running {
+            command: running_command,
+            ..
+        } = &mut self.pending.output
+        {
+            *running_command = command;
+        }
     }
 
     fn observe_prompt_metadata(
@@ -453,14 +495,15 @@ impl ShellPromptTrust {
             .flatten();
         // A second precmd hook can emit D,A before our hook runs.
         // Accept a late finish until the new command starts.
-        self.pending.output = if self.pending.output == HookOutput::AwaitingHookFinish
+        let previous = std::mem::replace(&mut self.pending.output, HookOutput::Unverified);
+        self.pending.output = if let HookOutput::AwaitingHookFinish { command } = previous
             && serial.is_none()
             && let Some(started) = metadata
                 .current_prompt_row
                 .and_then(|row| metadata.command_metas.get(&row))
                 .and_then(|meta| meta.started_at)
         {
-            HookOutput::Archived(started)
+            HookOutput::Archived { started, command }
         } else {
             HookOutput::Unverified
         };
@@ -514,7 +557,10 @@ impl ShellPromptTrust {
             return MarkerObservation::Apply;
         };
         let history_enabled = pending.allows_history && draft_allows_history;
-        self.pending.output = HookOutput::Running;
+        self.pending.output = HookOutput::Running {
+            prompt_id: pending.prompt_id,
+            command: None,
+        };
         if pending.shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
             self.pending.fish_execution_allows_history =
                 Some(self.pending.fish_execution_allows_history.unwrap_or(true) && history_enabled);
@@ -573,19 +619,27 @@ impl ShellPromptTrust {
                 self.history.executed_prompt =
                     Some((prompt, history_enabled && policy == b"fish-history"));
             }
+            let command = match std::mem::replace(&mut self.pending.output, HookOutput::Finished) {
+                HookOutput::Running { command, .. }
+                | HookOutput::AwaitingHookFinish { command } => command,
+                HookOutput::Unverified | HookOutput::Archived { .. } | HookOutput::Finished => None,
+            };
             self.reset_prompt();
             self.pending.output = HookOutput::Finished;
-            return MarkerObservation::AuthenticatedFinish(exit);
+            return MarkerObservation::AuthenticatedFinish { exit, command };
         }
         // An invalid finish cancels pending history permission. The hook can
         // still report the actual end of execution.
         self.draft = ActivePromptDraft::default();
+        let output = match std::mem::replace(&mut self.pending.output, HookOutput::Unverified) {
+            HookOutput::Unverified => HookOutput::Unverified,
+            HookOutput::Running { command, .. }
+            | HookOutput::AwaitingHookFinish { command }
+            | HookOutput::Archived { command, .. } => HookOutput::AwaitingHookFinish { command },
+            HookOutput::Finished => HookOutput::AwaitingHookFinish { command: None },
+        };
         self.pending = PendingExecution {
-            output: if self.pending.output == HookOutput::Unverified {
-                HookOutput::Unverified
-            } else {
-                HookOutput::AwaitingHookFinish
-            },
+            output,
             ..PendingExecution::default()
         };
         MarkerObservation::Apply

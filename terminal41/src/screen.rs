@@ -18,6 +18,7 @@ use smol_str::SmolStr;
 use self::archive::CommandArchive;
 pub(crate) use self::archive::CommandBlock;
 pub(crate) use self::archive::ObservedCommand;
+pub(crate) use self::archive::ObservedCommandTrust;
 pub(crate) use self::archive::command_block_rendered_rows_len;
 pub(super) use self::command_history::CommandBlockCompletion;
 pub(super) use self::command_history::CommandBlockTransition;

@@ -78,6 +78,7 @@ pub use runtime::scripts_dir_path;
 pub use runtime::workspaces_file_path;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
+pub use security::NotificationSecurityConfig;
 pub use security::PermissionPolicy;
 pub use security::ProgramAllowlist;
 pub use security::TerminalLimits;
@@ -381,6 +382,7 @@ pub struct Config {
     /// Color palette (ANSI 16 colors, default fg/bg, cursor, selection).
     pub palette: ColorPalette,
     pub feature_permissions: FeaturePermissions,
+    pub notification_security: NotificationSecurityConfig,
     pub limits: TerminalLimits,
     pub script_permissions: BTreeMap<String, ScriptPermissions>,
     pub compatibility: CompatibilityConfig,
@@ -417,6 +419,7 @@ impl Default for Config {
             font_supersampling: 4,
             palette: ColorPalette::default(),
             feature_permissions: FeaturePermissions::default(),
+            notification_security: NotificationSecurityConfig::default(),
             new_tab_text: '⮒'.to_smolstr(),
             limits: TerminalLimits::default(),
             script_permissions: BTreeMap::new(),
@@ -914,6 +917,26 @@ keybindings = [{ keys = "Ctrl+Shift+W", action = "None", note = "disable" }]
             assert_eq!(perms.kitty_graphics_files, files, "{src}");
             assert_eq!(perms.kitty_graphics_temporary_media, temp_media, "{src}");
         }
+    }
+
+    #[test]
+    fn security_notification_command_text_is_opt_in() {
+        assert!(!parse("").notification_security.display_command_text);
+        let (_, ignored) = crate::schema::parse_config_file(
+            "[security.notifications]\ndisplay_command_text = true\n",
+        )
+        .unwrap();
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert!(
+            parse("[security.notifications]\ndisplay_command_text = true\n")
+                .notification_security
+                .display_command_text
+        );
+        assert!(
+            !parse("[security.notifications]\ndisplay_command_text = \"yes\"\n")
+                .notification_security
+                .display_command_text
+        );
     }
 
     #[test]

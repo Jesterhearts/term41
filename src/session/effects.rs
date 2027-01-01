@@ -71,7 +71,7 @@ pub(crate) struct WindowEffects {
     pub(crate) notification: Option<String>,
     pub(crate) kitty_notifications: terminal41::NotificationBatch,
     pub(crate) pointer_changed: bool,
-    pub(crate) command_finished: Option<i32>,
+    pub(crate) command_finished: Option<terminal41::CommandFinished>,
     pub(crate) emoji_compatibility_mode: Option<config41::EmojiCompatibilityMode>,
     pub(crate) reply_error: Option<io::Error>,
 }
@@ -125,7 +125,9 @@ impl PendingEffects {
             pending.notification = effects.notification;
         }
         pending.resize_request = effects.resize_request.or(pending.resize_request);
-        pending.command_finished = effects.command_finished.or(pending.command_finished);
+        if effects.command_finished.is_some() {
+            pending.command_finished = effects.command_finished;
+        }
         pending.emoji_compatibility_mode = effects
             .emoji_compatibility_mode
             .or(pending.emoji_compatibility_mode);

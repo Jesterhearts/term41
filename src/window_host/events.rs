@@ -141,8 +141,13 @@ impl WindowHost {
                     log::debug!("Could not deliver notification report: {error}");
                 }
             }
-            TabMessage::LaunchCommandFinished(code) => {
-                super::notifications::command_finished(self, id, code.map(i64::from));
+            TabMessage::LaunchCommandFinished { exit, command } => {
+                super::notifications::command_finished(
+                    self,
+                    id,
+                    exit.map(i64::from),
+                    command.as_deref(),
+                );
             }
             TabMessage::TerminalEffects(effects) => apply_window_effects(self, id, effects.take()),
             TabMessage::PtyWriteFailed(error) => {

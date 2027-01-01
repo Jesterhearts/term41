@@ -429,18 +429,19 @@ Because of this, term41 defaults to denying features that let a program either:
 A sensitive feature stays off unless you enable it in `config.toml` or approve each request in a
 terminal-owned dialog.
 
-| Feature                                               | Default                  | Configuration key                         |
-| ----------------------------------------------------- | ------------------------ | ----------------------------------------- |
-| Clipboard read and write (OSC 52, 5522, 1337 `Copy`)  | Ask each time            | `[security.clipboard]` (`read`, `write`)  |
-| Kitty graphics local files (`t=f`)                    | Ask each time            | `security.kitty_graphics.files`           |
-| Kitty graphics temp files and shared memory (`t=t/s`) | Denied                   | `security.kitty_graphics.temporary_media` |
-| File downloads (iTerm2, Kitty OSC 5113)               | Ask and choose save path | Always requires approval                  |
-| VT420 macros (`DECDMAC`, `DECINVM`)                   | Denied                   | `security.features.macros`                |
-| DEC user-defined keys (UDKs)                          | Denied                   | `security.features.udks`                  |
-| Host window resize requests                           | Denied                   | `security.features.host_resize`           |
-| Host desktop notifications (OSC 9, 99, 777)           | Denied                   | `security.features.notifications`         |
-| Screen content checksums (`DECRQCRA`)                 | Denied                   | `security.features.screen_checksums`      |
-| Lua script capabilities                               | Denied per script        | `[security.scripts.<name>]`               |
+| Feature                                               | Default                  | Configuration key                             |
+| ----------------------------------------------------- | ------------------------ | --------------------------------------------- |
+| Clipboard read and write (OSC 52, 5522, 1337 `Copy`)  | Ask each time            | `[security.clipboard]` (`read`, `write`)      |
+| Kitty graphics local files (`t=f`)                    | Ask each time            | `security.kitty_graphics.files`               |
+| Kitty graphics temp files and shared memory (`t=t/s`) | Denied                   | `security.kitty_graphics.temporary_media`     |
+| File downloads (iTerm2, Kitty OSC 5113)               | Ask and choose save path | Always requires approval                      |
+| VT420 macros (`DECDMAC`, `DECINVM`)                   | Denied                   | `security.features.macros`                    |
+| DEC user-defined keys (UDKs)                          | Denied                   | `security.features.udks`                      |
+| Host window resize requests                           | Denied                   | `security.features.host_resize`               |
+| Host desktop notifications (OSC 9, 99, 777)           | Denied                   | `security.features.notifications`             |
+| Command text in completion notifications              | Off                      | `security.notifications.display_command_text` |
+| Screen content checksums (`DECRQCRA`)                 | Denied                   | `security.features.screen_checksums`          |
+| Lua script capabilities                               | Denied per script        | `[security.scripts.<name>]`                   |
 
 ### Opt-in protocol features
 

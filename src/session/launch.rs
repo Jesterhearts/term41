@@ -459,6 +459,7 @@ pub(super) enum CompletionState {
 pub(super) struct LaunchCommandCompletion {
     pub(super) id: ViewId,
     pub(super) events: WindowEventSender,
+    pub(super) command: Option<Arc<str>>,
     pub(super) state: Arc<Mutex<CompletionState>>,
 }
 
@@ -489,7 +490,10 @@ impl LaunchCommandCompletion {
     ) {
         self.events.send(AppEvent::Tab(
             self.id,
-            TabMessage::LaunchCommandFinished(code),
+            TabMessage::LaunchCommandFinished {
+                exit: code,
+                command: self.command.as_deref().map(str::to_owned),
+            },
         ));
     }
 }
@@ -638,16 +642,20 @@ fn spawn_session_inner(
         }
     });
     let child_route = route.clone();
+    let launch_line = command.as_ref().map(launch_command_line);
     // The child can exit before the window thread installs its endpoint.
     // Keep its completion with the session until start_terminal makes it
     // routable.
     let completion = route.retain_on_exit.then(|| LaunchCommandCompletion {
         id,
         events: events.clone(),
+        command: launch_line
+            .as_deref()
+            .filter(|line| !line.is_empty())
+            .map(Arc::from),
         state: Arc::new(Mutex::new(CompletionState::WaitingForEndpoint)),
     });
     let child_completion = completion.clone();
-    let launch_line = command.as_ref().map(launch_command_line);
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         if let Some((spawn, deadline)) = spawn {

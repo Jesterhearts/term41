@@ -98,6 +98,7 @@ pub use crate::dec::udk::ModifierKeyControl;
 pub use crate::dynamic_color::BackgroundColor;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
+pub use crate::effects::CommandFinished;
 pub use crate::effects::ItermDownload;
 pub use crate::effects::KittyFileDenials;
 pub use crate::effects::MAX_PENDING_KITTY_FILE_REPLIES;
@@ -272,6 +273,7 @@ pub use crate::thread::TerminalThread;
 
 #[cfg(test)]
 mod terminal_effects_tests {
+    use crate::CommandFinished;
     use crate::ShellIntegrationPhase;
     use crate::test_support::TestTerm;
 
@@ -333,7 +335,13 @@ mod terminal_effects_tests {
                 format!("\x1b]133;C;term41=local\x07out\x1b]133;D;{exit};term41=local\x07")
                     .as_bytes(),
             );
-            assert_eq!(term.effects.command_finished.take(), Some(exit));
+            assert_eq!(
+                term.effects.command_finished.take(),
+                Some(CommandFinished {
+                    exit_status: exit,
+                    command: None,
+                })
+            );
         }
     }
 
@@ -355,7 +363,13 @@ mod terminal_effects_tests {
         term.process(
             b"\x1b]133;C;term41=local\x07output\x1b]133;D;7;term41=local\x07\x1b]133;A\x07",
         );
-        assert_eq!(term.effects.command_finished.take(), Some(7));
+        assert_eq!(
+            term.effects.command_finished.take(),
+            Some(CommandFinished {
+                exit_status: 7,
+                command: None,
+            })
+        );
         term.process(b"\x1b]133;D;7;term41=local\x07");
         assert_eq!(term.effects.command_finished, None);
     }

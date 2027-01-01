@@ -78,10 +78,38 @@ pub(crate) struct ArchivedObservedCommand {
     pub capture: ObservedCommand,
 }
 
+/// Trust level of command cells captured at command start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservedCommandTrust {
+    /// Unauthenticated prompt, hidden cells, or blank text.
+    Unverified,
+    /// Authenticated visible text that cannot be safely pasted for rerun.
+    VerifiedDisplayOnly,
+    /// Authenticated visible text that is also safe to paste for rerun.
+    Rerunnable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservedCommand {
     pub(crate) text: Option<String>,
-    pub(crate) rerunnable: bool,
+    pub(crate) trust: ObservedCommandTrust,
+}
+
+impl ObservedCommand {
+    pub(crate) fn verified_text(&self) -> Option<&str> {
+        matches!(
+            self.trust,
+            ObservedCommandTrust::VerifiedDisplayOnly | ObservedCommandTrust::Rerunnable
+        )
+        .then_some(self.text.as_deref())
+        .flatten()
+    }
+
+    pub(crate) fn rerun_text(&self) -> Option<&str> {
+        (self.trust == ObservedCommandTrust::Rerunnable)
+            .then_some(self.text.as_deref())
+            .flatten()
+    }
 }
 
 pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {

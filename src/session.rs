@@ -67,6 +67,7 @@ mod tests {
             let completion = LaunchCommandCompletion {
                 id,
                 events: WindowEventSender::Headless(send),
+                command: Some(Arc::from("sleep 1")),
                 state: Arc::new(Mutex::new(CompletionState::WaitingForEndpoint)),
             };
             if endpoint_ready {
@@ -79,7 +80,13 @@ mod tests {
             }
             assert!(matches!(
                 events.try_recv(),
-                Ok(AppEvent::Tab(tab, TabMessage::LaunchCommandFinished(None))) if tab == id
+                Ok(AppEvent::Tab(
+                    tab,
+                    TabMessage::LaunchCommandFinished {
+                        exit: None,
+                        command: Some(command),
+                    }
+                )) if tab == id && command == "sleep 1"
             ));
             assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }

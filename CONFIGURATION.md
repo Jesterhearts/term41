@@ -363,8 +363,10 @@ notify_on_finish = false
 - `hooks` defaults to `false`. Set it to `true` for Bash, Zsh, Fish, PowerShell or Nushell. In
   Nushell, also enable `osc133` and `osc7` under `$env.config.shell_integration`.
 - `notify_on_finish` defaults to `true`. term41 sends a desktop notification when it detects that a
-  command finished while another window had focus. Switching tabs in the same window does not
-  trigger it. The example turns these notifications off.
+  command finished while another window had focus. By default, the notification reports only the
+  completion status; set `security.notifications.display_command_text = true` to include verified
+  command text. Switching tabs in the same window does not trigger it. The example turns these
+  notifications off.
 
 If the system `zshenv` unconditionally changes `ZDOTDIR`, Zsh can skip term41's startup wrapper. Add
 this to the end of the `.zshrc` that Zsh loads in that directory:
@@ -472,6 +474,21 @@ directory on Windows (using the same spelling and case as `std::env::temp_dir()`
 either directory on macOS. Symlinks are rejected. On Unix, temporary files must belong to the
 current user and have one link; another process running as the same user can still replace a name
 between the final check and removal.
+
+### Desktop notifications
+
+By default, command completion notifications report only whether the command succeeded or failed.
+Command lines can contain sensitive arguments that desktop notification services may show on lock
+screens or keep in notification history.
+
+```toml
+[security.notifications]
+display_command_text = false
+```
+
+Set `display_command_text = true` to include the command in completion notifications when term41 can
+verify it (from an authenticated shell prompt or an explicit launch command). Unverified commands
+still report only their completion status.
 
 ### Other program requests
 

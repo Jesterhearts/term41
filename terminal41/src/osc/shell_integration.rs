@@ -4,6 +4,7 @@ use utils41::Instant;
 
 use super::split_osc;
 use crate::ClientView;
+use crate::CommandFinished;
 use crate::CommandMeta;
 use crate::CommandMetas;
 use crate::PaneCore;
@@ -292,16 +293,27 @@ pub(crate) fn apply_transition(
     match transition.observation {
         MarkerObservation::Ignore => return DirtyHint::NONE,
         MarkerObservation::Apply => {}
-        MarkerObservation::ArchivedFinish { id, exit, started } => {
-            effects.command_finished = Some(exit);
+        MarkerObservation::ArchivedFinish {
+            id,
+            exit,
+            started,
+            command,
+        } => {
+            effects.command_finished = Some(CommandFinished {
+                exit_status: exit,
+                command,
+            });
             pane.active
                 .archive
                 .finish_last_prompt(id, exit, started.elapsed());
             return DirtyHint::MARKS;
         }
         MarkerObservation::UnpromptedOutputStart => pane.metadata.current_prompt_row = None,
-        MarkerObservation::AuthenticatedFinish(exit) => {
-            effects.command_finished = Some(exit);
+        MarkerObservation::AuthenticatedFinish { exit, command } => {
+            effects.command_finished = Some(CommandFinished {
+                exit_status: exit,
+                command,
+            });
             record_authenticated_finish(&mut pane.active, pane.metadata.current_prompt_row, exit);
         }
     }
@@ -470,6 +482,20 @@ fn apply_lifecycle(
                     meta.observed_command = Some(crate::prompt::capture_observed_command(
                         screen, prompt_abs, output,
                     ));
+                }
+                if let Some(prompt_id) = trust.running_prompt_id() {
+                    let verified_command = (*current_prompt_row).and_then(|prompt_abs| {
+                        let local = absolute_to_local(screen, prompt_abs)?;
+                        let prompt = screen.grid.rows[local].marks.authenticated_prompt?;
+                        (prompt.id == prompt_id).then_some(())?;
+                        command_metas
+                            .get(&prompt_abs)?
+                            .observed_command
+                            .as_ref()?
+                            .verified_text()
+                            .map(str::to_owned)
+                    });
+                    trust.set_running_command(verified_command);
                 }
                 *shell_integration_phase = ShellIntegrationPhase::Output;
                 // An ordinary C can precede the hook. Archived text extraction
