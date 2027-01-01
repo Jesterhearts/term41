@@ -679,15 +679,16 @@ impl FontSystem {
         true
     }
 
-    /// Recompute cell_width, cell_height, and ascent from the largest loaded
-    /// font metrics and the current effective font_size. Shared by `new()`,
-    /// `reload()`, `sync_loaded_fonts()`, and `set_scale_factor()`.
+    /// Recompute cell_width, cell_height, and ascent from the primary loaded
+    /// non-color ASCII font family (or embedded fallback) and the current
+    /// effective font_size. Shared by `new()`, `reload()`,
+    /// `sync_loaded_fonts()`, and `set_scale_factor()`.
     fn recompute_metrics(&mut self) {
         // A replacement face can change advances even at identical grid
         // metrics.
         self.shape_cache.width_cache.clear();
         let metrics = metrics::font_system_metrics(
-            &self.snapshot.fonts.faces,
+            &self.snapshot.fonts,
             &self.snapshot.final_font,
             self.display.font_size,
         );

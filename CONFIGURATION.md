@@ -62,12 +62,15 @@ original values for these settings.
 - `new_tab_text = "+"` changes the label on the new tab button.
 
 To choose a font, list installed font families in order of preference. Use one quoted string with
-commas between names. term41 uses your configured families in order, followed by the system default
-monospace font, an installed Nerd Font symbol fallback, an auto-detected color emoji font, and the
-embedded Fairfax HD font as a last resort. Emoji presentation prefers color fonts (configured color
-fonts first, then the auto-detected color emoji font) over monochrome fonts, and private-use icons
-prefer the Nerd Font symbol fallback when one is available. Include a font for any extra script
-(such as CJK, Arabic, or Devanagari) or Nerd Font icons you want to display.
+commas between names. term41 uses your configured families in order, followed by a default monospace
+font (checking standard platform monospace families first, then the OS monospace alias), an
+installed Nerd Font symbol fallback, an auto-detected color emoji font, and the embedded Fairfax HD
+font as a last resort. Because `"monospace"` checks standard platform monospace families ahead of
+the OS alias (including Fontconfig aliases on Linux), list your preferred family by name in `fonts`
+when you want a specific font. Emoji presentation prefers color fonts (configured color fonts first,
+then the auto-detected color emoji font) over monochrome fonts, and private-use icons prefer the
+Nerd Font symbol fallback when one is available. Include a font for any extra script (such as CJK,
+Arabic, or Devanagari) or Nerd Font icons you want to display.
 
 ```toml
 fonts = "JetBrains Mono, monospace"

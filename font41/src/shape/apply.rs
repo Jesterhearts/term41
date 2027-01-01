@@ -126,12 +126,16 @@ pub(super) fn apply_shaped_output(
                         )
                     });
 
-            // Non-color faces in `FontSet` (configured families, the default
-            // system monospace fallback, and the Nerd Symbol fallback) are all
-            // included in `font_system_metrics`, so their glyphs render at
-            // native width (`x_scale = 1.0`) without horizontal squeezing.
-            // Cell-width fitting was only needed for unmeasured proportional
-            // system-wide fallback fonts, which are no longer loaded.
+            // Design decision: every face in the bounded static fallback chain
+            // renders at native width (`x_scale = 1.0`) without horizontal
+            // squeezing, even though `font_system_metrics` derives cell width
+            // solely from the primary ASCII text family. We intentionally
+            // accept horizontal overhang into adjacent cells (including for
+            // wide fallback or proportional symbol glyphs) rather than fitting
+            // outlines in the shaping hot path: native width keeps row shaping
+            // free of per-glyph outline bounds walks, preserves Powerline and
+            // Nerd Font seams, and avoids distorting glyphs that extend past
+            // one cell.
             state.result.push(ShapedGlyph {
                 glyph_id,
                 font_id: inputs.font_id,

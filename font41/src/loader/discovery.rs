@@ -478,12 +478,17 @@ const PLATFORM_MONOSPACE_FAMILIES: &[&str] = &[
     "Courier New",
 ];
 
-// `fontdb::Database::load_system_fonts()` leaves `Family::Monospace` at
-// "Courier New" on macOS and Windows, so query the platform's standard
-// monospace families before falling back to `Family::Monospace`. On Linux and
-// other Unix platforms, `fontdb` reads Fontconfig's monospace alias into
-// `Family::Monospace`, so check `Family::Monospace` first.
-const PREFER_PLATFORM_MONOSPACE_LIST: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+// Query the platform's standard monospace families before falling back to
+// `fontdb`'s existing `Family::Monospace` alias on every platform. On macOS
+// and Windows `fontdb` leaves `Family::Monospace` at "Courier New"; on Linux
+// and other Fontconfig Unix systems `fontdb` applies `<alias>` entries in
+// last-wins order, which lets late fallback configs (such as
+// `69-urw-nimbus-mono-ps.conf`) overwrite `60-latin.conf` and user configs
+// with legacy PostScript fonts. Checking `PLATFORM_MONOSPACE_FAMILIES` first
+// avoids that mis-selection without adding a Fontconfig parser dependency or
+// spawning `fc-match`, while still preserving a validated `Family::Monospace`
+// alias when no platform family is installed. Users who want a different
+// family can set `fonts = "..."` in config.
 
 #[cfg(target_os = "macos")]
 const PLATFORM_COLOR_EMOJI_FAMILIES: &[&str] = &["apple color emoji"];
@@ -604,26 +609,16 @@ fn load_family_variant<'a>(
 }
 
 fn configure_default_monospace_family(db: &mut fontdb::Database) {
-    configure_default_monospace_family_with(
-        db,
-        PLATFORM_MONOSPACE_FAMILIES,
-        PREFER_PLATFORM_MONOSPACE_LIST,
-    );
+    configure_default_monospace_family_with(db, PLATFORM_MONOSPACE_FAMILIES);
 }
 
 fn configure_default_monospace_family_with(
     db: &mut fontdb::Database,
     platform_families: &[&str],
-    prefer_platform_list: bool,
 ) {
-    // Preserve an already-valid `Family::Monospace` alias instead of rewriting
-    // it to `face.families[0]`, which could collide with another face when
-    // Fontconfig matched a localized or secondary family name.
-    if !prefer_platform_list
-        && eligible_monospace_regular_id(db, &fontdb::Family::Monospace).is_some()
-    {
-        return;
-    }
+    // Prefer a known platform monospace family when installed; otherwise leave
+    // `Family::Monospace` untouched so any already-valid localized or
+    // secondary alias is preserved without rewriting it to `face.families[0]`.
     if let Some(family) = find_platform_monospace(db, platform_families) {
         db.set_monospace_family(family);
     }
@@ -1553,26 +1548,25 @@ mod tests {
     fn resolved_monospace_family(
         db: &fontdb::Database,
         platform_families: &[&str],
-        prefer_platform_list: bool,
     ) -> Option<String> {
         let mut db = db.clone();
-        configure_default_monospace_family_with(&mut db, platform_families, prefer_platform_list);
+        configure_default_monospace_family_with(&mut db, platform_families);
         let id = eligible_monospace_regular_id(&db, &fontdb::Family::Monospace)?;
         db.face(id)?.families.first().map(|(name, _)| name.clone())
     }
 
     #[test]
-    fn default_monospace_prefers_platform_list_on_mac_and_windows_and_fontconfig_on_unix() {
+    fn default_monospace_prefers_platform_list_before_fontdb_alias() {
         let mut db = fontdb::Database::new();
         db.push_face_info(monospaced_ascii_face("Courier New"));
         db.push_face_info(monospaced_ascii_face("Menlo"));
         db.push_face_info(monospaced_ascii_face("Consolas"));
-        db.push_face_info(monospaced_ascii_face("Custom Fontconfig Mono"));
-        db.set_monospace_family("Custom Fontconfig Mono");
+        db.push_face_info(monospaced_ascii_face("Liberation Mono"));
+        db.push_face_info(monospaced_ascii_face("Nimbus Mono PS"));
+        db.set_monospace_family("Nimbus Mono PS");
 
-        // macOS/Windows mode prefers platform list ahead of generic Monospace.
         assert_eq!(
-            resolved_monospace_family(&db, &["Menlo", "SF Mono", "Monaco", "Courier New"], true)
+            resolved_monospace_family(&db, &["Menlo", "SF Mono", "Monaco", "Courier New"])
                 .as_deref(),
             Some("Menlo")
         );
@@ -1580,21 +1574,22 @@ mod tests {
             resolved_monospace_family(
                 &db,
                 &["Cascadia Mono", "Cascadia Code", "Consolas", "Courier New"],
-                true
             )
             .as_deref(),
             Some("Consolas")
         );
-
-        // Linux/Unix mode prefers Fontconfig's Family::Monospace first.
+        // On Linux, preferring the platform list avoids fontdb's last-wins
+        // monospace alias (such as Nimbus Mono PS from late Fontconfig files).
         assert_eq!(
-            resolved_monospace_family(
-                &db,
-                &["DejaVu Sans Mono", "Liberation Mono", "Courier New"],
-                false
-            )
-            .as_deref(),
-            Some("Custom Fontconfig Mono")
+            resolved_monospace_family(&db, &["DejaVu Sans Mono", "Liberation Mono", "Courier New"])
+                .as_deref(),
+            Some("Liberation Mono")
+        );
+        // When no platform list family is installed, keep the existing
+        // validated Family::Monospace alias.
+        assert_eq!(
+            resolved_monospace_family(&db, &["Missing"]).as_deref(),
+            Some("Nimbus Mono PS")
         );
     }
 
@@ -1611,14 +1606,14 @@ mod tests {
         // platform monospace matches either, discovery returns None so
         // embedded Fairfax HD serves as the fallback without scanning every
         // installed font.
-        assert_eq!(resolved_monospace_family(&db, &["Missing"], false), None);
+        assert_eq!(resolved_monospace_family(&db, &["Missing"]), None);
         assert!(load_fonts_from_database(&db, None).families.is_empty());
 
         // When a valid monospaced platform family exists, it replaces the
         // proportional alias.
         db.push_face_info(monospaced_ascii_face("DejaVu Sans Mono"));
         assert_eq!(
-            resolved_monospace_family(&db, &["DejaVu Sans Mono"], false).as_deref(),
+            resolved_monospace_family(&db, &["DejaVu Sans Mono"]).as_deref(),
             Some("DejaVu Sans Mono")
         );
     }
@@ -1636,17 +1631,21 @@ mod tests {
         let localized_id = db.push_face_info(localized);
         db.set_monospace_family("LocalizedMono");
 
-        // Preserves the validated alias on Unix without rewriting it to
-        // `SharedFirst` (which would collide with the proportional face).
-        let mut unix_db = db.clone();
-        configure_default_monospace_family_with(&mut unix_db, &["DejaVu Sans Mono"], false);
+        // Preserves the validated secondary alias when no platform list entry
+        // matches, without rewriting it to `SharedFirst` (which collides with
+        // the proportional face).
+        let mut fallback_db = db.clone();
+        configure_default_monospace_family_with(&mut fallback_db, &["Missing"]);
         assert_eq!(
-            eligible_monospace_regular_id(&unix_db, &fontdb::Family::Monospace),
+            eligible_monospace_regular_id(&fallback_db, &fontdb::Family::Monospace),
             Some(localized_id)
         );
-        assert_eq!(load_fonts_from_database(&unix_db, None).families.len(), 1);
         assert_eq!(
-            load_fonts_from_database(&unix_db, Some("monospace"))
+            load_fonts_from_database(&fallback_db, None).families.len(),
+            1
+        );
+        assert_eq!(
+            load_fonts_from_database(&fallback_db, Some("monospace"))
                 .families
                 .len(),
             1
@@ -1669,15 +1668,6 @@ mod tests {
                 .families
                 .len(),
             2
-        );
-
-        // Also preserves the validated alias when no platform list entry
-        // exists.
-        let mut platform_db = db;
-        configure_default_monospace_family_with(&mut platform_db, &["Missing"], true);
-        assert_eq!(
-            eligible_monospace_regular_id(&platform_db, &fontdb::Family::Monospace),
-            Some(localized_id)
         );
     }
 
@@ -1816,12 +1806,12 @@ mod tests {
         // through.
         db.set_monospace_family("Symbol Mono");
         assert_eq!(
-            resolved_monospace_family(&db, &["Condensed Mono", "Color Mono", "Real Mono"], false)
+            resolved_monospace_family(&db, &["Condensed Mono", "Color Mono", "Real Mono"])
                 .as_deref(),
             Some("Real Mono")
         );
         assert_eq!(
-            resolved_monospace_family(&db, &["Condensed Mono", "Color Mono", "Symbol Mono"], true),
+            resolved_monospace_family(&db, &["Condensed Mono", "Color Mono", "Symbol Mono"]),
             None
         );
     }
