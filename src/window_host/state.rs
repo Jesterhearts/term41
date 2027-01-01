@@ -1187,7 +1187,6 @@ impl WindowHost {
                 reset_job_watches: false,
                 tab_focus_generation: 0,
                 pending_tab_focus: None,
-                new_tab_input: None,
                 endpoints: init.endpoints,
                 closing_tabs: Default::default(),
                 active_tab: init.active_tab,
@@ -1295,7 +1294,6 @@ pub(crate) struct InputRuntime {
     pub(crate) active_tab: Option<ViewId>,
     pub(crate) tab_focus_generation: u64,
     pub(crate) pending_tab_focus: Option<u64>,
-    pub(crate) new_tab_input: Option<NewTabInput>,
     pub(in crate::window_host) window_hidden: bool,
     pub(in crate::window_host) window_focused: bool,
     pub(crate) launch_environment: Option<LaunchEnvironment>,
@@ -1312,71 +1310,6 @@ impl InputRuntime {
         tab: ViewId,
     ) -> bool {
         self.endpoints.contains_key(&tab) && !self.closing_tabs.contains(&tab)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct NewTabInput {
-    pub(crate) events: Vec<NewTabEvent>,
-    pub(crate) overflowed: bool,
-    pub(crate) preedit: Option<PendingPreedit>,
-}
-
-pub(crate) struct PendingPreedit {
-    pub(super) text: String,
-    pub(super) cursor: Option<(usize, usize)>,
-}
-
-pub(crate) enum NewTabEvent {
-    Input {
-        event: winit::event::WindowEvent,
-        modifiers: ModifiersState,
-        lock_keys: terminal41::KittyKeys,
-        physical_modifiers: PhysicalModifierState,
-        ime_preedit_active: bool,
-    },
-    ImeCommit(String),
-    Open {
-        launch: crate::session::SessionLaunch,
-        placement: super::NewTabPlacement,
-    },
-    OpenFromActiveTab,
-    OpenFromShortcut,
-    Split(term41::split::SplitAxis),
-    #[cfg(test)]
-    TestKey {
-        key: Key,
-        code: winit::keyboard::KeyCode,
-        modifiers: ModifiersState,
-    },
-}
-
-impl NewTabEvent {
-    pub(crate) fn opens_tab(&self) -> bool {
-        matches!(
-            self,
-            Self::Open { .. } | Self::OpenFromActiveTab | Self::OpenFromShortcut | Self::Split(_)
-        )
-    }
-}
-
-impl NewTabInput {
-    pub(crate) fn has_queued_events(&self) -> bool {
-        self.overflowed || !self.events.is_empty()
-    }
-
-    pub(crate) fn push(
-        &mut self,
-        event: NewTabEvent,
-    ) {
-        if self.events.len() == 128 {
-            self.overflowed = true;
-            self.events.retain(NewTabEvent::opens_tab);
-            self.preedit = None;
-        }
-        if self.events.len() < 128 && (!self.overflowed || event.opens_tab()) {
-            self.events.push(event);
-        }
     }
 }
 
@@ -1456,7 +1389,6 @@ pub(crate) enum ImeOwner {
         // composition.
         editor_prompt: Option<u64>,
     },
-    PendingTab,
     Canceled,
 }
 
@@ -1853,13 +1785,6 @@ fn modal_priority(
     } else {
         recording.map(|_| ModalInput::Recording)
     }
-}
-
-pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
-    if let Some(modal) = host.modals.active_modal() {
-        return Some(InputOverlay::Modal(modal));
-    }
-    input_overlay_from_state(&host.modals, &host.render.input_state.lock())
 }
 
 pub(super) fn input_overlay_from_state(

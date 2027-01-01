@@ -25,15 +25,11 @@ use winit::event::ElementState;
 use winit::event::MouseScrollDelta;
 use winit::event::WindowEvent;
 use winit::keyboard::Key;
-#[cfg(test)]
-use winit::keyboard::PhysicalKey;
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::window::Window;
 
 use super::CommandMessage;
 use super::ImeOwner;
-use super::NewTabEvent;
 use super::PhysicalModifierState;
 use super::TabMessage;
 use super::ViewId;
@@ -319,14 +315,6 @@ impl WindowHost {
         Ok(())
     }
 
-    pub(crate) fn handle_window_event(
-        &mut self,
-        event: WindowEvent,
-        over_another_bar: bool,
-    ) {
-        self.handle_window_event_with_preedit(event, over_another_bar, None);
-    }
-
     /// Apply a retained startup window-manager state event without sending
     /// keyboard, focus, DEC modifier, or pointer reports to the PTY even if
     /// the first software frame already painted during window assembly.
@@ -378,15 +366,14 @@ impl WindowHost {
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::Ime(winit::event::Ime::Preedit(..) | winit::event::Ime::Commit(_)) => {}
-            other => self.handle_window_event_with_preedit(other, false, None),
+            other => self.handle_window_event(other, false),
         }
     }
 
-    pub(super) fn handle_window_event_with_preedit(
+    pub(crate) fn handle_window_event(
         &mut self,
         event: WindowEvent,
         over_another_bar: bool,
-        queued_preedit: Option<bool>,
     ) {
         if !self.is_launch_presented() {
             // Intentional policy: drop user input until the first frame is
@@ -437,52 +424,10 @@ impl WindowHost {
             self.handle_ime_event(ime);
             return;
         }
-        let composition_awaits_replay =
-            queued_preedit.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab);
-        if !composition_awaits_replay
-            && matches!(
-                self.keyboard.ime_owner,
-                Some(ImeOwner::Tab { .. } | ImeOwner::PendingTab)
-            )
+        if matches!(self.keyboard.ime_owner, Some(ImeOwner::Tab { .. }))
             && matches!(event, WindowEvent::MouseInput { .. })
         {
             self.cancel_stale_ime_owner(super::input::active_ime_owner(self));
-        }
-        if let WindowEvent::KeyboardInput {
-            event: key,
-            is_synthetic,
-            ..
-        } = &event
-            && self.should_buffer_tab_key(key.physical_key, key.state, key.repeat, *is_synthetic)
-        {
-            let modifiers = self.keyboard.modifiers;
-            let event = if key.state == ElementState::Pressed
-                && !key.repeat
-                && super::input::is_dedicated_new_tab_shortcut(
-                    self,
-                    &key.logical_key,
-                    &key.key_without_modifiers(),
-                    key.physical_key,
-                    modifiers,
-                ) {
-                NewTabEvent::OpenFromShortcut
-            } else {
-                let ime_preedit_active = queued_preedit.unwrap_or_else(|| {
-                    self.keyboard.ime_preedit_active
-                        && self.keyboard.ime_owner == Some(ImeOwner::PendingTab)
-                });
-                NewTabEvent::Input {
-                    event,
-                    modifiers,
-                    lock_keys: self.keyboard.lock_keys,
-                    physical_modifiers: self.keyboard.physical_modifiers,
-                    ime_preedit_active,
-                }
-            };
-            if let Some(input) = &mut self.input.new_tab_input {
-                input.push(event);
-            }
-            return;
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -540,9 +485,6 @@ impl WindowHost {
                     self.reset_transient_interaction(InteractionResetScope::FocusLost {
                         keep_tab_drag,
                     });
-                    self.cancel_pending_tab_input(
-                        "Queued input canceled when the window lost focus",
-                    );
                     self.keyboard.modifiers = Default::default();
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     let tabs: Vec<_> = self.input.endpoints.keys().copied().collect();
@@ -590,7 +532,7 @@ impl WindowHost {
                     crate::window_host::mouse::finish_tab_drag(self);
                     return;
                 }
-                handle_key_event(self, event, queued_preedit);
+                handle_key_event(self, event);
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {

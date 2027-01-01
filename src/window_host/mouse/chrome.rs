@@ -432,7 +432,7 @@ fn split_layout_matches_window(
 ) -> bool {
     match host.input.active_tab {
         Some(active) => split_layout.pane_rect(active).is_some(),
-        None if host.input.new_tab_input.is_some() => state
+        None if host.input.pending_tab_focus.is_some() => state
             .last_presented_tab
             .is_some_and(|presented| split_layout.pane_rect(presented).is_some()),
         None => false,

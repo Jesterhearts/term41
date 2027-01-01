@@ -616,7 +616,7 @@ mod tests {
         let home = std::env::temp_dir().join(format!("term41-palette-home-{}", std::process::id()));
         let work = home.join("work");
         std::fs::create_dir_all(&work).unwrap();
-        host.input.new_tab_input = None;
+        host.input.pending_tab_focus = None;
         host.input.active_tab = Some(tab);
         host.input
             .endpoints

@@ -46,6 +46,7 @@ pub(crate) struct TabLaunches {
     queued: VecDeque<QueuedTabLaunch>,
     pub(crate) pending: Option<PendingTabLaunch>,
     advancing: bool,
+    #[cfg(test)]
     pub(crate) failure_count: u64,
     #[cfg(test)]
     pub(crate) pause_spawns: bool,
@@ -160,7 +161,6 @@ impl WindowHost {
     pub(crate) fn can_advance_tab_launches(&self) -> bool {
         !self.session.should_exit
             && !self.session.close.blocks_child_exit()
-            && self.session.replay_depth == 0
             && !self.session.tab_launches.spawns_paused()
     }
 
@@ -244,11 +244,17 @@ impl WindowHost {
         focus_request: u64,
         error: LaunchFailure,
     ) {
-        self.session.tab_launches.failure_count =
-            self.session.tab_launches.failure_count.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.session.tab_launches.failure_count =
+                self.session.tab_launches.failure_count.wrapping_add(1);
+        }
         let tab_id = self.active_session_tab().map(|tab| tab.id);
-        let input = self.finish_tab_focus(focus_request, tab_id);
-        self.handle_tab_launch_failure("Could not open tab", error, input);
+        self.finish_tab_focus(focus_request, tab_id);
+        super::interaction::show_toast(
+            self,
+            format!("Could not open tab: {}", error.user_message()),
+        );
         self.exit_if_no_tabs_or_launches();
         self.drain_child_exit_notifications();
     }
@@ -426,7 +432,7 @@ impl WindowHost {
             self.sync_gpu_scene();
         }
         self.update_monitor_size(true);
-        let input = self.finish_tab_focus(focus_request, Some(id));
+        self.finish_tab_focus(focus_request, Some(id));
         // If an older launch replaced a departed last tab while a newer focus
         // request is pending, leave active input on the fallback tab.
         if first_tab && !requested_focus {
@@ -434,19 +440,19 @@ impl WindowHost {
         }
         super::events::sync_all_tab_visibilities(self);
         if let Err(error) = session.start_terminal.start() {
-            self.handle_tab_launch_failure(
-                "Could not start terminal",
-                LaunchFailure::PossiblyStarted(error.to_string()),
-                input,
+            super::interaction::show_toast(
+                self,
+                format!(
+                    "Could not start terminal: {}",
+                    LaunchFailure::PossiblyStarted(error.to_string()).user_message()
+                ),
             );
-            // Queued replacement opens are already enqueued synchronously
-            // above, so removing the failed tab keeps the window open while
-            // they run.
+            // Removing the failed tab restores focus to a surviving tab or
+            // keeps the window open while any queued launches run.
             self.close_pane_id(id);
             self.drain_child_exit_notifications();
             return;
         }
-        self.replay_pending_tab_input(id, input);
         self.sync_active_script_and_title();
         self.request_frame_after_session_change();
         self.drain_child_exit_notifications();
@@ -473,11 +479,10 @@ mod tests {
         window.install_test_tabs(vec![first_tab, second_tab]);
 
         let second_tab_id = window.session.splits.tab_id_for_pane(second).unwrap();
-        // Start an async tab launch and queue typing into it.
-        window.input.new_tab_input = Some(Default::default());
+        // Start an async tab launch and attempt input before its PTY is ready.
         let focus_request = window.begin_tab_focus();
         super::super::events::activate_input_tab(&mut window, None);
-        window.handle_window_event(WindowEvent::Ime(Ime::Commit("abandoned".into())), false);
+        window.handle_window_event(WindowEvent::Ime(Ime::Commit("dropped".into())), false);
 
         // User switches to tab 2 before the new tab arrives.
         super::super::events::select_input_tab(&mut window, second_tab_id);
@@ -543,15 +548,7 @@ mod tests {
     fn a_failed_last_worker_keeps_the_window_open_until_queued_replacements_finish() {
         let (mut window, _) = headless_host();
         let [first, second] = [ViewId(1), ViewId(2)];
-        window.input.new_tab_input = Some(Default::default());
         let focus_request = window.begin_tab_focus();
-        // Queue a follow-up NewTab while the first launch is still running.
-        window.input.new_tab_input.as_mut().unwrap().push(
-            crate::window_host::state::NewTabEvent::Open {
-                launch: session::SessionLaunch::default(),
-                placement: NewTabPlacement::End,
-            },
-        );
         // Prevent the follow-up launch from finishing synchronously before our
         // assertion.
         let (finish_replacement, replacement_rx) = mpsc::channel();

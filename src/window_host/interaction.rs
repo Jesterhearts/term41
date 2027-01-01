@@ -246,10 +246,7 @@ impl WindowHost {
                 }
                 InteractionResetScope::FocusLost { keep_tab_drag } => {
                     self.keyboard.ime_preedit_active = false;
-                    if matches!(
-                        self.keyboard.ime_owner,
-                        Some(super::ImeOwner::Tab { .. } | super::ImeOwner::PendingTab)
-                    ) {
+                    if matches!(self.keyboard.ime_owner, Some(super::ImeOwner::Tab { .. })) {
                         self.keyboard.ime_owner = Some(super::ImeOwner::Canceled);
                         state.preedit = None;
                     }

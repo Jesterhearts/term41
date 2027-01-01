@@ -341,7 +341,6 @@ pub(super) fn search_query_key<'a>(
 pub(crate) fn handle_key_event(
     host: &mut WindowHost,
     event: KeyEvent,
-    queued_preedit: Option<bool>,
 ) {
     let key_without_modifiers = event.key_without_modifiers();
     handle_platform_key_press(
@@ -353,7 +352,6 @@ pub(crate) fn handle_key_event(
         key_without_modifiers,
         event.text.as_deref(),
         event.text_with_all_modifiers(),
-        queued_preedit,
     );
 }
 
@@ -366,7 +364,6 @@ fn handle_platform_key_press(
     key_without_modifiers: Key,
     text: Option<&str>,
     modified_text: Option<&str>,
-    queued_preedit: Option<bool>,
 ) {
     if !matches!(
         key,
@@ -391,7 +388,7 @@ fn handle_platform_key_press(
         text.or(modified_text)
     }
     .map(smol_str::SmolStr::new);
-    handle_key_press_with_preedit(
+    handle_key_press_inner(
         host,
         key,
         location,
@@ -399,7 +396,6 @@ fn handle_platform_key_press(
         repeat,
         key_without_modifiers,
         text,
-        queued_preedit,
         true,
     );
 }
@@ -442,30 +438,6 @@ fn normalized_local_key<'a>(
     }
 }
 
-pub(super) fn is_dedicated_new_tab_shortcut(
-    host: &WindowHost,
-    key: &Key,
-    key_without_modifiers: &Key,
-    physical: PhysicalKey,
-    modifiers: ModifiersState,
-) -> bool {
-    let latin_key = latin_shortcut_letter(key.into(), physical.into())
-        .map(|ch| Key::Character(ch.to_string().into()));
-    let local_key = normalized_local_key(key, latin_key.as_ref(), modifiers);
-    // These keys might edit Find when replayed. Keep the original input
-    // instead of committing to a tab open before its destination is known.
-    if search_query_key(local_key, modifiers).is_some() {
-        return false;
-    }
-    lookup_binding(
-        &host.session.config.keybindings,
-        key,
-        key_without_modifiers,
-        latin_key.as_ref(),
-        modifiers,
-    ) == Some(Action::NewTab)
-}
-
 fn is_standalone_modifier(key: &Key) -> bool {
     matches!(
         key,
@@ -491,7 +463,7 @@ pub(super) fn handle_key_press(
     key_without_modifiers: Key,
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
-    handle_key_press_with_preedit(
+    handle_key_press_inner(
         host,
         key,
         location,
@@ -499,12 +471,11 @@ pub(super) fn handle_key_press(
         repeat,
         key_without_modifiers,
         text_with_all_modifiers,
-        None,
         false,
     );
 }
 
-fn handle_key_press_with_preedit(
+fn handle_key_press_inner(
     host: &mut WindowHost,
     key: Key,
     location: KeyLocation,
@@ -512,7 +483,6 @@ fn handle_key_press_with_preedit(
     repeat: bool,
     key_without_modifiers: Key,
     text_with_all_modifiers: Option<smol_str::SmolStr>,
-    queued_preedit: Option<bool>,
     validate_ime_owner: bool,
 ) {
     let fresh_non_modifier = !repeat && !is_standalone_modifier(&key);
@@ -544,9 +514,7 @@ fn handle_key_press_with_preedit(
         &routing.editor_config,
         Some((&key, modifiers)),
     );
-    if validate_ime_owner
-        && !(queued_preedit.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab))
-    {
+    if validate_ime_owner {
         host.cancel_stale_ime_owner(target.ime_owner(&host.input));
     }
     if let InputTarget::Overlay(menu @ (InputOverlay::TabMenu | InputOverlay::GutterMenu)) = target
@@ -555,6 +523,14 @@ fn handle_key_press_with_preedit(
         return;
     }
     if matches!(target, InputTarget::Unassigned) && host.input.active_tab.is_none() {
+        if !repeat
+            && host.input.pending_tab_focus.is_some()
+            && routing.binding == Some(Action::NewTab)
+        {
+            host.keyboard.local_keys.remove(&physical);
+            super::events::open_input_tab(host);
+            host.notify_interaction_changed();
+        }
         return;
     }
     let owner = target.local_key_owner();
@@ -643,7 +619,6 @@ fn handle_key_press_with_preedit(
             InputSource::Keyboard
         },
         text_with_all_modifiers.as_ref(),
-        queued_preedit,
         interrupt_key,
     ) else {
         return;
@@ -848,7 +823,7 @@ pub(crate) fn handle_modifiers_changed(
             tab,
             owner: LocalKeyOwner::Terminal(_),
             ..
-        } if host.input.new_tab_input.is_none() => Some(tab),
+        } => Some(tab),
         _ => None,
     };
     let old = host.keyboard.modifiers;
@@ -1025,7 +1000,6 @@ pub(super) fn route_local_input(
         key,
         source,
         produced_text,
-        None,
         interrupt_key,
     )
 }
@@ -1037,7 +1011,6 @@ fn route_input(
     key: &Key,
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
-    queued_preedit: Option<bool>,
     interrupt_key: Option<&Key>,
 ) -> Option<ViewId> {
     let modifiers = source.modifiers(&host.keyboard);
@@ -1049,10 +1022,8 @@ fn route_input(
                 ModalInput::Permission | ModalInput::Confirmation
             ))
         )
-        && queued_preedit.unwrap_or_else(|| {
-            host.keyboard.ime_preedit_active
-                && host.keyboard.ime_owner == Some(target.ime_owner(&host.input))
-        })
+        && host.keyboard.ime_preedit_active
+        && host.keyboard.ime_owner == Some(target.ime_owner(&host.input))
     {
         return None;
     }
@@ -1205,7 +1176,6 @@ impl InputTarget {
                 owner,
                 editor_prompt,
             },
-            (Self::Unassigned, None) if input.new_tab_input.is_some() => ImeOwner::PendingTab,
             _ => ImeOwner::Canceled,
         }
     }
@@ -1305,16 +1275,8 @@ pub(super) fn handle_ime_commit_for_target(
     host.keyboard.rejected_paste_submit = None;
     let key = Key::Character(text.into());
     let config = super::command_runtime::command_editor_config(&host.render);
-    let Some(tab_id) = route_input(
-        host,
-        target,
-        &config,
-        &key,
-        InputSource::Ime,
-        None,
-        None,
-        None,
-    ) else {
+    let Some(tab_id) = route_input(host, target, &config, &key, InputSource::Ime, None, None)
+    else {
         return;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -1587,35 +1549,6 @@ mod tests {
         fx.process_terminal_bytes(b"\x1b<");
         handle_ime_commit(&mut fx.host, "\u{754c}");
         assert_eq!(fx.capture_pty(), "\u{754c}\x1b[0;1;30028u|".as_bytes());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn replayed_keys_follow_preedit_at_arrival_instead_of_preedit_at_launch() {
-        let mut fx = HostFixture::echo_default();
-
-        fx.ime_preedit("next", None);
-        let press = |fx: &mut HostFixture, text: &str, code, queued_preedit| {
-            handle_platform_key_press(
-                &mut fx.host,
-                Key::Character(text.into()),
-                KeyLocation::Standard,
-                PhysicalKey::Code(code),
-                false,
-                Key::Character(text.into()),
-                Some(text),
-                Some(text),
-                queued_preedit,
-            );
-        };
-        press(&mut fx, "a", KeyCode::KeyA, Some(false));
-        press(&mut fx, "b", KeyCode::KeyB, None);
-        assert!(fx.host.keyboard.ime_preedit_active);
-        fx.ime_preedit("", None);
-        press(&mut fx, "c", KeyCode::KeyC, Some(true));
-        press(&mut fx, "d", KeyCode::KeyD, None);
-
-        assert_eq!(fx.capture_pty(), b"ad|");
     }
 
     #[test]
@@ -1945,48 +1878,6 @@ mod tests {
             assert_eq!(terminal.search().mode(), terminal41::SearchMode::Regex);
             assert_eq!(terminal.search().matches().len(), 2);
         }
-    }
-
-    #[test]
-    fn non_latin_ctrl_r_bound_to_new_tab_is_not_classified_as_dedicated_shortcut() {
-        let (mut host, _) = headless_host();
-        host.session.config.keybindings = Keybindings::from_config(vec![
-            config41::keybindings::Keybinding {
-                key: config41::keybindings::KeySpec::Char('r'),
-                mods: ModifiersState::CONTROL.into(),
-                action: Some(Action::NewTab),
-            },
-            config41::keybindings::Keybinding {
-                key: config41::keybindings::KeySpec::Char('t'),
-                mods: ModifiersState::CONTROL.into(),
-                action: Some(Action::NewTab),
-            },
-        ]);
-
-        let latin_r = Key::Character("r".into());
-        let cyrillic_ka = Key::Character("\u{043a}".into());
-        let cyrillic_ie = Key::Character("\u{0435}".into());
-        assert!(!is_dedicated_new_tab_shortcut(
-            &host,
-            &latin_r,
-            &latin_r,
-            PhysicalKey::Code(KeyCode::KeyR),
-            ModifiersState::CONTROL,
-        ));
-        assert!(!is_dedicated_new_tab_shortcut(
-            &host,
-            &cyrillic_ka,
-            &cyrillic_ka,
-            PhysicalKey::Code(KeyCode::KeyR),
-            ModifiersState::CONTROL,
-        ));
-        assert!(is_dedicated_new_tab_shortcut(
-            &host,
-            &cyrillic_ie,
-            &cyrillic_ie,
-            PhysicalKey::Code(KeyCode::KeyT),
-            ModifiersState::CONTROL,
-        ));
     }
 
     #[test]
@@ -4142,7 +4033,6 @@ mod tests {
                         key.clone(),
                         text,
                         modified,
-                        None,
                     );
                 };
             press(&mut fx, false, None, None);
@@ -4180,7 +4070,6 @@ mod tests {
                 key.clone(),
                 text,
                 text,
-                None,
             );
             fx.release_key(KeyCode::Space);
             assert_eq!(

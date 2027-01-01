@@ -117,8 +117,6 @@ pub(crate) struct WindowSession {
     pub(crate) software_background_retry_at: Option<Instant>,
     pub(crate) close: WindowClose,
     pub(crate) pending_departures: usize,
-    pub(crate) pending_replay_opens: usize,
-    pub(crate) replay_depth: usize,
     pub(crate) pending_config_tabs: std::collections::VecDeque<(ViewId, Option<u32>)>,
     pub(crate) awaiting_transfer_presentation: bool,
     pub(crate) should_exit: bool,
@@ -196,8 +194,6 @@ impl WindowSession {
             software_background_retry_at: None,
             close: WindowClose::default(),
             pending_departures: 0,
-            pending_replay_opens: 0,
-            replay_depth: 0,
             pending_config_tabs: std::collections::VecDeque::new(),
             awaiting_transfer_presentation: false,
             should_exit: false,
@@ -1381,7 +1377,6 @@ impl WindowHost {
     pub(crate) fn exit_if_no_tabs_or_launches(&mut self) {
         if self.input.endpoints.is_empty()
             && self.session.pending_departures == 0
-            && self.session.pending_replay_opens == 0
             && !self.session.tab_launches.has_pending()
         {
             self.mark_should_exit();

@@ -71,8 +71,6 @@ fn show_close_window_confirmation(
     tabs: Vec<ViewId>,
     scope: CloseConfirmationScope,
 ) {
-    // A key queued for a starting tab cannot answer a later confirmation.
-    host.cancel_pending_tab_input("Queued input canceled when the close confirmation opened");
     let count = tabs.len();
     host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
     host.modals.close_confirmation_scope = scope;
@@ -96,7 +94,6 @@ pub(super) fn open_restore_workspace_confirmation(
     host: &mut WindowHost,
     slot: crate::workspace::WorkspaceSlot,
 ) {
-    host.cancel_pending_tab_input("Queued input canceled for workspace restore confirmation");
     let detail = format!(
         "Restore \"{}\"? Enter restores this saved layout. Escape cancels.",
         slot.display_name()
@@ -113,7 +110,6 @@ pub(super) fn open_delete_workspace_confirmation(
     slot: crate::workspace::WorkspaceSlot,
     revision: crate::workspace::WorkspaceSlotRevision,
 ) {
-    host.cancel_pending_tab_input("Queued input canceled for workspace deletion confirmation");
     let detail = format!(
         "Delete \"{}\"? Enter deletes this saved layout. Escape cancels.",
         slot.display_name()
@@ -141,7 +137,6 @@ pub(super) fn review_limits(host: &mut WindowHost) {
         show_toast(host, "No pending history limits");
         return;
     }
-    host.cancel_pending_tab_input("Queued input canceled for history review");
     host.modals.confirmation = Some(Confirmation::Limits(limits));
     host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
         "Discard older history in all windows?".into(),

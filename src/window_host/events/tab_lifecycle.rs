@@ -1,13 +1,8 @@
 use std::time::Instant;
 
-use winit::event::ElementState;
-use winit::event::WindowEvent;
-use winit::keyboard::PhysicalKey;
-
 use super::sizing::request_window_size_for_tab;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::ImeOwner;
-use crate::window_host::NewTabEvent;
 use crate::window_host::NewTabPlacement;
 use crate::window_host::TabId;
 use crate::window_host::TabLaunchTarget;
@@ -16,10 +11,8 @@ use crate::window_host::WindowHost;
 use crate::window_host::actions::launch_from_endpoint;
 use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::input::report_terminal_focus;
-use crate::window_host::input::resolve_input_target;
 use crate::window_host::interaction::InteractionResetScope;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_toast;
 use crate::window_host::permission_dispatch::discard_tab_permissions;
 
 impl WindowHost {
@@ -33,14 +26,12 @@ impl WindowHost {
         &mut self,
         focus_request: u64,
         tab_id: Option<ViewId>,
-    ) -> Option<crate::window_host::NewTabInput> {
+    ) {
         if self.input.pending_tab_focus != Some(focus_request) {
-            return None;
+            return;
         }
         self.input.pending_tab_focus = None;
-        let input = self.input.new_tab_input.take();
         activate_input_tab(self, tab_id);
-        input
     }
 
     pub(crate) fn tab_transfer_focus_generation(&self) -> Option<u64> {
@@ -60,215 +51,6 @@ impl WindowHost {
             activate_input_tab(self, Some(view_id));
         } else {
             sync_all_tab_visibilities(self);
-        }
-    }
-
-    pub(crate) fn handle_tab_launch_failure(
-        &mut self,
-        message: &str,
-        error: crate::session::LaunchFailure,
-        mut input: Option<crate::window_host::NewTabInput>,
-    ) {
-        let mut message = format!("{message}: {}", error.user_message());
-        if let Some(input) = &mut input {
-            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                self.keyboard.ime_owner = Some(ImeOwner::Canceled);
-            }
-            let before = input.events.len();
-            input.events.retain(NewTabEvent::opens_tab);
-            if input.overflowed || input.events.len() < before {
-                message.push_str(". Queued actions canceled.");
-            }
-        }
-        show_toast(self, message);
-        if let Some(input) = input {
-            self.replay_pending_tab_events(input.events, false, None);
-        }
-    }
-
-    pub(crate) fn replay_pending_tab_input(
-        &mut self,
-        tab_id: ViewId,
-        input: Option<crate::window_host::NewTabInput>,
-    ) {
-        let Some(input) = input else { return };
-        if input.overflowed {
-            // The discarded input could have changed the composition target.
-            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                self.cancel_stale_ime_owner(ImeOwner::Canceled);
-            }
-            show_toast(self, "Input canceled: too many keys while opening the tab");
-        }
-        // This menu opened after the input was queued. It owns live keys,
-        // but must not consume keys or composition already meant for the tab.
-        if input.has_queued_events() || input.preedit.is_some() {
-            let dismissed = self.render.input_state.lock().tab_context_menu.take();
-            if dismissed.is_some() {
-                self.notify_interaction_changed();
-            }
-        }
-        let replay_ime = self.input.active_tab == Some(tab_id);
-        self.replay_pending_tab_events(input.events, replay_ime, Some(tab_id));
-        // Queued actions can open Find or start another tab before the
-        // composition reaches its destination.
-        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-            self.keyboard.ime_owner = Some(crate::window_host::input::active_ime_owner(self));
-            self.update_ime_preedit(input.preedit);
-        }
-    }
-
-    fn replay_target_closed(
-        &self,
-        active_before: Option<ViewId>,
-        intended_tab: Option<ViewId>,
-    ) -> bool {
-        let closed = |id: ViewId| {
-            !self.input.endpoints.contains_key(&id) || self.input.closing_tabs.contains(&id)
-        };
-        active_before.is_some_and(closed) || intended_tab.is_some_and(closed)
-    }
-
-    pub(super) fn replay_pending_tab_events(
-        &mut self,
-        events: Vec<NewTabEvent>,
-        replay_ime: bool,
-        intended_tab: Option<ViewId>,
-    ) {
-        let modifiers = self.keyboard.modifiers;
-        let lock_keys = self.keyboard.lock_keys;
-        let physical_modifiers = self.keyboard.physical_modifiers;
-        let had_tabs_before = !self.input.endpoints.is_empty();
-        let exiting_before = self.session.should_exit;
-        let mut remaining_opens = events.iter().filter(|event| event.opens_tab()).count();
-        self.session.pending_replay_opens += remaining_opens;
-        self.session.replay_depth += 1;
-        let mut destination_closed = self.replay_target_closed(None, intended_tab);
-        if destination_closed && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-        }
-        for event in events {
-            let failures_before = self.session.tab_launches.failure_count;
-            match event {
-                NewTabEvent::Input { .. } | NewTabEvent::ImeCommit(_) | NewTabEvent::Split(_)
-                    if destination_closed => {}
-                #[cfg(test)]
-                NewTabEvent::TestKey { .. } if destination_closed => {}
-                NewTabEvent::Input {
-                    event,
-                    modifiers,
-                    lock_keys,
-                    physical_modifiers,
-                    ime_preedit_active,
-                } => {
-                    let active_before = self.input.active_tab;
-                    self.keyboard.modifiers = modifiers;
-                    self.keyboard.lock_keys = lock_keys;
-                    self.keyboard.physical_modifiers = physical_modifiers;
-                    self.handle_window_event_with_preedit(event, false, Some(ime_preedit_active));
-                    if !exiting_before && self.session.should_exit {
-                        break;
-                    }
-                    // Synchronous tab/pane close or immediate launch failure
-                    // changes or restores the destination; stop delivering
-                    // remaining queued input so it cannot reach another shell.
-                    if self.replay_target_closed(active_before, intended_tab)
-                        || self.session.tab_launches.failure_count != failures_before
-                    {
-                        destination_closed = true;
-                        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                        }
-                    }
-                }
-                #[cfg(test)]
-                NewTabEvent::TestKey {
-                    key,
-                    code,
-                    modifiers,
-                } => {
-                    let active_before = self.input.active_tab;
-                    self.keyboard.modifiers = modifiers;
-                    crate::window_host::test_support::press_test_key(self, key, code, false);
-                    if !exiting_before && self.session.should_exit {
-                        break;
-                    }
-                    if self.replay_target_closed(active_before, intended_tab)
-                        || self.session.tab_launches.failure_count != failures_before
-                    {
-                        destination_closed = true;
-                        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                        }
-                    }
-                }
-                NewTabEvent::ImeCommit(text) if replay_ime => {
-                    // Earlier actions may have changed the input destination.
-                    // This commit is complete and must not clear a newer
-                    // preedit.
-                    let target = resolve_input_target(self);
-                    if target.ime_owner(&self.input) != ImeOwner::Canceled {
-                        self.deliver_ime_commit(target, None, text);
-                    }
-                }
-                NewTabEvent::ImeCommit(_) => {}
-                NewTabEvent::Open { launch, placement } => {
-                    remaining_opens -= 1;
-                    self.session.pending_replay_opens -= 1;
-                    queue_input_tab(self, launch, placement);
-                    if self.session.tab_launches.failure_count != failures_before {
-                        destination_closed = true;
-                        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                        }
-                    }
-                }
-                NewTabEvent::OpenFromActiveTab => {
-                    remaining_opens -= 1;
-                    self.session.pending_replay_opens -= 1;
-                    open_input_tab(self);
-                    if self.session.tab_launches.failure_count != failures_before {
-                        destination_closed = true;
-                        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                        }
-                    }
-                }
-                NewTabEvent::OpenFromShortcut => {
-                    remaining_opens -= 1;
-                    self.session.pending_replay_opens -= 1;
-                    if crate::window_host::input_overlay(self).is_none() {
-                        open_or_queue_input_tab(self, NewTabEvent::OpenFromShortcut);
-                        if self.session.tab_launches.failure_count != failures_before {
-                            destination_closed = true;
-                            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                                self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                            }
-                        }
-                    }
-                }
-                NewTabEvent::Split(axis) => {
-                    if let Some(active) = self.input.active_tab {
-                        request_split_pane(self, active, axis);
-                        if self.session.tab_launches.failure_count != failures_before {
-                            destination_closed = true;
-                            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                                self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.session.pending_replay_opens -= remaining_opens;
-        self.session.replay_depth -= 1;
-        self.keyboard.modifiers = modifiers;
-        self.keyboard.lock_keys = lock_keys;
-        self.keyboard.physical_modifiers = physical_modifiers;
-        if self.session.replay_depth == 0 {
-            self.advance_tab_launches();
-        }
-        if had_tabs_before {
-            self.exit_if_no_tabs_or_launches();
         }
     }
 
@@ -351,68 +133,6 @@ impl WindowHost {
         endpoint
     }
 
-    pub(super) fn should_buffer_tab_key(
-        &self,
-        physical_key: PhysicalKey,
-        state: ElementState,
-        repeat: bool,
-        is_synthetic: bool,
-    ) -> bool {
-        let Some(pending) = &self.input.new_tab_input else {
-            return false;
-        };
-        if is_synthetic {
-            return false;
-        }
-        if state == ElementState::Pressed {
-            if crate::window_host::input_overlay(self).is_some() {
-                return false;
-            }
-            if !repeat {
-                return true;
-            }
-        }
-        let local_owner = self.keyboard.local_keys.get(&physical_key);
-        if matches!(
-            local_owner,
-            Some(crate::window_host::LocalKeyOwner::Modal(_))
-        ) {
-            return false;
-        }
-        if self.keyboard.forwarded_keys.contains_key(&physical_key) {
-            return state == ElementState::Pressed;
-        }
-        if local_owner.is_some() {
-            return true;
-        }
-        // Keep queued presses paired with their releases. A press handled
-        // by an overlay cannot start repeating into the queue after dismissal.
-        pending.events.iter().rev().find_map(|queued| match queued {
-            NewTabEvent::Input {
-                event: WindowEvent::KeyboardInput { event, .. },
-                ..
-            } if event.physical_key == physical_key => Some(event.state == ElementState::Pressed),
-            _ => None,
-        }) == Some(true)
-    }
-
-    pub(in crate::window_host) fn cancel_pending_tab_input(
-        &mut self,
-        notice: &str,
-    ) {
-        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-            self.cancel_stale_ime_owner(ImeOwner::Canceled);
-        }
-        let Some(input) = &mut self.input.new_tab_input else {
-            return;
-        };
-        let before = input.events.len();
-        input.events.retain(NewTabEvent::opens_tab);
-        if input.events.len() < before {
-            show_toast(self, notice);
-        }
-    }
-
     pub(crate) fn reorder_dropped_tab(
         &mut self,
         id: TabId,
@@ -477,43 +197,17 @@ pub(crate) fn select_input_tab(
     let Some(target_pane) = host.session.splits.focused_pane_of_tab(tab_id) else {
         return;
     };
-    select_input_pane_with_notice(
-        host,
-        target_pane,
-        "Queued actions canceled when switching tabs",
-    );
+    select_input_pane(host, target_pane);
 }
 
 pub(crate) fn select_input_pane(
     host: &mut WindowHost,
     pane_id: ViewId,
 ) {
-    select_input_pane_with_notice(
-        host,
-        pane_id,
-        "Queued actions canceled when switching panes",
-    );
-}
-
-fn select_input_pane_with_notice(
-    host: &mut WindowHost,
-    pane_id: ViewId,
-    canceled_notice: &str,
-) {
     if !host.input.can_select_tab(pane_id) {
         return;
     }
     let focus_request = host.begin_tab_focus();
-    let abandoned_input = host.input.new_tab_input.take();
-    if abandoned_input
-        .as_ref()
-        .is_some_and(crate::window_host::NewTabInput::has_queued_events)
-    {
-        show_toast(host, canceled_notice);
-    }
-    if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-        host.keyboard.ime_owner = Some(ImeOwner::Canceled);
-    }
     set_input_tab(host, Some(pane_id));
     host.activate_pane_sync(pane_id);
     let active = host.active_session_tab().map(|tab| tab.id);
@@ -531,15 +225,10 @@ pub(crate) fn request_split_pane(
     if !host.is_launch_presented() {
         return;
     }
-    if let Some(input) = &mut host.input.new_tab_input {
-        input.push(NewTabEvent::Split(axis));
-        return;
-    }
     let Some(endpoint) = host.input.endpoints.get(&target) else {
         return;
     };
     let launch = launch_from_endpoint(endpoint, None);
-    host.input.new_tab_input = Some(Default::default());
     let focus_request = host.begin_tab_focus();
     activate_input_tab(host, None);
     host.enqueue_tab_launch(
@@ -635,21 +324,14 @@ pub(crate) fn request_close_other_tabs(
 }
 
 pub(crate) fn open_input_tab(host: &mut WindowHost) {
-    open_or_queue_input_tab(host, NewTabEvent::OpenFromActiveTab);
-}
-
-fn open_or_queue_input_tab(
-    host: &mut WindowHost,
-    deferred: NewTabEvent,
-) {
-    if let Some(input) = &mut host.input.new_tab_input {
-        input.push(deferred);
-        return;
-    }
     let launch = host
         .input
         .active_tab
         .and_then(|id| host.input.endpoints.get(&id))
+        .or_else(|| {
+            host.active_session_tab()
+                .filter(|pane| !host.input.closing_tabs.contains(&pane.id))
+        })
         .map(|endpoint| launch_from_endpoint(endpoint, None))
         .unwrap_or_else(|| crate::session::SessionLaunch {
             environment: host.input.launch_environment.clone(),
@@ -678,14 +360,9 @@ pub(crate) fn queue_input_tab(
     launch: crate::session::SessionLaunch,
     placement: NewTabPlacement,
 ) {
-    if let Some(input) = &mut host.input.new_tab_input {
-        input.push(NewTabEvent::Open { launch, placement });
-    } else {
-        host.input.new_tab_input = Some(Default::default());
-        let focus_request = host.begin_tab_focus();
-        activate_input_tab(host, None);
-        host.enqueue_tab_launch(launch, focus_request, TabLaunchTarget::NewTab(placement));
-    }
+    let focus_request = host.begin_tab_focus();
+    activate_input_tab(host, None);
+    host.enqueue_tab_launch(launch, focus_request, TabLaunchTarget::NewTab(placement));
 }
 
 pub(super) fn set_window_focus(

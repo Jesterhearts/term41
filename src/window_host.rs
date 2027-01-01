@@ -111,8 +111,6 @@ use state::ModalInput;
 use state::ModifierPress;
 use state::MouseDelivery;
 use state::MouseReportPosition;
-use state::NewTabEvent;
-use state::NewTabInput;
 pub(crate) use state::PaneSession;
 pub(crate) use state::PaneTerminalHandles;
 use state::PhysicalModifierState;
@@ -129,8 +127,6 @@ use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
 pub(crate) use state::SharedPresentation;
 pub(crate) use state::StartupState;
-#[cfg(test)]
-pub(crate) use state::SyncedTerminal;
 pub(crate) use state::TabDrag;
 pub(crate) use state::TabId;
 pub(crate) use state::TabMessage;
@@ -143,7 +139,6 @@ pub(crate) use state::WindowHost;
 pub(crate) use state::WindowHostInit;
 pub(crate) use state::WindowMessage;
 pub(crate) use state::WindowMetrics;
-use state::input_overlay;
 #[cfg(test)]
 use state::modal_input_owner;
 pub(crate) use tab_launch::NewTabPlacement;

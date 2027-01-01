@@ -1163,10 +1163,20 @@ mod tab_drag_tests {
         assert_eq!(first_launch.umask, Some(0o011));
 
         // While the first launch is still pending, right-clicking tab_b queues
-        // an open anchored after tab_b, and replays it with that placement when
-        // the first tab opens.
+        // a second launch directly anchored after tab_b with tab_b's settings.
         click_menu_new_tab(&mut host, 1);
-        assert!(host.session.tab_launches.take_queued_launch().is_none());
+        let (second_launch, second_request, second_target) = host
+            .session
+            .tab_launches
+            .take_queued_launch()
+            .expect("expected the queued launch for tab_b");
+        assert_eq!(
+            second_target,
+            TabLaunchTarget::NewTab(NewTabPlacement::After(tab_b))
+        );
+        assert_eq!(second_launch.umask, Some(0o022));
+        assert_ne!(second_request, first_request);
+        assert_eq!(host.input.pending_tab_focus, Some(second_request));
 
         let (opened_pane, _reader_opened) = ready_echo_pty(ViewId(4), TestTerm::new_80x24().inner);
         host.install_new_tab(
@@ -1179,17 +1189,7 @@ mod tab_drag_tests {
             first_request,
             first_target,
         );
-
-        let (second_launch, _, second_target) = host
-            .session
-            .tab_launches
-            .take_queued_launch()
-            .expect("expected the queued launch for tab_b");
-        assert_eq!(
-            second_target,
-            TabLaunchTarget::NewTab(NewTabPlacement::After(tab_b))
-        );
-        assert_eq!(second_launch.umask, Some(0o022));
+        assert_eq!(host.input.pending_tab_focus, Some(second_request));
     }
 
     #[test]
@@ -3413,14 +3413,14 @@ mod displayed_selection_tests {
         assert_eq!(hidden_after_switch, b"\x1b[0&w");
 
         // 7. While a split launch is pending (`active_tab == None`,
-        // `new_tab_input.is_some()`), clicking a visible presented pane
-        // refocuses it and cancels the pending launch input queue.
+        // `pending_tab_focus.is_some()`), clicking a visible presented pane
+        // refocuses it and cancels the pending focus request.
         super::super::events::select_input_tab(&mut host, tab_id);
         super::super::events::select_input_pane(&mut host, left);
         assert_eq!(host.input.active_tab, Some(left));
         super::super::events::request_split_pane(&mut host, left, SplitAxis::Horizontal);
         assert_eq!(host.input.active_tab, None);
-        assert!(host.input.new_tab_input.is_some());
+        assert!(host.input.pending_tab_focus.is_some());
         handle_cursor_moved(
             &mut host,
             f64::from(right_rect.x + 12),
@@ -3430,7 +3430,7 @@ mod displayed_selection_tests {
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert_eq!(host.input.active_tab, Some(right));
-        assert!(host.input.new_tab_input.is_none());
+        assert!(host.input.pending_tab_focus.is_none());
     }
 
     #[cfg(unix)]

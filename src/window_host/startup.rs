@@ -675,7 +675,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
 
 #[cfg(all(test, unix))]
 #[test]
-fn recording_close_can_draw_while_new_tab_input_is_pending() {
+fn recording_close_can_draw_while_new_tab_launch_is_pending() {
     use winit::event::Ime;
     use winit::event::WindowEvent;
     use winit::keyboard::Key;
@@ -726,14 +726,8 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     assert!(host.input.closing_tabs.is_empty());
     assert_eq!(displayed_tab(&host), Some(recording));
     assert!(host.input.active_endpoint().is_none());
-    host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-    assert!(
-        host.input
-            .new_tab_input
-            .as_ref()
-            .unwrap()
-            .has_queued_events()
-    );
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("dropped".into())), false);
+    assert!(host.input.pending_tab_focus.is_some());
 
     host.session.close.set_waiting_for_recordings_for_test(true);
     super::recording::finalize_recordings_before_close(&mut host, vec![earlier, recording]);
@@ -767,7 +761,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     assert_eq!(displayed_tab(&host), Some(earlier));
     assert!(host.input.active_endpoint().is_none());
     let focus_request = host.input.pending_tab_focus.unwrap();
-    let _ = host.finish_tab_focus(focus_request, Some(earlier));
+    host.finish_tab_focus(focus_request, Some(earlier));
     assert_eq!(host.input.active_tab, Some(earlier));
     assert_eq!(displayed_tab(&host), Some(earlier));
     host.take_input_endpoint(earlier, None);

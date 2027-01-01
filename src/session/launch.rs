@@ -386,7 +386,6 @@ struct TerminalWorker {
 pub(crate) enum TestTerminalStart {
     Ready,
     Unavailable,
-    OpenSearch(crate::window_host::SyncedTerminal),
 }
 
 impl PendingTerminalWorker {
@@ -442,11 +441,6 @@ impl PendingTerminalWorker {
                     TestTerminalStart::Ready => {}
                     TestTerminalStart::Unavailable => {
                         return Err(io::Error::other("worker unavailable"));
-                    }
-                    TestTerminalStart::OpenSearch(terminal) => {
-                        terminal
-                            .lock()
-                            .update_search(terminal41::view::SearchAction::Open);
                     }
                 }
                 Ok(())
