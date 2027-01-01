@@ -55,23 +55,29 @@ pub(super) fn fill_image_geometry(
             &vis.image,
             vis.frame_index,
             vis.source_bounds(),
-            [display_width, display_height],
+            [base_x, base_y, display_width, display_height],
         ) else {
             continue;
         };
-        let [sampled_width, sampled_height] = pixels.sampled_size;
-        let scale_x = display_width / sampled_width as f32;
-        let scale_y = display_height / sampled_height as f32;
-        let target_x = |x| base_x + x as f32 * scale_x;
-        let target_y = |y| base_y + y as f32 * scale_y;
+        let [x_plan, y_plan] = pixels.axes;
+        let (clip_left, clip_right) = x_plan.clip_span(clip.left, clip.right);
+        let (clip_top, clip_bottom) = y_plan.clip_span(clip.top, clip.bottom);
+        let draw_clip = ClipRect {
+            left: clip_left,
+            top: clip_top,
+            right: clip_right,
+            bottom: clip_bottom,
+        };
+        let target_x = |x| x_plan.target(x);
+        let target_y = |y| y_plan.target(y);
 
         let mut drew_image = false;
         for region in pixels.regions() {
             let tile_clip = ClipRect {
-                left: clip.left.max(target_x(region.src_x)),
-                top: clip.top.max(target_y(region.src_y)),
-                right: clip.right.min(target_x(region.src_x + region.width)),
-                bottom: clip.bottom.min(target_y(region.src_y + region.height)),
+                left: draw_clip.left.max(target_x(region.src_x)),
+                top: draw_clip.top.max(target_y(region.src_y)),
+                right: draw_clip.right.min(target_x(region.src_x + region.width)),
+                bottom: draw_clip.bottom.min(target_y(region.src_y + region.height)),
             };
             if !covers_pixel_centers(tile_clip) {
                 continue;

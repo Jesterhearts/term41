@@ -10,11 +10,12 @@ use std::sync::Weak;
 use atomic_refcell::AtomicRefCell;
 use image41::DecodedImage;
 use image41::Frame;
+use image41::resample::premultiplied_rgba;
+use image41::resample::resample_rows;
 use lru::LruCache;
+use renderer41::image::AxisPlan;
+use renderer41::image::AxisSampling;
 use renderer41::image::ImageSourceId;
-use renderer41::image::needs_area_filter;
-use renderer41::image::sample_area;
-use renderer41::image::source_span;
 use view41::ViewId;
 
 use crate::renderer::shelf::Allocation;
@@ -36,7 +37,7 @@ struct ImageKey {
     frame_index: usize,
     source_width: u32,
     source: [u32; 4],
-    sampled_size: [u32; 2],
+    axes: [AxisSampling; 2],
     tile_origin: [u32; 2],
 }
 
@@ -53,7 +54,7 @@ impl ImageKey {
             frame_index: pixels.frame_index,
             source_width: pixels.image.width,
             source: pixels.source,
-            sampled_size: pixels.sampled_size,
+            axes: pixels.sampling(),
             tile_origin: [region.src_x, region.src_y],
         }
     }
@@ -88,7 +89,7 @@ pub(super) struct ImagePixels<'a> {
     image: &'a DecodedImage,
     frame_index: usize,
     source: [u32; 4],
-    pub sampled_size: [u32; 2],
+    pub axes: [AxisPlan; 2],
 }
 
 impl<'a> ImagePixels<'a> {
@@ -96,7 +97,7 @@ impl<'a> ImagePixels<'a> {
         image: &'a DecodedImage,
         frame_index: usize,
         [src_x, src_y, width, height]: [u32; 4],
-        [display_width, display_height]: [f32; 2],
+        [origin_x, origin_y, display_width, display_height]: [f32; 4],
     ) -> Option<Self> {
         let frame = image.frames.get(frame_index)?;
         let row_bytes = image.width.checked_mul(4)? as usize;
@@ -109,19 +110,29 @@ impl<'a> ImagePixels<'a> {
         {
             return None;
         }
+        let x = AxisPlan::new(width, origin_x, display_width)?;
+        let y = AxisPlan::new(height, origin_y, display_height)?;
         Some(Self {
             image,
             frame_index,
             source: [src_x, src_y, width, height],
-            sampled_size: [
-                sampled_axis(width, display_width),
-                sampled_axis(height, display_height),
-            ],
+            axes: [x, y],
         })
     }
 
+    pub fn sampling(&self) -> [AxisSampling; 2] {
+        [self.axes[0].sampling, self.axes[1].sampling]
+    }
+
+    pub fn sampled_size(&self) -> [u32; 2] {
+        [
+            self.axes[0].sampling.texels(),
+            self.axes[1].sampling.texels(),
+        ]
+    }
+
     pub fn regions(&self) -> impl Iterator<Item = TileRegion> + use<> {
-        let [width, height] = self.sampled_size;
+        let [width, height] = self.sampled_size();
         tile_regions(width, height, packed_tile_side(width, height))
     }
 
@@ -130,24 +141,11 @@ impl<'a> ImagePixels<'a> {
     }
 }
 
-fn sampled_axis(
-    source: u32,
-    display: f32,
-) -> u32 {
-    if needs_area_filter(source as usize, display) {
-        // For pixel-aligned images the atlas texels are the output samples. A
-        // larger intermediate grid would blur them again in the GPU sampler.
-        (display.ceil() as u32).clamp(1, source)
-    } else {
-        source
-    }
-}
-
 struct OverflowTile {
     image: DecodedImage,
     frame_index: usize,
     source: [u32; 4],
-    sampled_size: [u32; 2],
+    axes: [AxisSampling; 2],
     region: TileRegion,
 }
 
@@ -286,13 +284,13 @@ impl ImageAtlas {
         let tile = self
             .overflow_tiles
             .get(page_index.checked_sub(MAX_ATLAS_PAGES)?)?;
-        let pixels = ImagePixels {
-            image: &tile.image,
-            frame_index: tile.frame_index,
-            source: tile.source,
-            sampled_size: tile.sampled_size,
-        };
-        let rgba = tile_rgba(&tile.region, &pixels);
+        let rgba = tile_rgba(
+            &tile.region,
+            &tile.image.frames[tile.frame_index].pixels,
+            tile.image.width,
+            tile.source,
+            tile.axes,
+        );
         let width = tile.region.upload_width();
         let height = tile.region.upload_height();
         let row_bytes = width * 4;
@@ -372,7 +370,7 @@ impl ImageAtlas {
                     image: pixels.image.clone(),
                     frame_index: pixels.frame_index,
                     source: pixels.source,
-                    sampled_size: pixels.sampled_size,
+                    axes: pixels.sampling(),
                     region: *region,
                 });
                 let tile = ImageTile {
@@ -530,7 +528,7 @@ fn atlas_key(
         frame_index,
         source_width: 1,
         source: [0, 0, 1, 1],
-        sampled_size: [1, 1],
+        axes: [AxisSampling::Source { len: 1 }; 2],
         tile_origin: [0, 0],
     }
 }
@@ -621,33 +619,43 @@ fn least_recent_unpinned_key(
 
 fn tile_rgba(
     region: &TileRegion,
-    pixels: &ImagePixels<'_>,
+    pixels: &[u8],
+    image_width: u32,
+    [crop_x, crop_y, width, height]: [u32; 4],
+    [x_sampling, y_sampling]: [AxisSampling; 2],
 ) -> Vec<u8> {
-    let [crop_x, crop_y, width, height] = pixels.source;
-    let [sampled_width, sampled_height] = pixels.sampled_size;
     let start_x = region.src_x - region.padding[0];
     let start_y = region.src_y - region.padding[1];
-    let mut rgba =
-        Vec::with_capacity(region.upload_width() as usize * region.upload_height() as usize * 4);
-    let stride = pixels.image.width as usize;
-    let data = pixels.pixel_data().as_chunks::<4>().0;
+    let upload_w = region.upload_width();
+    let upload_h = region.upload_height();
+    let mut rgba = Vec::with_capacity(upload_w as usize * upload_h as usize * 4);
+    let stride = image_width as usize;
+    let data = pixels.as_chunks::<4>().0;
     let data = &data[crop_y as usize * stride + crop_x as usize..];
-    for y in start_y..start_y + region.upload_height() {
-        if width == sampled_width && height == sampled_height {
+    if !x_sampling.is_downscaled() && !y_sampling.is_downscaled() {
+        for y in start_y..start_y + upload_h {
             let offset = y as usize * stride + start_x as usize;
-            for &[r, g, b, alpha] in &data[offset..offset + region.upload_width() as usize] {
+            for &[r, g, b, alpha] in &data[offset..offset + upload_w as usize] {
                 let multiply = |channel| renderer41::paint::scale_alpha(channel, alpha);
                 rgba.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
             }
-        } else {
-            let y_span = source_span(f64::from(y), height as usize, f64::from(sampled_height));
-            for x in start_x..start_x + region.upload_width() {
-                let x_span = source_span(f64::from(x), width as usize, f64::from(sampled_width));
-                let sample = sample_area(data, stride, x_span, y_span);
-                rgba.extend_from_slice(&sample.premultiplied_rgba());
-            }
         }
+        return rgba;
     }
+    let x_axis = x_sampling.resample_axis(start_x, upload_w);
+    let y_axis = y_sampling.resample_axis(start_y, upload_h);
+    let _ = resample_rows(
+        data,
+        stride,
+        [width as usize, height as usize],
+        x_axis,
+        y_axis,
+        |_, row| {
+            for &sample in row {
+                rgba.extend_from_slice(&premultiplied_rgba(sample));
+            }
+        },
+    );
     rgba
 }
 
@@ -658,7 +666,13 @@ fn upload_tile(
     region: &TileRegion,
     pixels: &ImagePixels<'_>,
 ) {
-    let rgba = tile_rgba(region, pixels);
+    let rgba = tile_rgba(
+        region,
+        pixels.pixel_data(),
+        pixels.image.width,
+        pixels.source,
+        pixels.sampling(),
+    );
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
@@ -699,8 +713,9 @@ mod tests {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
         let image = DecodedImage::single_frame(1080, 1080, [42, 12, 34, 255].repeat(1080 * 1080));
-        let pixels = ImagePixels::new(&image, 0, [0, 0, 1080, 1080], [100.0; 2]).unwrap();
-        assert_eq!(pixels.sampled_size, [100, 100]);
+        let pixels =
+            ImagePixels::new(&image, 0, [0, 0, 1080, 1080], [0.0, 0.0, 100.0, 100.0]).unwrap();
+        assert_eq!(pixels.sampled_size(), [100, 100]);
         for id in 0..13 {
             let tile = atlas.ensure_tile(
                 &device,
@@ -722,7 +737,8 @@ mod tests {
         let mut atlas = ImageAtlas::new(&device);
         atlas.set_page_limit(1);
         let image = DecodedImage::single_frame(4096, 2048, vec![255; 4096 * 2048 * 4]);
-        let pixels = ImagePixels::new(&image, 0, [0, 0, 4096, 2048], [4096.0, 2048.0]).unwrap();
+        let pixels =
+            ImagePixels::new(&image, 0, [0, 0, 4096, 2048], [0.0, 0.0, 4096.0, 2048.0]).unwrap();
         let tiles: Vec<_> = pixels
             .regions()
             .map(|region| {
@@ -753,7 +769,8 @@ mod tests {
         let (device, queue) = graphics_device();
         let mut atlas = ImageAtlas::new(&device);
         let square = DecodedImage::single_frame(1536, 1536, vec![255; 1536 * 1536 * 4]);
-        let pixels = ImagePixels::new(&square, 0, [0, 0, 1536, 1536], [1536.0; 2]).unwrap();
+        let pixels =
+            ImagePixels::new(&square, 0, [0, 0, 1536, 1536], [0.0, 0.0, 1536.0, 1536.0]).unwrap();
         for id in 0..=MAX_ATLAS_PAGES {
             let tile = atlas.ensure_tile(
                 &device,
@@ -765,7 +782,8 @@ mod tests {
             assert_eq!(tile.page_index, id);
         }
         let narrow = DecodedImage::single_frame(512, 700, vec![255; 512 * 700 * 4]);
-        let pixels = ImagePixels::new(&narrow, 0, [0, 0, 512, 700], [512.0, 700.0]).unwrap();
+        let pixels =
+            ImagePixels::new(&narrow, 0, [0, 0, 512, 700], [0.0, 0.0, 512.0, 700.0]).unwrap();
         let tile = atlas.ensure_tile(
             &device,
             &queue,
@@ -786,7 +804,7 @@ mod tests {
         let mut tiles = HashSet::new();
         for index in 0..=CACHE_CAPACITY {
             let image = DecodedImage::single_frame(1, 1, vec![index as u8, 12, 34, 255]);
-            let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [0.0, 0.0, 1.0, 1.0]).unwrap();
             let tile = atlas.ensure_tile(
                 &device,
                 &queue,
@@ -837,7 +855,7 @@ mod tests {
                 &image.image,
                 image.frame_index,
                 image.source_bounds(),
-                [1.0; 2],
+                [0.0, 0.0, 1.0, 1.0],
             )
             .unwrap();
             atlas.ensure_tile(
@@ -975,7 +993,7 @@ mod tests {
             },
         );
         let mut tile_for = |image: &DecodedImage| {
-            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [0.0, 0.0, 1.0, 1.0]).unwrap();
             let region = pixels.regions().next().unwrap();
             let tile = atlas.ensure_tile(&device, &queue, source, &pixels, &region);
             atlas.end_frame();
@@ -1008,7 +1026,7 @@ mod tests {
             &image.image,
             image.frame_index,
             image.source_bounds(),
-            [1.0; 2],
+            [0.0, 0.0, 1.0, 1.0],
         )
         .unwrap();
         let tile = atlas.ensure_tile(
@@ -1065,7 +1083,7 @@ mod tests {
             },
         );
         let key_for = |image: &DecodedImage| {
-            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+            let pixels = ImagePixels::new(image, 0, [0, 0, 1, 1], [0.0, 0.0, 1.0, 1.0]).unwrap();
             ImageKey::new(source, &pixels, &pixels.regions().next().unwrap())
         };
         let red = DecodedImage::single_frame(1, 1, vec![255, 0, 0, 255]);
@@ -1074,15 +1092,38 @@ mod tests {
         assert_ne!(key_for(&red), key_for(&blue));
     }
 
+    fn tile_pixels(
+        region: &TileRegion,
+        pixels: &ImagePixels<'_>,
+    ) -> Vec<u8> {
+        tile_rgba(
+            region,
+            pixels.pixel_data(),
+            pixels.image.width,
+            pixels.source,
+            pixels.sampling(),
+        )
+    }
+
     #[test]
-    fn sampled_size_uses_real_minification_not_viewport_clipping() {
-        assert_eq!(sampled_axis(1080, 100.0), 100);
-        assert_eq!(sampled_axis(1080, 540.0), 1080);
-        assert_eq!(sampled_axis(1080, 2160.0), 1080);
-        assert_eq!(sampled_axis(6, 2.9), 3);
-        assert_eq!(sampled_axis(6, 3.0), 6);
-        assert_eq!(sampled_axis(6, 3.1), 6);
-        assert_eq!(sampled_axis(16, 0.5), 1);
+    fn downscales_use_covered_screen_pixels_and_keep_one_to_one_or_upscales_at_source_size() {
+        let sampled = |source, origin, display| {
+            let plan = AxisPlan::new(source, origin, display).unwrap();
+            (plan.sampling.is_downscaled(), plan.sampling.texels())
+        };
+        assert_eq!(sampled(1080, 0.0, 100.0), (true, 100));
+        assert_eq!(sampled(1080, 0.0, 540.0), (true, 540));
+        assert_eq!(sampled(1080, 0.0, 1079.5), (true, 1079));
+        assert_eq!(sampled(1080, 0.0, 1079.6), (true, 1080));
+        assert_eq!(sampled(1080, 0.0, 1080.0), (false, 1080));
+        assert_eq!(sampled(1080, 0.0, 2160.0), (false, 1080));
+        assert_eq!(sampled(6, 0.0, 2.9), (true, 3));
+        assert_eq!(sampled(6, 0.0, 3.0), (true, 3));
+        assert_eq!(sampled(6, 0.0, 3.1), (true, 3));
+        assert!(AxisPlan::new(16, 0.0, 0.5).is_none());
+        assert_eq!(sampled(16, 0.25, 0.5), (true, 1));
+        assert_eq!(sampled(16, 0.25, 2.2), (true, 2));
+        assert_eq!(sampled(16, 0.4, 2.2), (true, 3));
     }
 
     #[test]
@@ -1091,13 +1132,17 @@ mod tests {
         row.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 0].repeat(2));
         row.extend_from_slice(&[0, 0, 255, 255]);
         let image = DecodedImage::single_frame(6, 1, row);
-        let pixels = ImagePixels::new(&image, 0, [1, 0, 4, 1], [1.0; 2]).unwrap();
+        let pixels = ImagePixels::new(&image, 0, [1, 0, 4, 1], [0.0, 0.0, 1.0, 1.0]).unwrap();
         let region = pixels.regions().next().unwrap();
-        assert_eq!(tile_rgba(&region, &pixels), [128, 0, 0, 128]);
+        let out = tile_pixels(&region, &pixels);
+        assert!(matches!(
+            out.as_slice(),
+            [127, 0, 0, 127] | [128, 0, 0, 128]
+        ));
     }
 
     #[test]
-    fn eight_to_three_minification_uses_destination_pixel_coverage() {
+    fn lanczos3_minification_is_symmetric_across_axes_and_respects_crops() {
         let mut stripe = [[0, 0, 0, 255]; 8];
         stripe[2] = [255; 4];
         let mut crop = [[0, 255, 0, 0]; 10];
@@ -1105,45 +1150,63 @@ mod tests {
         crop[3] = [255, 0, 0, 255];
         crop[9] = [0, 0, 255, 255];
 
-        for (pixels, source_x, expected) in [
-            (
-                stripe.as_slice(),
-                0,
-                [[64, 64, 64, 255], [32, 32, 32, 255], [0, 0, 0, 255]],
-            ),
-            (
-                crop.as_slice(),
-                1,
-                [[64, 0, 0, 64], [32, 0, 0, 32], [0, 0, 0, 0]],
-            ),
-        ] {
+        for (pixels, source_x, has_transparent_green) in
+            [(stripe.as_slice(), 0, false), (crop.as_slice(), 1, true)]
+        {
             let length = pixels.len() as u32;
-            for (width, height, source, display) in [
-                (length, 1, [source_x, 0, 8, 1], [3.0, 1.0]),
-                (1, length, [0, source_x, 1, 8], [1.0, 3.0]),
-            ] {
-                let image =
-                    DecodedImage::single_frame(width, height, pixels.as_flattened().to_vec());
-                let pixels = ImagePixels::new(&image, 0, source, display).unwrap();
-                let region = pixels.regions().next().unwrap();
-                assert_eq!(tile_rgba(&region, &pixels), expected.as_flattened());
+            let h_image = DecodedImage::single_frame(length, 1, pixels.as_flattened().to_vec());
+            let h_pixels =
+                ImagePixels::new(&h_image, 0, [source_x, 0, 8, 1], [0.0, 0.0, 3.0, 1.0]).unwrap();
+            let h_out = tile_pixels(&h_pixels.regions().next().unwrap(), &h_pixels);
+
+            let v_image = DecodedImage::single_frame(1, length, pixels.as_flattened().to_vec());
+            let v_pixels =
+                ImagePixels::new(&v_image, 0, [0, source_x, 1, 8], [0.0, 0.0, 1.0, 3.0]).unwrap();
+            let v_out = tile_pixels(&v_pixels.regions().next().unwrap(), &v_pixels);
+
+            assert_eq!(h_out, v_out);
+            let out = h_out.as_chunks::<4>().0;
+            assert_eq!(out.len(), 3);
+            assert!(out[0][0] > out[1][0] && out[1][0] > out[2][0]);
+            for &[r, g, b, a] in out {
+                assert!(r <= a && g <= a && b <= a);
+                if has_transparent_green {
+                    assert_eq!(g, 0);
+                    assert_eq!(b, 0);
+                }
             }
         }
     }
 
     #[test]
-    fn three_to_one_minification_keeps_thin_stripes() {
+    fn downscaling_keeps_thin_stripes_and_respects_fractional_origin_phase() {
         let row = [255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255].repeat(3);
-        for (width, height, display) in [(9, 1, [3.0, 1.0]), (1, 9, [1.0, 3.0])] {
+        for (width, height, rect) in [(9, 1, [0.0, 0.0, 3.0, 1.0]), (1, 9, [0.0, 0.0, 1.0, 3.0])] {
             let image = DecodedImage::single_frame(width, height, row.clone());
-            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], display).unwrap();
-            let region = pixels.regions().next().unwrap();
-            assert_eq!(tile_rgba(&region, &pixels), [85, 85, 85, 255].repeat(3));
+            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], rect).unwrap();
+            let out = tile_pixels(&pixels.regions().next().unwrap(), &pixels);
+            assert!(
+                out.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[0] > 0 && px[3] == 255)
+            );
         }
+
+        // Fractional centering shifts cache keys when phase differs, while
+        // integer translations reuse the same key.
+        let image = DecodedImage::single_frame(10, 10, vec![255; 10 * 10 * 4]);
+        let source = (ViewId(1), ImageSourceId::Inline(1));
+        let key_at = |x: f32, y: f32| {
+            let pixels = ImagePixels::new(&image, 0, [0, 0, 10, 10], [x, y, 6.5, 6.5]).unwrap();
+            ImageKey::new(source, &pixels, &pixels.regions().next().unwrap())
+        };
+        assert_eq!(key_at(0.25, 0.5), key_at(16.25, 32.5));
+        assert_ne!(key_at(0.25, 0.5), key_at(0.375, 0.5));
     }
 
     #[test]
-    fn fractional_minification_splits_a_translucent_stripe_by_coverage() {
+    fn fractional_minification_splits_a_symmetric_translucent_stripe_equally() {
         let row = [
             [0, 0, 0, 255],
             [0, 0, 0, 255],
@@ -1151,11 +1214,13 @@ mod tests {
             [0, 0, 0, 255],
             [0, 0, 0, 255],
         ];
-        for (width, height, display) in [(5, 1, [2.0, 1.0]), (1, 5, [1.0, 2.0])] {
+        for (width, height, rect) in [(5, 1, [0.0, 0.0, 2.0, 1.0]), (1, 5, [0.0, 0.0, 1.0, 2.0])] {
             let image = DecodedImage::single_frame(width, height, row.as_flattened().to_vec());
-            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], display).unwrap();
-            let region = pixels.regions().next().unwrap();
-            assert_eq!(tile_rgba(&region, &pixels), [26, 0, 0, 230].repeat(2));
+            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], rect).unwrap();
+            let out = tile_pixels(&pixels.regions().next().unwrap(), &pixels);
+            let out = out.as_chunks::<4>().0;
+            assert_eq!(out[0], out[1]);
+            assert!(out[0][0] > 0 && out[0][0] <= out[0][3] && out[0][3] < 255);
         }
     }
 
@@ -1178,7 +1243,7 @@ mod tests {
             atlas_key(ViewId(2), 1, 0),
         ];
         let image = DecodedImage::single_frame(1, 1, vec![0; 4]);
-        let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [1.0; 2]).unwrap();
+        let pixels = ImagePixels::new(&image, 0, [0, 0, 1, 1], [0.0, 0.0, 1.0, 1.0]).unwrap();
         let tile = ImageTile {
             page_index: 0,
             alloc: overflow_allocation(&pixels.regions().next().unwrap()),

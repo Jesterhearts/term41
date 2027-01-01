@@ -4261,6 +4261,7 @@ dependencies = [
  "commands41",
  "config41",
  "font41",
+ "image41",
  "palette",
  "smol_str 0.3.7",
  "terminal41",

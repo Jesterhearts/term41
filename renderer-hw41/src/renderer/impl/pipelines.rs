@@ -687,8 +687,13 @@ mod tests {
                 side,
                 vec![0; (side * side * 4) as usize],
             );
-            let pixels =
-                ImagePixels::new(&filler, 0, [0, 0, side, side], [side as f32; 2]).unwrap();
+            let pixels = ImagePixels::new(
+                &filler,
+                0,
+                [0, 0, side, side],
+                [0.0, 0.0, side as f32, side as f32],
+            )
+            .unwrap();
             let tile = image_atlas.ensure_tile(
                 &device,
                 &queue,

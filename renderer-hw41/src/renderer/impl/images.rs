@@ -125,4 +125,71 @@ mod tests {
         assert!((actual[0] - expected[0]).abs() < f32::EPSILON * 8.0);
         assert!((actual[1] - expected[1]).abs() < f32::EPSILON * 8.0);
     }
+
+    #[test]
+    fn downscaled_kitty_rect_maps_screen_pixel_centers_to_exact_texel_centers() {
+        use renderer41::image::AxisPlan;
+        use terminal41::ImageCellFit;
+
+        use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
+
+        let fit = ImageCellFit::Kitty {
+            columns: 11,
+            rows: 10,
+            x_offset: 0,
+            y_offset: 0,
+            trimmed_rows: 0,
+            crop: 0.0,
+            column_scale: 1,
+        };
+        let (x, y, w, h) = fit.kitty_rect((1200, 801), (9.0, 18.0)).unwrap();
+        assert!(y.fract() != 0.0 || h.fract() != 0.0);
+
+        let x_plan = AxisPlan::new(1200, x, w).unwrap();
+        let y_plan = AxisPlan::new(801, y, h).unwrap();
+        assert!(x_plan.sampling.is_downscaled());
+        assert!(y_plan.sampling.is_downscaled());
+
+        let (alloc_x, alloc_y) = (37u32, 53u32);
+        let tex_w = x_plan.sampling.texels();
+        let tex_h = y_plan.sampling.texels();
+        let atlas = IMAGE_ATLAS_SIZE as f32;
+        let (clip_l, clip_r) = x_plan.clip_span(x, x + w);
+        let (clip_t, clip_b) = y_plan.clip_span(y, y + h);
+        let vertices = clip_image_quad(
+            ImageQuad {
+                left: x_plan.target(0),
+                top: y_plan.target(0),
+                right: x_plan.target(tex_w),
+                bottom: y_plan.target(tex_h),
+                u0: alloc_x as f32 / atlas,
+                v0: alloc_y as f32 / atlas,
+                u1: (alloc_x + tex_w) as f32 / atlas,
+                v1: (alloc_y + tex_h) as f32 / atlas,
+            },
+            ClipRect {
+                left: clip_l,
+                top: clip_t,
+                right: clip_r,
+                bottom: clip_b,
+            },
+        )
+        .unwrap();
+
+        // Vertex positions land on exact integer pixel edges and each screen
+        // pixel spans exactly one atlas texel, so GPU linear sampling reads
+        // texel centers without a second filter pass.
+        assert_eq!(vertices[0].pos[0].fract(), 0.0);
+        assert_eq!(vertices[0].pos[1].fract(), 0.0);
+        assert_eq!(vertices[3].pos[0] - vertices[0].pos[0], tex_w as f32);
+        assert_eq!(vertices[3].pos[1] - vertices[0].pos[1], tex_h as f32);
+        assert_eq!(
+            (vertices[3].uv[0] - vertices[0].uv[0]) * atlas,
+            tex_w as f32
+        );
+        assert_eq!(
+            (vertices[3].uv[1] - vertices[0].uv[1]) * atlas,
+            tex_h as f32
+        );
+    }
 }

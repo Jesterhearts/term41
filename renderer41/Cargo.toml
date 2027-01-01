@@ -8,6 +8,7 @@ license = "Unlicense"
 command-data41.workspace       = true
 config41.workspace             = true
 font41.workspace               = true
+image41.workspace              = true
 palette.workspace              = true
 smol_str.workspace             = true
 terminal41.workspace           = true

@@ -1,4 +1,9 @@
-//! Shared filtering for straight-alpha RGBA image data.
+//! Shared image identity and screen-space axis planning for both renderers.
+
+use image41::resample::ResampleAxis;
+use image41::resample::needs_lanczos_downscale;
+
+use crate::paint::pixel_edge;
 
 /// Source identity within one tab. Kitty placements of the same revision
 /// share pixels even if their crops or placement ids differ.
@@ -17,141 +22,169 @@ impl From<&terminal41::VisibleImage> for ImageSourceId {
     }
 }
 
-pub fn needs_area_filter(
-    source: usize,
-    display: f32,
-) -> bool {
-    // Bilinear filtering uses at most two source pixels along each axis.
-    source as f64 > f64::from(display) * 2.0
+/// How one axis of an atlas texture is sampled relative to the source crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AxisSampling {
+    /// Source pixels are kept at their original resolution (1:1 or upscaled).
+    Source { len: u32 },
+    /// Source pixels are downscaled with Lanczos3 onto the exact screen pixel
+    /// centers covered by the quad, avoiding a second linear pass on the GPU.
+    Downscale {
+        /// Number of covered screen pixels (`end_px - first_px`).
+        len: u32,
+        /// `f32::to_bits` of the positive display extent (`< source`).
+        display_bits: u32,
+        /// `f32::to_bits` of `first_px - origin`, canonicalized to avoid
+        /// `-0.0`.
+        phase_bits: u32,
+    },
 }
 
-/// Map a destination pixel's edges to a source axis, relative to the crop.
-/// `start` is relative to the destination origin and `display` must be
-/// positive.
-pub fn source_span(
-    start: f64,
-    source: usize,
-    display: f64,
-) -> [f64; 2] {
-    let source = source as f64;
-    [start, start + 1.0].map(|edge| (edge * source / display).clamp(0.0, source))
-}
-
-#[derive(Clone, Copy)]
-pub struct AreaSample {
-    weighted_rgb: [f64; 3],
-    weighted_alpha: f64,
-    area: f64,
-}
-
-impl AreaSample {
-    /// Straight RGBA for blending over the software framebuffer.
-    pub fn straight_rgba(self) -> [u8; 4] {
-        self.rgba(self.weighted_alpha)
-    }
-
-    /// Premultiplied RGBA for a texture that is sampled again by the GPU.
-    pub fn premultiplied_rgba(self) -> [u8; 4] {
-        self.rgba(self.area * 255.0)
-    }
-
-    fn rgba(
-        &self,
-        rgb_divisor: f64,
-    ) -> [u8; 4] {
-        if self.weighted_alpha == 0.0 {
-            return [0; 4];
-        }
-        let [r, g, b] = self
-            .weighted_rgb
-            .map(|sum| (sum / rgb_divisor).round() as u8);
-        [r, g, b, (self.weighted_alpha / self.area).round() as u8]
-    }
-}
-
-/// Combine two adjacent unit-width bands along the other axis. The bands must
-/// cover the same span along the filtered axis. When rounding could depend on
-/// summation order, the caller must sample the full footprint instead.
-pub fn mix_area_bands(
-    [first, second]: [AreaSample; 2],
-    weights: [f64; 2],
-    [start, end]: [f64; 2],
-) -> Option<[u8; 4]> {
-    let [first_weight, second_weight] = weights;
-    let mix = |a, b| a * first_weight + b * second_weight;
-    let alpha = mix(first.weighted_alpha, second.weighted_alpha);
-    if alpha == 0.0 {
-        return Some([0; 4]);
-    }
-    let area = first.area * (first_weight + second_weight);
-    let [r, g, b] =
-        std::array::from_fn(|i| mix(first.weighted_rgb[i], second.weighted_rgb[i]) / alpha);
-    let channels = [r, g, b, alpha / area];
-
-    // All terms are nonnegative. Allow for rounding in both accumulation
-    // orders and in the final divisions, with channels at most 255.
-    let pixels_per_band = end.ceil() - start.floor();
-    let tolerance = 4096.0 * f64::EPSILON * (pixels_per_band + 1.0);
-    if channels
-        .iter()
-        .any(|channel| (channel.fract() - 0.5).abs() <= tolerance)
-        && !(start == start.floor()
-            && end == end.floor()
-            && integral_band_mix_is_exact(pixels_per_band, weights))
-    {
-        return None;
-    }
-    Some(channels.map(|channel| channel.round() as u8))
-}
-
-fn integral_band_mix_is_exact(
-    pixels_per_band: f64,
-    weights: [f64; 2],
-) -> bool {
-    // Full pixels contribute integers no larger than 255 * 255. If both
-    // weights fit on a common power-of-two grid and the largest possible sum
-    // fits in the f64 significand on that grid, neither summation order can
-    // introduce rounding before the channel divisions.
-    let max_sum = (pixels_per_band * 65_025.0) as u64;
-    let bits = u64::BITS - max_sum.leading_zeros();
-    let Some(grid_bits) = f64::MANTISSA_DIGITS.checked_sub(bits) else {
-        return false;
-    };
-    let [first, second] = weights;
-    let grid = (1u64 << grid_bits) as f64;
-    let [first, second] = [first * grid, second * grid];
-    first + second == grid && first.fract() == 0.0 && second.fract() == 0.0
-}
-
-/// Average the area covered by the spans, weighting each color by its alpha.
-///
-/// `pixels` starts at the crop origin and `stride` is the number of pixels per
-/// row in the full image. Each span must be ordered and within the crop.
-pub fn sample_area(
-    pixels: &[[u8; 4]],
-    stride: usize,
-    [left, right]: [f64; 2],
-    [top, bottom]: [f64; 2],
-) -> AreaSample {
-    let mut weighted_rgb = [0.0; 3];
-    let mut weighted_alpha = 0.0;
-    let first_x = left.floor() as usize;
-    let end_x = right.ceil() as usize;
-    for y in top.floor() as usize..bottom.ceil() as usize {
-        let dy = bottom.min(y as f64 + 1.0) - top.max(y as f64);
-        let row = &pixels[y * stride + first_x..y * stride + end_x];
-        for (x, &[r, g, b, alpha]) in (first_x..end_x).zip(row) {
-            let dx = right.min(x as f64 + 1.0) - left.max(x as f64);
-            let alpha = f64::from(alpha) * dx * dy;
-            weighted_rgb[0] += f64::from(r) * alpha;
-            weighted_rgb[1] += f64::from(g) * alpha;
-            weighted_rgb[2] += f64::from(b) * alpha;
-            weighted_alpha += alpha;
+impl AxisSampling {
+    pub fn texels(self) -> u32 {
+        match self {
+            Self::Source { len } | Self::Downscale { len, .. } => len,
         }
     }
-    AreaSample {
-        weighted_rgb,
-        weighted_alpha,
-        area: (right - left) * (bottom - top),
+
+    pub fn is_downscaled(self) -> bool {
+        matches!(self, Self::Downscale { .. })
+    }
+
+    pub fn resample_axis(
+        self,
+        start: u32,
+        count: u32,
+    ) -> ResampleAxis {
+        match self {
+            Self::Source { .. } => ResampleAxis::Direct {
+                start: start as usize,
+                count: count as usize,
+            },
+            Self::Downscale {
+                display_bits,
+                phase_bits,
+                ..
+            } => ResampleAxis::Lanczos3 {
+                display: f64::from(f32::from_bits(display_bits)),
+                first_offset: f64::from(f32::from_bits(phase_bits)) + f64::from(start),
+                count: count as usize,
+            },
+        }
+    }
+}
+
+/// Sampling and screen-space quad geometry for one axis of a GPU image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AxisPlan {
+    pub sampling: AxisSampling,
+    /// Quad origin in screen pixels (exact integer when downscaled).
+    pub quad_origin: f32,
+    /// Quad extent in screen pixels (equals `sampling.texels() as f32` when
+    /// downscaled).
+    pub quad_extent: f32,
+}
+
+impl AxisPlan {
+    pub fn new(
+        source: u32,
+        origin: f32,
+        display: f32,
+    ) -> Option<Self> {
+        if source == 0 || !origin.is_finite() || !display.is_finite() || display <= 0.0 {
+            return None;
+        }
+        if !needs_lanczos_downscale(source as usize, display) {
+            return Some(Self {
+                sampling: AxisSampling::Source { len: source },
+                quad_origin: origin,
+                quad_extent: display,
+            });
+        }
+        let end_edge = origin + display;
+        let min_safe = (i32::MIN / 2) as f32;
+        let max_safe = (i32::MAX / 2) as f32;
+        if !end_edge.is_finite() || origin < min_safe || end_edge > max_safe {
+            return None;
+        }
+        let first_px = pixel_edge(origin);
+        let end_px = pixel_edge(end_edge);
+        let len = u32::try_from(i64::from(end_px) - i64::from(first_px))
+            .ok()
+            .filter(|&n| n > 0)?;
+        let phase = (f64::from(first_px) - f64::from(origin)) as f32;
+        let phase = if phase == 0.0 { 0.0 } else { phase };
+        Some(Self {
+            sampling: AxisSampling::Downscale {
+                len,
+                display_bits: display.to_bits(),
+                phase_bits: phase.to_bits(),
+            },
+            quad_origin: first_px as f32,
+            quad_extent: len as f32,
+        })
+    }
+
+    pub fn target(
+        self,
+        coord: u32,
+    ) -> f32 {
+        match self.sampling {
+            AxisSampling::Downscale { .. } => self.quad_origin + coord as f32,
+            AxisSampling::Source { len } => {
+                self.quad_origin + coord as f32 * (self.quad_extent / len as f32)
+            }
+        }
+    }
+
+    /// Snap clip bounds to integer pixel edges on a downscaled axis so vertex
+    /// UVs stay on exact texel boundaries without changing covered pixel
+    /// centers.
+    pub fn clip_span(
+        self,
+        lo: f32,
+        hi: f32,
+    ) -> (f32, f32) {
+        if self.sampling.is_downscaled() {
+            (pixel_edge(lo) as f32, pixel_edge(hi) as f32)
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_plan_downscales_any_shrink_and_keeps_source_for_one_to_one_or_upscale() {
+        assert_eq!(
+            AxisPlan::new(100, 0.0, 100.0).unwrap().sampling,
+            AxisSampling::Source { len: 100 }
+        );
+        assert_eq!(
+            AxisPlan::new(100, 0.25, 150.0).unwrap().sampling,
+            AxisSampling::Source { len: 100 }
+        );
+
+        let shrunk = AxisPlan::new(100, 12.85, 99.5).unwrap();
+        assert!(shrunk.sampling.is_downscaled());
+        assert_eq!(shrunk.quad_origin, 13.0);
+        assert_eq!(shrunk.quad_extent, 99.0);
+        assert_eq!(shrunk.sampling.texels(), 99);
+    }
+
+    #[test]
+    fn axis_plan_phase_is_translation_invariant_for_integer_shifts() {
+        let a = AxisPlan::new(200, 10.25, 80.5).unwrap();
+        let b = AxisPlan::new(200, 90.25, 80.5).unwrap();
+        let c = AxisPlan::new(200, -19.75, 80.5).unwrap();
+        assert_eq!(a.sampling, b.sampling);
+        assert_eq!(a.sampling, c.sampling);
+
+        let zero_pos = AxisPlan::new(200, 0.0, 80.0).unwrap();
+        let zero_neg = AxisPlan::new(200, -0.0, 80.0).unwrap();
+        assert_eq!(zero_pos.sampling, zero_neg.sampling);
     }
 }

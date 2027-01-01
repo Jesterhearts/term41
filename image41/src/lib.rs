@@ -8,6 +8,7 @@ pub mod background;
 pub mod iterm;
 #[cfg(feature = "terminal-graphics")]
 pub mod kitty;
+pub mod resample;
 /// Sixel decoder.
 #[cfg(feature = "terminal-graphics")]
 pub mod sixel;

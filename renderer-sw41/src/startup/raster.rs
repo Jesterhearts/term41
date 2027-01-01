@@ -18,17 +18,6 @@ pub(super) fn pixel_span(
     (first, limit - first)
 }
 
-#[cfg(test)]
-pub(super) fn blend_rgba_over(
-    dst: u32,
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-) -> u32 {
-    SurfaceAlpha::Opaque.blend_rgba_over(dst, r, g, b, a)
-}
-
 pub(super) struct GlyphBlit {
     pub(super) x: (Range<f32>, Range<f32>),
     pub(super) y: (Range<f32>, Range<f32>),
